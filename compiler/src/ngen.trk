@@ -96,7 +96,8 @@ const NG_EXTERNS = 68; // name id -> 1 + K_EXTERN node, 0 when the name is not i
 const NG_PRIMTAG = 69; // name id -> NGT_* tag of a runtime/builtin name, 0 for any other name
 const NG_TEMPV = 70;   // life.trk LT_TEMP vector: by node, consumer of a temp-autofree call
 const NG_PLACEV = 71;  // life.trk LT_PLACE vector: by node, PL_* (0: not a site)
-const NG_SLOTS = 72;
+const NG_PRELUDE = 72; // prelude node list of the function being generated (-1: none)
+const NG_SLOTS = 73;
 
 // Tags of the runtime and builtin names the backend lowers at the call
 // site (NG_PRIMTAG). They make the name tests a table lookup on the name
@@ -385,7 +386,13 @@ fn ng_stack_site(c: i64, n: i64) -> bool {
     if ng_place_of(c, n) != PL_STACK {
         return false;
     }
-    let bars = ng(c, NG_NOSTACK);
+    let mut bars = ng(c, NG_NOSTACK);
+    if bars == -1 {
+        // first PL_STACK site of the function: walk it for its refusals once
+        bars = ng_stack_bars(c, ne(c, ng(c, NG_CURFN)), ng(c, NG_PRELUDE));
+        ng_set(c, NG_BARS, bars);
+        ng_set(c, NG_NOSTACK, bars);
+    }
     return bars == 0 || !ng_vhas(bars, n);
 }
 
@@ -5831,7 +5838,9 @@ fn ng_function(c: i64, f: i64, prelude: i64) -> i64 {
     vtrunc(ng(c, NG_USE), 0);
     vtrunc(ng(c, NG_REG), 0);
     vtrunc(ng(c, NG_PIN), 0);
-    ng_set(c, NG_BARS, ng_stack_bars(c, ne(c, f), prelude));
+    ng_set(c, NG_PRELUDE, prelude);
+    ng_set(c, NG_BARS, -1);    // ng_stack_bars, walked on the first stack site
+    ng_set(c, NG_NOSTACK, -1); // (-1: not walked yet, `ng_stack_site`)
     ng_function_pass(c, f, prelude);
     let uses = ng(c, NG_USE);
     let nslot = ng(c, NG_NSLOT);
