@@ -1526,6 +1526,8 @@ fn ng_call_target(c: i64, n: i64) -> i64 {
 
 // Size of statement or expression `n` for whole-body inlining (over any
 // budget for kinds it does not handle); names it declares go on `names`.
+// Past NG_INLINE_BUDGET the walk stops, so such a size is only a lower
+// bound (ng_body_names only compares against the budget).
 fn ng_node_size(c: i64, n: i64, names: i64) -> i64 {
     if n < 0 {
         return 0;
@@ -1563,6 +1565,9 @@ fn ng_node_size(c: i64, n: i64, names: i64) -> i64 {
         let mut j: i64 = 1;
         while j < list_len(c, fields) {
             size = size + ng_node_size(c, list_at(c, fields, j), names);
+            if size > NG_INLINE_BUDGET {
+                return size; // past the budget: ng_body_names discards it anyway
+            }
             j = j + 2;
         }
         return size;
@@ -1584,6 +1589,9 @@ fn ng_list_size(c: i64, l: i64, names: i64) -> i64 {
     let mut i: i64 = 0;
     while i < list_len(c, l) {
         total = total + ng_node_size(c, list_at(c, l, i), names);
+        if total > NG_INLINE_BUDGET {
+            return total; // past the budget: ng_body_names discards it anyway
+        }
         i = i + 1;
     }
     return total;
