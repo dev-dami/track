@@ -1,0 +1,294 @@
+// `/` and `%` by constants, and the value ranges the native backend infers
+// for loop counters and modular accumulators. Negative values, the ends of
+// i64, values around the reach of the unsigned remainder, and counters and
+// accumulators that must not be given a range.
+const BIG = 1000000007;
+
+fn edges(x: i64) -> void {
+    print(x % 3);
+    print(x % 7);
+    print(x % 8);
+    print(x / 8);
+    print(x % 65536);
+    print(x / 65536);
+    print(x % 1000000007);
+    print(x / 1000000007);
+}
+
+fn more(x: i64) -> void {
+    print(x % 2);
+    print(x / 2);
+    print(x % 641);
+    print(x % 274177);
+    print(x % 65537);
+    print(x % 2147483647);
+}
+
+fn m7(x: i64) -> i64 {
+    return x % 7;
+}
+
+fn m16(x: i64) -> i64 {
+    return x % 16;
+}
+
+fn counters() -> void {
+    let mut s: i64 = 0;
+    let mut i: i64 = 0;
+    while i < 100000 {
+        s = s + i % 7 + i % 65536 + i / 16 + i % 8 + i % 3 + i % BIG;
+        s = s + m7(i) + m16(i) + (i * 2654435761) % 1000000007;
+        s = s + ((i * 2654435761) & 4294967295) % 65537;
+        i = i + 1;
+    }
+    print(s);
+    print(i % 7);
+    let mut j: i64 = 3;
+    let mut t: i64 = 0;
+    while 100000 >= j {
+        t = t + j % 1000 + j / 4 + j % 4;
+        j = j + 1024;
+    }
+    print(t);
+    print(j);
+    // near the top of the counter range: the remainder by BIG is out of reach
+    let mut h: i64 = 4611686018427387000;
+    let mut u: i64 = 0;
+    while h < 4611686018427387903 {
+        u = u + h % 7 + h % 3 + h % 1000000007 + h % 16;
+        h = h + 100;
+    }
+    print(u);
+}
+
+// The guard is on another variable, so `w` has no range: it wraps.
+fn wraps() -> void {
+    let mut w: i64 = 9223372036854775000;
+    let mut n: i64 = 0;
+    while n < 10 {
+        print(w % 7);
+        print(w % 8);
+        print(w / 16);
+        print(w % 1000000007);
+        w = w + 200;
+        n = n + 1;
+    }
+    // guarded by itself, but against a bound it can step over
+    let mut v: i64 = 9223372036854775000;
+    let mut k: i64 = 0;
+    while v < 9223372036854775807 && k < 10 {
+        print(v % 7);
+        print(v % 8);
+        print(v / 16);
+        v = v + 200;
+        k = k + 1;
+    }
+    // a step too large for the counter rule
+    let mut z: i64 = 0;
+    let mut q: i64 = 0;
+    while z < 100 && q < 8 {
+        print(z % 7);
+        print(z / 8);
+        z = z - 9000000000000000000;
+        q = q + 1;
+    }
+}
+
+fn two_steps() -> void {
+    let mut s: i64 = 0;
+    let mut i: i64 = 0;
+    while i < 100 {
+        i = i + 7;
+        if i % 3 == 0 {
+            i = i + 9;
+        }
+        s = s * 31 + i % 8 + i / 4 + i % 101;
+        i = i + 1;
+    }
+    print(s);
+    print(i);
+    // the inner loop moves the outer counter past its own guard
+    let mut o: i64 = 0;
+    let mut t: i64 = 0;
+    while o < 100 {
+        let mut j: i64 = 0;
+        while j < 3 {
+            o = o + 50;
+            j = j + 1;
+        }
+        t = t * 31 + o % 101 + o % 128;
+        o = o + 1;
+    }
+    print(t);
+    print(o);
+}
+
+fn not_counters() -> void {
+    let mut x: i64 = 0;
+    let mut k: i64 = 0;
+    while k < 20 {
+        x = x - 3;
+        print(x % 7 + x % 8 * 100 + x / 4 * 10000);
+        k = k + 1;
+    }
+    // a counter that also jumps
+    let mut y: i64 = 0;
+    let mut n: i64 = 0;
+    while y < 10 && n < 12 {
+        y = y + 1;
+        if y == 5 {
+            y = -40;
+        }
+        print(y % 8 + y % 7 * 100);
+        n = n + 1;
+    }
+    // two bindings of one name
+    let mut a: i64 = 0;
+    while a < 5 {
+        a = a + 1;
+    }
+    print(a % 8);
+    if a == 5 {
+        let mut a: i64 = 0;
+        while a > -30 {
+            a = a - 7;
+            print(a % 8);
+            print(a % 3);
+        }
+    }
+}
+
+// loop_arith in small, and accumulators around the reach of the unsigned
+// remainder (about 4.4e10 for 1000000007).
+fn accumulators() -> void {
+    let mut i: i64 = 0;
+    let mut p: i64 = 1;
+    let mut q: i64 = 1000000006;
+    let mut r: i64 = 1000000006;
+    let mut s: i64 = 5;
+    let mut t: i64 = 6;
+    let mut u: i64 = 2;
+    let mut v: i64 = 274176;
+    let mut w: i64 = 65536;
+    let mut odd: i64 = 0;
+    while i < 1000 {
+        p = (p * 31 + i) % 1000000007;
+        q = (q * 44 + i) % BIG;
+        r = (r * 45 + i) % 1000000007;
+        s = (s * 600000000000000000 + 3) % 7;
+        t = (t * 1000000000000000000 + i) % 7;
+        u = (u * 4611686018427387000 + i) % 3;
+        v = (v * 33000000000000 + i) % 274177;
+        w = (w * 100000000000000 + i) % 65537;
+        odd = odd + (p & 1) + q % 3 + r % 4;
+        i = i + 1;
+    }
+    print(p);
+    print(q);
+    print(r);
+    print(s);
+    print(t);
+    print(u);
+    print(v);
+    print(w);
+    print(odd);
+}
+
+fn negative_accumulators() -> void {
+    let mut i: i64 = 0;
+    let mut a: i64 = 1;
+    let mut b: i64 = -5;
+    let mut d: i64 = 3;
+    let mut e: i64 = 1;
+    let mut f: i64 = 0;
+    while i < 200 {
+        a = (a * 31 - i) % 1000;
+        b = (b * 3 + i) % 1000;
+        d = (d + 5 - 10) % 7;
+        e = (e * 9223372036854775 + i) % 1000000007;
+        // feeds on a value that goes negative
+        f = (f + a) % 64;
+        if i % 17 == 0 {
+            print(a % 8 + a / 8);
+            print(b % 8 + b / 8);
+            print(d % 4);
+            print(e % 16);
+            print(e / 16);
+            print(f % 8 + f / 4);
+        }
+        i = i + 1;
+    }
+}
+
+fn hidden_assignments() -> void {
+    let mut m: i64 = 0;
+    let mut l: i64 = 0;
+    let mut k: i64 = 0;
+    while k < 12 {
+        m = (m + 1) % 5;
+        l = (l + 1) % 5;
+        match k {
+            3 => m = -9,
+            _ => print(0),
+        }
+        if k == 6 {
+            with l -> alias {
+                print(alias % 4);
+            }
+        }
+        print(m % 4);
+        print(l % 4);
+        k = k + 1;
+    }
+    let (g, h) = (-13, 14);
+    print(g % 4);
+    print(h % 4);
+}
+
+fn main() -> void {
+    edges(-9223372036854775807 - 1);
+    edges(-9223372036854775807);
+    edges(-1000000008);
+    edges(-65537);
+    edges(-65536);
+    edges(-7);
+    edges(-1);
+    edges(0);
+    edges(1);
+    edges(65535);
+    edges(65536);
+    edges(1000000006);
+    edges(1000000007);
+    edges(9223372036854775806);
+    edges(9223372036854775807);
+    more(-9223372036854775807 - 1);
+    more(-274178);
+    more(-3);
+    more(274177);
+    more(2147483647);
+    more(9223372036854775807);
+    print(m7(-9223372036854775807 - 1));
+    print(m7(9223372036854775807));
+    print(m16(-17));
+    counters();
+    wraps();
+    two_steps();
+    not_counters();
+    accumulators();
+    negative_accumulators();
+    hidden_assignments();
+    // the index reaches 4: it must still trap
+    let cells = [10, 20, 30, 40];
+    let mut j: i64 = 0;
+    let mut sum: i64 = 0;
+    while j < 4 {
+        sum = sum + cells[j] + cells[j % 4];
+        j = j + 1;
+    }
+    print(sum);
+    let mut t: i64 = 0;
+    while t < 4 {
+        t = t + 1;
+        print(cells[t]);
+    }
+}
