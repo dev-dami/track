@@ -1210,13 +1210,16 @@ fn ng_ml_kill(cands: i64, at: i64) -> i64 {
     return vset(cands, at + ML_KIND, -1);
 }
 
-// A constant of the walk: no local hides one (ng_ml_bind), so names decide.
+// A constant of the walk. A local bound now hides it (a top-level `let`
+// of the prelude, which the walk does not visit); the body's own bindings,
+// which may not be bound yet, are the walk's to find (ng_ml_bind).
 fn ng_ml_const(c: i64, n: i64) -> i64 {
     let k = nk(c, n);
     if k == K_INT {
         return na(c, n);
     }
-    if k == K_VAR && ni(c, na(c, n), NI_CONSTOK) == 1 && !is_qualified(c, na(c, n)) {
+    if k == K_VAR && ni(c, na(c, n), NI_CVAR) == -1 && ni(c, na(c, n), NI_CONSTOK) == 1
+        && !is_qualified(c, na(c, n)) {
         return ni(c, na(c, n), NI_CONSTVAL);
     }
     return -1;
@@ -6347,6 +6350,8 @@ fn ng_function_pass(c: i64, f: i64, prelude: i64) -> i64 {
                 ng_stmt(c, vget(prelude, p));
                 p = p + 1;
             }
+            // a prelude `let mut` ran ng_ml_run before the later bindings
+            ng_set(c, NG_MUTDONE, 0);
         }
         ng_block_v(c, ne(c, f), returns != 1);
     }
