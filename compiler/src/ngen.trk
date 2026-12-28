@@ -94,7 +94,9 @@ const NG_IMPORTS = 66; // (library, symbol) text pairs of the imported functions
 const NG_IMPFIX = 67;  // (code position, import id) fixups of their call sites
 const NG_EXTERNS = 68; // name id -> 1 + K_EXTERN node, 0 when the name is not imported
 const NG_PRIMTAG = 69; // name id -> NGT_* tag of a runtime/builtin name, 0 for any other name
-const NG_SLOTS = 70;
+const NG_TEMPV = 70;   // life.trk LT_TEMP vector: by node, consumer of a temp-autofree call
+const NG_PLACEV = 71;  // life.trk LT_PLACE vector: by node, PL_* (0: not a site)
+const NG_SLOTS = 72;
 
 // Tags of the runtime and builtin names the backend lowers at the call
 // site (NG_PRIMTAG). They make the name tests a table lookup on the name
@@ -167,6 +169,23 @@ fn ng_tag_build(c: i64) -> i64 {
     ng_tag_put(c, tags, "abort", NGT_ABORT);
     ng_tag_put(c, tags, "exit", NGT_EXIT);
     return tags;
+}
+
+// life_temp_of / life_place_of read through vectors cached per program.
+fn ng_temp_of(c: i64, n: i64) -> i64 {
+    let t = ng(c, NG_TEMPV);
+    if t <= 0 || n < 0 || n >= vlen(t) {
+        return -1;
+    }
+    return vget(t, n);
+}
+
+fn ng_place_of(c: i64, n: i64) -> i64 {
+    let p = ng(c, NG_PLACEV);
+    if p <= 0 || n < 0 || n >= vlen(p) {
+        return PL_NONE;
+    }
+    return vget(p, n);
 }
 
 // ------------------------------------------------------------ frame
@@ -363,7 +382,7 @@ fn ng_cell(c: i64, count: i64) -> i64 {
 // placement plan (life.trk, `life_place_of`) says stack, and no `return`
 // of the function hands its local to a call (`ng_bar_walk`).
 fn ng_stack_site(c: i64, n: i64) -> bool {
-    if life_place_of(c, n) != PL_STACK {
+    if ng_place_of(c, n) != PL_STACK {
         return false;
     }
     let bars = ng(c, NG_NOSTACK);
@@ -664,7 +683,7 @@ fn ng_auto_base(c: i64) -> i64 {
 
 // After `let name = v` stored the value in slot `k`.
 fn ng_auto_let(c: i64, v: i64, k: i64, name: i64) -> i64 {
-    if life_place_of(c, v) != PL_AUTO {
+    if ng_place_of(c, v) != PL_AUTO {
         return 0;
     }
     let auto = ng(c, NG_AUTO);
@@ -890,7 +909,7 @@ fn ng_rs_call(c: i64, v: i64) -> bool {
 
 // True when site `n` writes the current function's return slot.
 fn ng_into_rs(c: i64, n: i64) -> bool {
-    return ng(c, NG_RS) != -1 && life_place_of(c, n) == PL_RET;
+    return ng(c, NG_RS) != -1 && ng_place_of(c, n) == PL_RET;
 }
 
 // `let name = f(..)` of a stack ret-slot call: the callee writes a frame
@@ -919,7 +938,7 @@ fn ng_assign_rs(c: i64, n: i64) -> bool {
     if nk(c, target) != K_VAR || ni(c, na(c, target), NI_CVAR) < 0 || !ng_rs_call(c, v) {
         return false;
     }
-    let place = life_place_of(c, v);
+    let place = ng_place_of(c, v);
     if place != PL_STACK && place != PL_AUTO {
         return false;
     }
@@ -3230,7 +3249,7 @@ fn ng_get_regs(c: i64, n: i64) -> bool {
         return false;
     }
     let f = ng_call_target(c, n);
-    if f < 0 || nk(c, f) != K_FN || life_ret_slot_fn(c, f) || life_temp_of(c, n) >= 0 {
+    if f < 0 || nk(c, f) != K_FN || life_ret_slot_fn(c, f) || ng_temp_of(c, n) >= 0 {
         return false;
     }
     let mut g = ng_forward(c, f, 0);
@@ -3932,7 +3951,7 @@ fn ng_call(c: i64, n: i64, args: i64) -> i64 {
     while vlen(temps) > 0 && vget(temps, vlen(temps) - 3) == -1 {
         vtrunc(temps, vlen(temps) - 3);
     }
-    let consumer = life_temp_of(c, n);
+    let consumer = ng_temp_of(c, n);
     if consumer == n {
         ng_free_temp(c, ng_temp_code(c, n));
         return x_mov_rax_imm(b, 0);
@@ -3963,7 +3982,7 @@ fn ng_free_temp(c: i64, code: i64) -> i64 {
 // Heap cell in rax of literal `n`: kept in a slot for its consumer when
 // the plan makes it a temporary (card L13c). rax is unchanged.
 fn ng_temp_cell(c: i64, n: i64) -> i64 {
-    let consumer = life_temp_of(c, n);
+    let consumer = ng_temp_of(c, n);
     if consumer >= 0 {
         let temps = ng(c, NG_TEMPS);
         vpush(temps, consumer);
@@ -3982,7 +4001,7 @@ fn ng_has_temps(c: i64, n: i64) -> bool {
         if nk(c, a) == K_ADDR {
             a = na(c, a);
         }
-        if life_temp_of(c, a) == n {
+        if ng_temp_of(c, a) == n {
             return true;
         }
         i = i + 1;
@@ -4644,7 +4663,7 @@ fn ng_acc_temp_arg(c: i64, call: i64, a: i64) -> i64 {
     if nk(c, e) == K_ADDR {
         e = na(c, e);
     }
-    if life_temp_of(c, e) == call {
+    if ng_temp_of(c, e) == call {
         return e;
     }
     return -1;
@@ -4896,7 +4915,7 @@ fn ng_find_acc_in(c: i64, f: i64, l: i64, autos: i64) -> i64 {
     while i < list_len(c, l) {
         let n = list_at(c, l, i);
         let k = nk(c, n);
-        if k == K_LET && life_place_of(c, nd(c, n)) == PL_AUTO {
+        if k == K_LET && ng_place_of(c, nd(c, n)) == PL_AUTO {
             vpush(autos, na(c, n));
         }
         if k == K_RETURN && ng_is_acc_return(c, f, na(c, n)) {
@@ -6086,6 +6105,18 @@ fn generate_native_for(c: i64, target: i64) -> i64 {
     let state = vfill(vnew_cap(NG_SLOTS), NG_SLOTS, 0);
     vset(c, CX_GEN, state);
     ng_set(c, NG_PRIMTAG, ng_tag_build(c));
+    // the lifecycle table is final before code generation starts
+    let life = ck(c, CK_LIFE);
+    let mut tempv: i64 = 0;
+    let mut placev: i64 = 0;
+    if vlen(life) > LT_TEMP {
+        tempv = vget(life, LT_TEMP);
+    }
+    if vlen(life) > LT_PLACE {
+        placev = vget(life, LT_PLACE);
+    }
+    ng_set(c, NG_TEMPV, tempv);
+    ng_set(c, NG_PLACEV, placev);
     ng_set(c, NG_CODE, vnew_cap(1048576));
     ng_set(c, NG_DATA, vnew_cap(65536));
     ng_set(c, NG_BOUND, vnew());
