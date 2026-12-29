@@ -1,0 +1,192 @@
+// Scalar structs and `return`s hidden inside expressions of the inlined
+// callee: every shape must either write the scalar target or keep a cell.
+struct V { x: i64, y: i64 }
+
+fn other(k: i64) -> V {
+    let a: i64 = k + 10;
+    return V { x: a, y: k + 20 };
+}
+
+fn call_in_if_let(p: &V) -> V {
+    let z = if p.x > 0 { return other(p.x); } else { 0 };
+    return V { x: p.x + z, y: p.y };
+}
+
+fn lit_in_if_let(p: &V) -> V {
+    let z = if p.x > 3 { return V { x: p.y, y: p.x }; } else { 1 };
+    return V { x: p.x + z, y: p.y };
+}
+
+fn call_in_cond(p: &V) -> V {
+    if (if p.x > 5 { return other(p.y % 7); } else { true }) {
+        return V { x: p.x + 2, y: p.y };
+    }
+    return V { x: 0, y: 0 };
+}
+
+fn lit_in_cond(p: &V) -> V {
+    if (if p.x > 5 { return V { x: p.y, y: p.x }; } else { true }) {
+        return V { x: p.x + 2, y: p.y };
+    }
+    return V { x: 0, y: 0 };
+}
+
+fn call_in_field(p: &V) -> V {
+    return V { x: p.x + 1, y: if p.x > 4 { return other(p.x % 3); } else { p.y + 1 } };
+}
+
+fn lit_in_field(p: &V) -> V {
+    return V { x: p.y, y: if p.x > 4 { return V { x: p.y % 5, y: p.x }; } else { p.x + 1 } };
+}
+
+fn call_in_while(p: &V) -> V {
+    let mut i: i64 = 0;
+    while i < 3 {
+        if i == p.x % 4 {
+            return other(i);
+        }
+        i = i + 1;
+    }
+    return V { x: p.x + 1, y: p.y };
+}
+
+fn lit_in_while(p: &V) -> V {
+    let mut i: i64 = 0;
+    while i < 3 {
+        let t = if i == p.x % 4 { return V { x: p.y, y: i + p.x }; } else { i };
+        i = t + 1;
+    }
+    return V { x: p.x + 1, y: p.y };
+}
+
+fn lit_in_operand(p: &V) -> V {
+    let z = 2 + (if p.x % 2 == 0 { return V { x: p.x + 1, y: p.y + p.x }; } else { 3 });
+    return V { x: p.x + z, y: p.y };
+}
+
+fn two_levels(p: &V) -> V {
+    let q = lit_in_if_let(p);
+    let z = if q.x > 6 { return lit_in_field(p); } else { q.y };
+    return V { x: q.x + 1, y: z };
+}
+
+fn two_levels_lit(p: &V) -> V {
+    let z = if p.x > 2 { if p.y > 2 { return V { x: p.y - 1, y: p.x - 1 }; } else { 4 } } else { 5 };
+    return V { x: p.x + z, y: p.y + z };
+}
+
+fn pair(p: &V, k: i64) -> V {
+    return V { x: p.x + k, y: p.y + 1 };
+}
+
+fn show(a: i64, b: i64) -> void {
+    print(a);
+    print(b);
+}
+
+fn t_call_in_if_let() -> void {
+    let mut s = V { x: 1, y: 2 };
+    s = call_in_if_let(&s);
+    show(s.x, s.y);
+}
+
+fn t_lit_in_if_let() -> void {
+    let mut s = V { x: 1, y: 2 };
+    let mut i: i64 = 0;
+    while i < 8 {
+        s = lit_in_if_let(&s);
+        show(s.x, s.y);
+        i = i + 1;
+    }
+}
+
+fn t_cond() -> void {
+    let mut s = V { x: 1, y: 2 };
+    let mut t = V { x: 1, y: 2 };
+    let mut i: i64 = 0;
+    while i < 8 {
+        s = call_in_cond(&s);
+        t = lit_in_cond(&t);
+        show(s.x, s.y);
+        show(t.x, t.y);
+        i = i + 1;
+    }
+}
+
+fn t_field() -> void {
+    let mut s = V { x: 1, y: 2 };
+    let mut t = V { x: 1, y: 2 };
+    let mut i: i64 = 0;
+    while i < 8 {
+        s = call_in_field(&s);
+        t = lit_in_field(&t);
+        show(s.x, s.y);
+        show(t.x, t.y);
+        i = i + 1;
+    }
+}
+
+fn t_while() -> void {
+    let mut s = V { x: 1, y: 2 };
+    let mut t = V { x: 1, y: 2 };
+    let mut i: i64 = 0;
+    while i < 8 {
+        s = call_in_while(&s);
+        t = lit_in_while(&t);
+        show(s.x, s.y);
+        show(t.x, t.y);
+        i = i + 1;
+    }
+}
+
+fn t_operand() -> void {
+    let mut s = V { x: 1, y: 2 };
+    let mut i: i64 = 0;
+    while i < 8 {
+        s = lit_in_operand(&s);
+        show(s.x, s.y);
+        i = i + 1;
+    }
+}
+
+fn t_levels() -> void {
+    let mut s = V { x: 1, y: 2 };
+    let mut t = V { x: 1, y: 2 };
+    let mut i: i64 = 0;
+    while i < 8 {
+        s = two_levels(&s);
+        t = two_levels_lit(&t);
+        show(s.x, s.y);
+        show(t.x, t.y);
+        i = i + 1;
+    }
+}
+
+// a `return` of the caller among the arguments of the scalar assignment
+fn ret_in_arg(k: i64) -> V {
+    let mut s = V { x: 1, y: 2 };
+    let mut i: i64 = 0;
+    while i < 6 {
+        s = pair(&s, if i == k { return V { x: 70 + s.x, y: 80 + s.y }; } else { i });
+        i = i + 1;
+    }
+    return V { x: s.x, y: s.y };
+}
+
+fn t_ret_in_arg() -> void {
+    let a = ret_in_arg(3);
+    show(a.x, a.y);
+    let b = ret_in_arg(9);
+    show(b.x, b.y);
+}
+
+fn main() -> void {
+    t_call_in_if_let();
+    t_lit_in_if_let();
+    t_cond();
+    t_field();
+    t_while();
+    t_operand();
+    t_levels();
+    t_ret_in_arg();
+}

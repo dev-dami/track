@@ -490,34 +490,30 @@ fn ng_sr_arg(c: i64, st: i64, n: i64, i: i64) -> bool {
     return ng_sr_list(c, inner, ne(c, f));
 }
 
-// Every `return` under `l` is a literal of the struct written into the
-// caller's target, and no other literal is.
-fn ng_sr_rets(c: i64, l: i64, decl: i64) -> bool {
+// Every `return` of `f`, wherever it sits (`rets_walk` follows every
+// expression child), is a literal of the struct written into the caller's
+// target. The plan gives PL_RET to return values only, so no other site of
+// the body writes that target either.
+fn ng_sr_rets(c: i64, f: i64, decl: i64) -> bool {
+    let rets = life_fn_rets(c, f);
     let mut i: i64 = 0;
-    while i < list_len(c, l) {
-        let n = list_at(c, l, i);
-        let k = nk(c, n);
-        if k == K_RETURN {
-            let v = na(c, n);
-            if v < 0 || nk(c, v) != K_SINIT || struct_def(c, na(c, v)) != decl || ng_place_of(c, v) != PL_RET {
-                return false;
-            }
-        } else if k == K_IF {
-            if !ng_sr_rets(c, nb(c, n), decl) || !ng_sr_rets(c, nc(c, n), decl) {
-                return false;
-            }
-        } else if k == K_LET {
-            if ng_place_of(c, nd(c, n)) == PL_RET {
-                return false;
-            }
-        } else if k == K_ASSIGN {
-            if ng_place_of(c, nb(c, n)) == PL_RET {
-                return false;
-            }
+    while i < vlen(rets) {
+        let v = na(c, vget(rets, i));
+        if v < 0 || nk(c, v) != K_SINIT || struct_def(c, na(c, v)) != decl || ng_place_of(c, v) != PL_RET {
+            return false;
         }
         i = i + 1;
     }
     return true;
+}
+
+// No `return` inside expression `n`: the arguments of a call that writes a
+// scalar struct are generated with the struct as the return target, so a
+// `return` of this function among them would write the wrong one.
+fn ng_sr_no_ret(c: i64, n: i64) -> bool {
+    let rets = vnew();
+    rets_walk(c, n, rets);
+    return vlen(rets) == 0;
 }
 
 fn ng_sr_list(c: i64, st: i64, l: i64) -> bool {
@@ -653,7 +649,7 @@ fn ng_sr_walk(c: i64, st: i64, n: i64, pos: i64) -> bool {
                 return false;
             }
             let f = ng_sr_inline(c, st, v);
-            if f < 0 || !ng_sr_rets(c, ne(c, f), vget(st, SR_DECL)) {
+            if f < 0 || !ng_sr_rets(c, f, vget(st, SR_DECL)) || !ng_sr_no_ret(c, v) {
                 return false;
             }
             return ng_sr_walk(c, st, v, 2);
@@ -1348,7 +1344,9 @@ fn ng_rs_name(c: i64, name: i64) -> i64 {
 // Register r = the cell address of target `t`.
 fn ng_rs_addr(c: i64, t: i64, r: i64) -> i64 {
     if t <= 0 - NG_SR_TARGET {
-        // no cell behind a scalar struct: the scan proved every use inlines
+        // No cell behind a scalar struct. Unreachable: `ng_sr_walk` allows
+        // the target only for `s = f(..)` with `f` inlined, every `return`
+        // of `f` a literal of s (`ng_sr_rets`) and none in the arguments.
         return vpush(ng(c, NG_MISSING), intern(c, "scalar_struct_needs_a_cell"));
     }
     if t >= 0 {
