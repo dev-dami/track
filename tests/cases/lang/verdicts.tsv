@@ -50,3 +50,5 @@ top_let_field	1	error[E0200]: 'x' is a top-level variable; functions can't use i
 top_let_lens	1	error[E0200]: 'x' is a top-level variable; functions can't use it (pass it as a parameter or make it a const)	let mut x = 5; fn f() -> void { with x -> y { print(y); } }
 top_let_shadow	0	-	let x = 1; fn f<T>(x: T) -> T { return x; } fn g() -> i64 { let x = 2; return x; } print(f(x) + g());
 top_let_deref	1	error[E0200]: 'r' is a top-level variable; functions can't use it (pass it as a parameter or make it a const)	let x = 1; let r = &x; fn main() -> void { print("Hello, Track!"); print(*r); }
+script_block_fn	1	error[E0200]: 'x' is a top-level variable; functions can't use it (pass it as a parameter or make it a const)	let x = 5; if true { fn read() -> i64 { return x; } }
+nested_generic_fn	1	error[E0200]: 'x' is a top-level variable; functions can't use it (pass it as a parameter or make it a const)	let x = 5; fn outer() -> void { fn read<T>(t: T) -> i64 { return x; } }
