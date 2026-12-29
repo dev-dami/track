@@ -202,9 +202,12 @@ hello() { printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":
 bye() { printf '%s\n' '{"jsonrpc":"2.0","id":3,"method":"shutdown"}' '{"jsonrpc":"2.0","method":"exit"}' | frame; }
 
 # Broken edits end the zygote early. No process of the server may remain.
-# A private copy of trackc tells its processes apart.
-own="$scratch/trackc-own"
+# A private copy of trackc tells its processes apart, under a name of this
+# run's own: a copy named the same in a parallel run would be counted here.
+own="$scratch/own.$$"
 cp "$trackc" "$own"
+# ps truncates comm to 15 bytes, so compare the name it would print.
+own_comm=$(printf %.15s "$(basename "$own")")
 running() {
     n=0
     for exe in /proc/[0-9]*/exe; do
@@ -232,17 +235,20 @@ await() {
 }
 
 # `sample_zombies SESSION N`: wait for the Nth publishDiagnostics of that
-# session, then count the dead processes of this session's private copy. A
-# zombie keeps its name but loses its exe, so `comm` is what tells it apart.
+# session, then count the dead processes of this run's private copy. A zombie
+# keeps its name but loses its exe, so `comm` is what tells it apart, and the
+# copy's name is this run's own.
 sample_zombies() {
     await "$scratch/$1.raw" "$2"
-    ps -e -o stat=,comm= | awk '$2 == "trackc-own" && $1 ~ /^Z/ { n++ } END { print n + 0 }' >> "$scratch/$1.zombies"
+    ps -e -o stat=,comm= | awk -v own="$own_comm" '$2 == own && $1 ~ /^Z/ { n++ } END { print n + 0 }' >> "$scratch/$1.zombies"
 }
 
 # A prefix helper dies when the imports it holds already fail: the zygote
 # must reap it, close its pipes and retire it, leaving no zombie child for
 # the rest of the session, and the edits after it are checked by its own
-# fallback.
+# fallback. The second edit keeps the import: the fallback must notice that
+# the prefix it holds no longer matches the files on disk and check the
+# buffer from scratch instead of replaying the dead helper's error.
 dead="$scratch/deadprefix"
 mkdir "$dead"
 printf 'fn dep_fn() -> i64 { return undeclared_name; }\n' > "$dead/dep.trk"
@@ -252,14 +258,15 @@ printf 'fn dep_fn() -> i64 { return undeclared_name; }\n' > "$dead/dep.trk"
     hello
     doc didOpen "file://$dead/main.trk" 'import \"dep\";\nfn main() -> i64 { return dep_fn(); }\n'
     sample_zombies deadprefix 1
-    doc didChange "file://$dead/main.trk" 'fn main() -> i64 { return 0; }\n'
+    printf 'fn dep_fn() -> i64 { return 7; }\n' > "$dead/dep.trk"
+    doc didChange "file://$dead/main.trk" 'import \"dep\";\nfn main() -> i64 { return dep_fn() + 1; }\n'
     sample_zombies deadprefix 2
     bye
 } | timeout 60 "$own" lsp > "$scratch/deadprefix.raw" || true
 unframe < "$scratch/deadprefix.raw" | grep publishDiagnostics > "$scratch/deadprefix.out" || true
 check prefix_helper_reaped '[ "$(sort -u "$scratch/deadprefix.zombies" | tr -d "\n")" = 0 ] &&
     [ "$(wc -l < "$scratch/deadprefix.out")" = 2 ] &&
-    grep -q "Undeclared variable" "$scratch/deadprefix.out" &&
+    grep -q "undeclared_name" "$scratch/deadprefix.out" &&
     sed -n 2p "$scratch/deadprefix.out" | grep -q "\"diagnostics\":\[\]"'
 
 # The scratch directory vanishes mid-session: warm (.trk) and cold (.md)
