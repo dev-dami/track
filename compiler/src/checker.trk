@@ -75,7 +75,8 @@ const CK_LIFELOOP = 34;  // life.trk: the innermost loop being walked (LL_*), -1
 const CK_CONSTSLOTS = 35; // variable slots of the top-level constants
 const CK_TOPLETS = 36;    // names of script locals, for diagnostics after their scope closes
 const CK_SCRIPT = 37;     // checking top-level statements, including their nested blocks
-const CK_SLOTS = 38;
+const CK_IMPORTS = 38;    // single-item std imports: alias name -> exported name
+const CK_SLOTS = 39;
 
 fn ck(c: i64, slot: i64) -> i64 { return vget(cx(c, CX_CHK), slot); }
 fn ck_set(c: i64, slot: i64, v: i64) -> i64 { return vset(cx(c, CX_CHK), slot, v); }
@@ -591,6 +592,11 @@ fn check_use(c: i64, n: i64) -> i64 {
             }
             if alias >= 0 && list_len(c, imports) == 1 {
                 fn_register(c, alias, vget(exports, idx + 1));
+                let aliases = ck(c, CK_IMPORTS);
+                while vlen(aliases) <= alias {
+                    vpush(aliases, -1);
+                }
+                vset(aliases, alias, item);
             } else if alias >= 0 {
                 fn_register(c, intern(c, text_cat3(name_text(c, alias), "::", name_text(c, item))), vget(exports, idx + 1));
             } else {
@@ -655,6 +661,10 @@ fn lookup(c: i64, name: i64) -> i64 {
 }
 
 fn declare(c: i64, name: i64, ty: i64, mutable: i64) -> i64 {
+    // Branch and loop bindings disappear before the script scope closes.
+    if ck(c, CK_SCRIPT) == 1 {
+        set_add(ck(c, CK_TOPLETS), name);
+    }
     let v = vars(c);
     let slot = var_count(c);
     vpush(v, name);
@@ -833,7 +843,7 @@ fn top_let_error(c: i64, n: i64, name: i64) -> i64 {
 }
 
 fn missing_variable(c: i64, n: i64, name: i64) -> i64 {
-    if set_has(ck(c, CK_TOPLETS), name) {
+    if ck(c, CK_SCRIPT) == 0 && set_has(ck(c, CK_TOPLETS), name) {
         return top_let_error(c, n, name);
     }
     return cfail(c, n, text_cat3("Undeclared variable ", quoted(c, name), "."));
@@ -2745,7 +2755,7 @@ fn check_function(c: i64, n: i64, is_macro: bool) -> i64 {
 fn check_lens(c: i64, n: i64) -> i64 {
     let target = na(c, n);
     let slot = lookup(c, target);
-    if slot < 0 && set_has(ck(c, CK_TOPLETS), target) {
+    if slot < 0 && ck(c, CK_SCRIPT) == 0 && set_has(ck(c, CK_TOPLETS), target) {
         return top_let_error(c, n, target);
     }
     if slot < 0 || vf(c, slot, V_STATE) != ST_ACTIVE {
@@ -3582,6 +3592,13 @@ fn check_expr(c: i64, n: i64) -> i64 {
         return 0;
     }
     if k == K_CALL {
+        // A single-item alias has no :: suffix for the backends to strip.
+        // Resolve it before argument, ownership and code generation passes.
+        let aliases = ck(c, CK_IMPORTS);
+        let name = na(c, n);
+        if name < vlen(aliases) && vget(aliases, name) >= 0 && ni(c, name, NI_FN) < 0 {
+            node_set_a(c, n, vget(aliases, name));
+        }
         check_call_target(c, n, na(c, n));
         check_call_args(c, n);
         note_instantiation(c, n);
@@ -3785,6 +3802,7 @@ fn checker_init(c: i64) -> i64 {
     ck_set(c, CK_LENSLOCK, vnew());
     ck_set(c, CK_PARAMS, vnew());
     ck_set(c, CK_TOPLETS, vnew());
+    ck_set(c, CK_IMPORTS, vnew());
     ck_set(c, CK_FNNAMES, vnew_cap(1024));
     ck_set(c, CK_NOSUGGEST, vnew());
     ck_set(c, CK_LOOP, -1);
@@ -3947,8 +3965,7 @@ fn script_statement(k: i64) -> bool {
 }
 
 // The statements run together before main's body. Close their scope before
-// checking functions, retaining only the names for diagnostics. Taking them
-// from the slots includes every binding of a destructuring pattern.
+// checking functions, retaining only the names for diagnostics.
 fn check_script(c: i64, from: i64) -> i64 {
     ck_set(c, CK_SCRIPT, 1);
     let pre = snapshot(c);
@@ -3962,11 +3979,6 @@ fn check_script(c: i64, from: i64) -> i64 {
         i = i + 1;
     }
     ck_set(c, CK_SCRIPT, 0);
-    let mut slot = vget(pre, 0);
-    while slot < var_count(c) {
-        set_add(ck(c, CK_TOPLETS), vf(c, slot, V_NAME));
-        slot = slot + 1;
-    }
     return restore(c, pre);
 }
 
@@ -3992,27 +4004,37 @@ fn check_items(c: i64, from: i64, pend: i64) -> i64 {
                 ty = ck(c, CK_TY_VOID);
             }
             vpush(ck(c, CK_CONSTSLOTS), declare(c, na(c, n), ty, 0));
-        } else if k == K_LET || k == K_LETD {
+        } else if k == K_USE {
+            check_use(c, n);
+        } else if script_statement(k) {
             script = true;
         }
         i = i + 1;
     }
-    // Pass 2: isolate script locals, even from functions declared earlier.
-    if script {
-        check_script(c, from);
-    }
+    // Pass 2: re-type constants with forward declarations visible.
     let mut j: i64 = from;
     while j < vlen(items) {
         let n = vget(items, j);
-        if !script || !script_statement(nk(c, n)) {
+        if nk(c, n) == K_CONST {
             check_expr(c, n);
-            if nk(c, n) == K_CONST {
-                vpush(ck(c, CK_CONSTSLOTS), var_count(c) - 1);
-            }
+            vpush(ck(c, CK_CONSTSLOTS), var_count(c) - 1);
         }
         j = j + 1;
     }
-    // Pass 3: generic function bodies, once per instantiation.
+    // Pass 3: isolate script locals, even from functions declared earlier.
+    if script {
+        check_script(c, from);
+    }
+    let mut p = from;
+    while p < vlen(items) {
+        let n = vget(items, p);
+        let k = nk(c, n);
+        if k != K_USE && k != K_CONST && (!script || !script_statement(k)) {
+            check_expr(c, n);
+        }
+        p = p + 1;
+    }
+    // Pass 4: generic function bodies, once per instantiation.
     check_instantiations(c, from, pend);
     return 0;
 }
