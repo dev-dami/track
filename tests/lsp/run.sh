@@ -374,7 +374,10 @@ edited() {
     (cd "$2" && "$trackc" check main.trk) > "$scratch/$1.cli" 2>&1 || true
     message=$(sed -n 's/^error\[[A-Z0-9]*\]: //p' "$scratch/$1.cli" | head -1)
     at=$(sed -n 's/^ *--> //p' "$scratch/$1.cli" | head -1)
-    check "$1" '[ -n "$message" ] && grep -qF -- "$at: $message" "$scratch/$1.edit"'
+    # an error in the buffer is published without its position in the message
+    want="$at: $message"
+    case $at in main.trk:*) want="\"$message\"" ;; esac
+    check "$1" '[ -n "$message" ] && grep -qF -- "$want" "$scratch/$1.edit"'
 }
 std_main='import \"dep\";\nimport \"std/fs\";\nfn main() -> i64 { return dep_f(); }\n'
 near="$scratch/std_near"
@@ -387,6 +390,24 @@ mkdir "$ret"
 printf 'fn dep_f() -> i64 { for i in fs::file_exists("a") { return i; } return 0; }\n' > "$ret/dep.trk"
 parity std_return_type "$ret" "$std_main"
 edited std_return_type_edit "$ret" "$std_main"
+
+# A std import before a file import registers its functions first, which
+# picks the suggestion among equally near names.
+tie="$scratch/std_tie"
+mkdir "$tie"
+printf 'fn fsxyfile_close() -> i64 { return 0; }\nimport "std/fs";\n' > "$tie/dep.trk"
+tie_main='import \"std/fs\";\nimport \"dep\";\nfn main() -> i64 { return fsabfile_close(0); }\n'
+parity std_tie "$tie" "$tie_main"
+edited std_tie_edit "$tie" "$tie_main"
+
+# A function of the buffer named like a qualified call of an import takes
+# that call: its argument count is checked against the buffer's function.
+tail_dir="$scratch/call_tail"
+mkdir "$tail_dir"
+printf 'import "math/vec";\nfn dep_f() -> i64 { return vec::dot(1); }\n' > "$tail_dir/dep.trk"
+tail_main='import \"dep\";\nfn dot(a: i64, b: i64) -> i64 { return a + b; }\nfn main() -> i64 { return dep_f(); }\n'
+parity call_tail "$tail_dir" "$tail_main"
+edited call_tail_edit "$tail_dir" "$tail_main"
 
 if [ "$update" = 0 ]; then
     echo "lsp sessions: $pass passed, $fail failed"

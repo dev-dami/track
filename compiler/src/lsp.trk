@@ -726,7 +726,7 @@ fn lsp_warm_check(c: i64, z: i64, tag: i64, pre: i64) -> i64 {
         return quit(LSP_MISS);
     }
     if pre != 0 {
-        if !lsp_reusable(c, root) {
+        if !lsp_reusable(c, root, vget(pre, 4)) {
             return quit(LSP_FULL);
         }
         vset(c, CX_MAINFILE, 0);
@@ -769,9 +769,25 @@ fn lsp_warm_check(c: i64, z: i64, tag: i64, pre: i64) -> i64 {
 
 // --------------------------------------------- reusing the imports' check
 
+// The last segments of the qualified calls in the loaded imports. A function
+// of the buffer named like one captures them: the checker and lifecycle
+// inference fall back to that bare name (`vec::dot` to a `fn dot`).
+fn lsp_call_tails(c: i64) -> i64 {
+    let tails = vnew();
+    let count = node_count(c);
+    let mut i: i64 = 0;
+    while i < count {
+        if nk(c, i) == K_CALL && na(c, i) >= 0 && is_qualified(c, na(c, i)) {
+            set_add(tails, last_segment(c, na(c, i)));
+        }
+        i = i + 1;
+    }
+    return tails;
+}
+
 // Run symbols, check and lifecycle inference over the loaded imports, which
 // every later check then keeps: [item count, CK_PENDING length, record
-// count, lifecycle warnings]. Exits on an error; returns 0 when the result
+// count, lifecycle warnings, lsp_call_tails]. Exits on an error; returns 0 when the result
 // cannot be reused (the check pass itself warned).
 fn lsp_prefix(c: i64) -> i64 {
     collect_symbols(c);
@@ -790,11 +806,12 @@ fn lsp_prefix(c: i64) -> i64 {
         i = i + 1;
     }
     vtrunc(warn, 0);
-    let pre = vnew_cap(4);
+    let pre = vnew_cap(5);
     vpush(pre, vlen(cx(c, CX_ITEMS)));
     vpush(pre, vlen(ck(c, CK_PENDING)));
     vpush(pre, vlen(life_records(c)));
     vpush(pre, held);
+    vpush(pre, lsp_call_tails(c));
     return pre;
 }
 
@@ -803,13 +820,16 @@ fn lsp_prefix(c: i64) -> i64 {
 // import, under names the imports neither declare nor call: the pass over
 // the imports saw every use they make of any other name. No import of it may
 // have an alias or export list, which change what such a use means, and a
-// std import of it must leave the function table as the imports left it.
-fn lsp_reusable(c: i64, root: i64) -> bool {
+// std import of it must come after the file imports (the order of the
+// function table picks among equally near suggestions) and leave that table
+// as the imports left it.
+fn lsp_reusable(c: i64, root: i64, tails: i64) -> bool {
     let table = ck(c, CK_LIFE);
     let callee = vget(table, LT_CALLEE);
     let runtime = vget(table, LT_RTBYNAME);
     let unknown = ck(c, CK_NOSUGGEST);
     let mut declared = false;
+    let mut std_seen = false;
     let mut i: i64 = 0;
     while i < list_len(c, root) {
         let item = list_at(c, root, i);
@@ -824,7 +844,9 @@ fn lsp_reusable(c: i64, root: i64) -> bool {
             if use_changes_functions(c, item) {
                 return false;
             }
-            if declared && !is_builtin_module(normalize_module_path(na(c, item))) {
+            if is_builtin_module(normalize_module_path(na(c, item))) {
+                std_seen = true;
+            } else if declared || std_seen {
                 return false;
             }
         } else if k == K_FN || k == K_CONST {
@@ -832,7 +854,7 @@ fn lsp_reusable(c: i64, root: i64) -> bool {
             let name = na(c, item);
             if ni(c, name, NI_FN) >= 0 || ni(c, name, NI_CONST) >= 0 || ni(c, name, NI_TYPEKIND) != 0
                 || ni(c, name, NI_VARIANT) >= 0 || ni(c, name, NI_FNKNOWN) == 1 || ni(c, name, NI_EXTERN) >= 0
-                || ni(c, name, NI_VARSLOT) >= 0 {
+                || ni(c, name, NI_VARSLOT) >= 0 || set_has(tails, name) {
                 return false;
             }
             if name < vlen(callee) && (vget(callee, name) != C_UNSET || vget(runtime, name) >= 0) {
@@ -1216,9 +1238,43 @@ fn lsp_check(s: i64, diags: i64, path: i64, text: i64, line0: i64, doc: i64) -> 
     if doc >= 0 {
         status = lsp_check_warm(s, tag, path, deadline);
     }
+    let warm = status >= 0;
     if status < 0 {
         status = lsp_check_cold(s, tag, deadline);
     }
+    let from = sb_size(diags);
+    lsp_collect(s, diags, tag, path, line0, doc, status, secs);
+    if warm && status != LSP_TIMEOUT && text_eq(env_get("TRACK_LSP_VERIFY"), "1") {
+        lsp_verify(s, diags, from, tag, path, line0, doc);
+    }
+    return 0;
+}
+
+// TRACK_LSP_VERIFY=1: check the buffer again from scratch, and report to
+// stderr a warm check whose diagnostics (those in `diags` from `from` on)
+// differ.
+fn lsp_verify(s: i64, diags: i64, from: i64, tag: i64, path: i64, line0: i64, doc: i64) -> i64 {
+    let secs: i64 = text_of_int(lsp_timeout());
+    let status = lsp_check_cold(s, tag, clock_ms() + lsp_timeout() * 1000);
+    if status == LSP_TIMEOUT {
+        return 0;
+    }
+    let full = sb_new();
+    sb_add(full, "[");
+    lsp_collect(s, full, tag, path, line0, -1, status, secs);
+    let all: i64 = sb_text(diags);
+    let got: i64 = str_substr(all, from, text_len(all) - from);
+    let all_full: i64 = sb_text(full);
+    let want: i64 = str_substr(all_full, 1, text_len(all_full) - 1);
+    if !text_eq(got, want) {
+        eprint(text_cat3("LSP_VERIFY_DIFF ", vget(vget(s, LS_DOCS), doc), text_cat3("\n  incremental: ", got, text_cat("\n  full: ", want))));
+    }
+    return 0;
+}
+
+// Append the diagnostics of a finished check to `diags`, and with `doc` >= 0
+// take its completion symbols.
+fn lsp_collect(s: i64, diags: i64, tag: i64, path: i64, line0: i64, doc: i64, status: i64, secs: i64) -> i64 {
     if status == LSP_NOIO {
         return lsp_diag(diags, line0, 0, 1, "E0000", "trackc: cannot write to the scratch directory");
     }
