@@ -1,7 +1,7 @@
 # Language-level tests ported from the Rust stage0 suites
-# (integration_tests.rs, codegen_semantics_tests.rs, regression_tests.rs,
-# soundness_tests.rs, logic_and_soundness_strict_tests.rs, checker_tests.rs,
-# lexer_tests.rs, parser_tests.rs, performance_tests.rs). The Rust tests
+# (integration, codegen-semantics, regression, soundness,
+# logic-and-soundness-strict, checker, lexer, parser and performance). The
+# stage0 tests
 # drove stage0's library; these drive trackc with the same sources and the
 # same (or stricter) expectations. Data lives in tests/cases/lang/.
 
@@ -48,7 +48,7 @@ t_bitwise_vs_logical_or_precedence() {
     stdout_is '1\n' "precedence"
 }
 
-# lexer_tests.rs: `trackc tokens` dumps match goldens that list the same
+# lexer: `trackc tokens` dumps match goldens that list the same
 # token kinds the Rust tests asserted.
 t_lexer_token_dumps() {
     local s
@@ -70,7 +70,7 @@ t_lexer_invalid_character() {
     starts "$ERR" "error[E0001]: unexpected character" "check diagnostic"
 }
 
-# integration_tests.rs ------------------------------------------------------
+# integration --------------------------------------------------------------
 
 t_valid_examples_compile_and_run() {
     local e
@@ -151,7 +151,7 @@ t_generics_monomorphization() {
     stdout_is '5\n10\n1\n2\n1\n2\n' "generics"
 }
 
-# codegen_semantics_tests.rs ------------------------------------------------
+# codegen semantics ---------------------------------------------------------
 
 # A static x86-64 ELF: ET_EXEC, machine x86-64, no PT_INTERP (no loader).
 t_executables_are_static_elf() {
@@ -238,7 +238,7 @@ t_int64_min_div_minus_one_flushes_and_raises_sigfpe() {
     sigfpe_case minmod 'fn main()->i64{ print(3); let m = -1; let a = -9223372036854775807 - 1; print(a % m); return 0; }' '3\n'
 }
 
-# performance_tests.rs: same inputs and the same 5 s ceilings, on trackc.
+# performance: same inputs and the same 5 s ceilings, on trackc.
 
 now_ms() { echo $(($(date +%s%N) / 1000000)); }
 

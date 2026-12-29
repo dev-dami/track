@@ -28,7 +28,7 @@ identity(b)        // T = i64  →  identity__Ti64
 pair(1, true)      // T = i32, U = bool  →  pair__Ti32_Ubool
 ```
 
-Each distinct `(name, concrete types)` pair produces one mangled function (`name__{params}`) emitted as ordinary Cranelift code. Call sites are rewritten to the mangled name before checking and code generation, so the checker sees only concrete bodies.
+Each distinct `(name, concrete types)` pair produces one mangled function (`name__{params}`) emitted as an ordinary machine-code function. Call sites are rewritten to the mangled name before checking and code generation, so the checker sees only concrete bodies.
 
 ## Nested Generic Calls
 
@@ -56,4 +56,4 @@ identity(y)   // error: cannot infer T — annotate y first
 ## See Also
 
 - `examples/generics.trk` — working demo (`identity`, `pair`, nested calls)
-- `src/mono.rs` (deleted with the Rust compiler) — the Rust monomorphization pass; `trackc` emits one C function per template instead (see SPEC.md)
+- `compiler/src/symbols.trk` — the mangled-name table the call sites are rewritten against
