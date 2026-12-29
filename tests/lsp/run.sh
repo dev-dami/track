@@ -377,11 +377,10 @@ mkdir "$sizes"
 printf 'const N = -1; fn dep_f(a: [i64; N]) -> i64 { return 0; }\n' > "$sizes/dep.trk"
 parity size_order "$sizes" 'import \"dep\";\nconst M = -2;\nfn main() -> i64 { let a: [i64; M] = [1]; return 0; }\n'
 
-# An aliased std import changes what an import's call means: the alias is the
-# only name the import's near miss can suggest.
+# An aliased std import changes what an import's call means.
 aliased="$scratch/aliased"
 mkdir "$aliased"
-printf 'fn dep_f(x: i64) -> i64 { return qxqxy(x); }\n' > "$aliased/dep.trk"
+printf 'fn dep_f(x: i64) -> i64 { return qxqxz(x); }\n' > "$aliased/dep.trk"
 parity alias_import "$aliased" 'import \"dep\";\nimport \"std/fs\" as qxqxz :: { file_close };\nfn main() -> i64 { return dep_f(0); }\n'
 
 # A plain std import registers functions the imports' calls then resolve to:

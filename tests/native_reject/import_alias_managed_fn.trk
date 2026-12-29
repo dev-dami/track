@@ -1,0 +1,8 @@
+// A single-item alias is the imported function under another name, so the
+// managed guard must judge the export the call reaches: qx(0) frees a file
+// handle the compiler owns.
+import "std/fs" as qx :: { file_close };
+
+fn main() -> void {
+    qx(0);
+}

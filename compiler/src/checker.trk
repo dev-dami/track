@@ -1947,10 +1947,17 @@ fn levenshtein_capped(x: i64, b: i64, cap: i64) -> i64 {
     return d;
 }
 
-fn check_call_target(c: i64, n: i64, name: i64) -> i64 {
+// The functions the compiler frees for you: calling one is an error under
+// whichever name reached it, an alias included.
+fn check_managed_call(c: i64, n: i64, name: i64) -> i64 {
     if name == ck(c, CK_ID_FREE) || name == ck(c, CK_ID_STR_FREE) || name == ck(c, CK_ID_VEC_FREE) || name == ck(c, CK_ID_FILE_CLOSE) {
         return cfail(c, n, text_cat3(quoted(c, name), " is managed automatically by the compiler.", " Linear types are freed at their spend points — do not call this directly."));
     }
+    return 0;
+}
+
+fn check_call_target(c: i64, n: i64, name: i64) -> i64 {
+    check_managed_call(c, n, name);
     let target = last_segment(c, name);
     if fn_known(c, name) || fn_known(c, target) {
         return 0;
@@ -3706,6 +3713,9 @@ fn check_expr(c: i64, n: i64) -> i64 {
         let name = na(c, n);
         check_call_target(c, n, name);
         if name < vlen(aliases) && vget(aliases, name) >= 0 && ni(c, name, NI_FN) < 0 {
+            // The rewrite puts the export behind the alias: the managed guard
+            // must judge the name the call will actually reach.
+            check_managed_call(c, n, vget(aliases, name));
             node_set_a(c, n, vget(aliases, name));
         }
         check_call_args(c, n);
