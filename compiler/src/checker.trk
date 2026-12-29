@@ -3699,13 +3699,15 @@ fn check_expr(c: i64, n: i64) -> i64 {
     }
     if k == K_CALL {
         // A single-item alias has no :: suffix for the backends to strip.
-        // Resolve it before argument, ownership and code generation passes.
+        // Resolve it before argument, ownership and code generation passes,
+        // and validate the alias itself: the exported name it stands for is
+        // not registered on its own.
         let aliases = ck(c, CK_IMPORTS);
         let name = na(c, n);
+        check_call_target(c, n, name);
         if name < vlen(aliases) && vget(aliases, name) >= 0 && ni(c, name, NI_FN) < 0 {
             node_set_a(c, n, vget(aliases, name));
         }
-        check_call_target(c, n, na(c, n));
         check_call_args(c, n);
         note_instantiation(c, n);
         return check_list(c, nb(c, n));

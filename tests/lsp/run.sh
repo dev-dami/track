@@ -231,6 +231,37 @@ await() {
     done
 }
 
+# `sample_zombies SESSION N`: wait for the Nth publishDiagnostics of that
+# session, then count the dead processes of this session's private copy. A
+# zombie keeps its name but loses its exe, so `comm` is what tells it apart.
+sample_zombies() {
+    await "$scratch/$1.raw" "$2"
+    ps -e -o stat=,comm= | awk '$2 == "trackc-own" && $1 ~ /^Z/ { n++ } END { print n + 0 }' >> "$scratch/$1.zombies"
+}
+
+# A prefix helper dies when the imports it holds already fail: the zygote
+# must reap it, close its pipes and retire it, leaving no zombie child for
+# the rest of the session, and the edits after it are checked by its own
+# fallback.
+dead="$scratch/deadprefix"
+mkdir "$dead"
+printf 'fn dep_fn() -> i64 { return undeclared_name; }\n' > "$dead/dep.trk"
+: > "$scratch/deadprefix.raw"
+: > "$scratch/deadprefix.zombies"
+{
+    hello
+    doc didOpen "file://$dead/main.trk" 'import \"dep\";\nfn main() -> i64 { return dep_fn(); }\n'
+    sample_zombies deadprefix 1
+    doc didChange "file://$dead/main.trk" 'fn main() -> i64 { return 0; }\n'
+    sample_zombies deadprefix 2
+    bye
+} | timeout 60 "$own" lsp > "$scratch/deadprefix.raw" || true
+unframe < "$scratch/deadprefix.raw" | grep publishDiagnostics > "$scratch/deadprefix.out" || true
+check prefix_helper_reaped '[ "$(sort -u "$scratch/deadprefix.zombies" | tr -d "\n")" = 0 ] &&
+    [ "$(wc -l < "$scratch/deadprefix.out")" = 2 ] &&
+    grep -q "Undeclared variable" "$scratch/deadprefix.out" &&
+    sed -n 2p "$scratch/deadprefix.out" | grep -q "\"diagnostics\":\[\]"'
+
 # The scratch directory vanishes mid-session: warm (.trk) and cold (.md)
 # checks each publish a framed diagnostic, and nothing else reaches stdout.
 gone="$scratch/gone"
@@ -346,10 +377,11 @@ mkdir "$sizes"
 printf 'const N = -1; fn dep_f(a: [i64; N]) -> i64 { return 0; }\n' > "$sizes/dep.trk"
 parity size_order "$sizes" 'import \"dep\";\nconst M = -2;\nfn main() -> i64 { let a: [i64; M] = [1]; return 0; }\n'
 
-# An aliased std import changes what an import's call means.
+# An aliased std import changes what an import's call means: the alias is the
+# only name the import's near miss can suggest.
 aliased="$scratch/aliased"
 mkdir "$aliased"
-printf 'fn dep_f(x: i64) -> i64 { return qxqxz(x); }\n' > "$aliased/dep.trk"
+printf 'fn dep_f(x: i64) -> i64 { return qxqxy(x); }\n' > "$aliased/dep.trk"
 parity alias_import "$aliased" 'import \"dep\";\nimport \"std/fs\" as qxqxz :: { file_close };\nfn main() -> i64 { return dep_f(0); }\n'
 
 # A plain std import registers functions the imports' calls then resolve to:
