@@ -2,6 +2,12 @@
 struct Box<T> { val: T }
 struct Pair<T, U> { a: T, b: U }
 struct List<T> { head: T, n: i64 }
+struct Node<T> { v: T, next: Box<Box<T>> }
+
+fn depth<T>(x: T) -> T {
+    let n = Node { v: x, next: Box { val: Box { val: x } } };
+    return n.next.val.val;
+}
 
 fn unwrap<T>(b: Box<T>) -> T {
     return b.val;
@@ -71,4 +77,6 @@ fn main() {
         l.n = l.n + 2;
         print(l.head + l.n);
     }
+
+    print(depth(12));
 }

@@ -339,7 +339,7 @@ fn subst_params(c: i64, t: i64, params: i64, args: i64, depth: i64) -> i64 {
             return t;
         }
         let inner = subst_list(c, nb(c, t), params, args, depth);
-        return node2(c, T_CUSTOM, generic_instance(c, tmpl, inner, depth), inner, npos(c, t));
+        return node2(c, T_CUSTOM, generic_instance(c, tmpl, inner, depth), inner, -1);
     }
     if k == T_TUPLE {
         return node1(c, T_TUPLE, subst_list(c, na(c, t), params, args, depth), npos(c, t));
@@ -415,7 +415,8 @@ fn resolve_generics(c: i64) -> i64 {
             cur = n;
         }
         let k = nk(c, n);
-        if k == T_CUSTOM {
+        // nodes without a position were made here or by the checker
+        if k == T_CUSTOM && npos(c, n) >= 0 {
             let mut tmpl: i64 = -1;
             if ni(c, na(c, n), NI_TYPEKIND) == 3 {
                 tmpl = template_of(c, ni(c, na(c, n), NI_TYPENODE));
