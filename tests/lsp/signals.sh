@@ -41,7 +41,10 @@ scratch=$(mktemp -d)
 server=
 writer=
 cleanup() {
-    [ -n "$writer" ] && : > "$scratch/writer.close"
+    if [ -n "$writer" ]; then
+        : > "$scratch/writer.close"
+        kill -9 "$writer" 2>/dev/null
+    fi
     [ -n "$server" ] && kill -9 "$server" 2>/dev/null
     rm -rf "$scratch"
 }

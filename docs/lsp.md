@@ -110,8 +110,8 @@ Any LSP client: run the command `trackc` with the argument `lsp`, for
 tests/lsp/run.sh path/to/trackc
 ```
 
-replays the recorded sessions in `tests/lsp/cases/`. With Python 3 it
-also checks signal handling while an import is blocked on a FIFO.
+replays the recorded sessions in `tests/lsp/cases/`. It also checks signal
+handling while an import is blocked on a FIFO (`tests/lsp/signals.sh`).
 `--update` re-records them.
 
 ## Syntax Highlighting
