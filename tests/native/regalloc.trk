@@ -1,0 +1,51 @@
+// Exercise overlapping and disjoint slot lifetimes, including scalar fields.
+struct Pair { x: i64, y: i64 }
+
+fn twist(p: &Pair, n: i64) -> Pair {
+    return Pair { x: p.y + n, y: p.x * 3 - n };
+}
+
+fn mix(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
+    let mut x = a;
+    while x < 20 { x = x + 7; }
+    return x + b * 3 + c * 5 + d * 7 + e * 11 + f * 13;
+}
+
+fn pressure(n: i64, m: i64) -> i64 {
+    let a = n + m;
+    let b = n - m;
+    let c = a * b;
+    let d = a + c;
+    let e = b - c;
+    let f = d * e;
+    let g = f - a;
+    let h = g + b;
+    let mut pair = Pair { x: a + h, y: c + g };
+    let v = mix(h, g, f, e, d, c);
+    if n < 0 { return a + c - e + g - v + pair.y; }
+    let mut sum = v + mix(b, a, b, d, f, h);
+    let mut i: i64 = 0;
+    while i < 7 {
+        let before = pair.y;
+        for j in 1..5 {
+            pair = twist(&pair, j + i);
+            sum = sum + pair.x + before;
+            if j == m { sum = sum + mix(j, i, m, n, pair.x, pair.y); }
+        }
+        pair.x = pair.x + before;
+        i = i + 1;
+    }
+    return sum + pair.y + a + b + c + d + e + f + g + h;
+}
+
+fn rec(n: i64) -> i64 {
+    if n < 2 { return n; }
+    return rec(n - 1) + rec(n - 2);
+}
+
+fn main() -> void {
+    print(pressure(-5, 2));
+    print(pressure(9, 6));
+    print(pressure(5, 3));
+    print(rec(21));
+}

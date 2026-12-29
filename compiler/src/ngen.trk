@@ -55,7 +55,7 @@ const NG_ACC = 27;     // accumulator slot of an accumulator-recursive function 
 const NG_ACCFN = 28;   // that function
 const NG_ACCTOP = 29;  // its loop head
 const NG_CLOB = 30;    // the function runs `syscall` sequences that clobber r8/r9
-const NG_VOLX = 31;    // the function clobbers volatile registers (calls, syscalls, scratch-heavy prims)
+const NG_CLOBBERS = 31; // volatile register clobber positions in trial code
 const NG_STACKARGS = 32; // the current function takes its arguments on the stack (> 6 parameters)
 const NG_FRAMELESS = 33; // the current function has no rbp frame
 const NG_ACCLVL = 34;  // inlining depth (NG_EXITS length) the accumulator loop belongs to
@@ -71,7 +71,7 @@ const NG_ACCRET = 43;  // accumulator loop: guard jumps waiting for the loop's e
 const NG_STRLEN = 44;  // (string slot, length slot) pairs hoisted by enclosing store-free loops
 const NG_CHOIST = 45;  // (handle slot, data slot, length slot) triples hoisted by enclosing loops
 const NG_PUREC = 46;   // ng_pure also accepts collection get/set/len (header-preserving)
-const NG_CELLFRAME = 47; // the current function holds a stack cell (keeps its rbp frame)
+const NG_CELLFRAME = 47; // the function needs rbp for a stack cell or unwinding
 const NG_NOSTACK = 48; // literals of the current function refused stack cells (0: none)
 const NG_AUTO = 49;    // (slot, site, name) triples: heap-autofree locals live here (L12a)
 const NG_AUTOBASE = 50; // NG_AUTO length at the entry of each inlined body (parallels NG_EXITS)
@@ -100,15 +100,19 @@ const NG_PRELUDE = 72; // prelude node list of the function being generated (-1:
 const NG_MUT = 73;     // (let node, bound) pairs: the current function's ranged `let mut`s
 const NG_MUTDONE = 74; // NG_MUT holds the current function's pairs
 const NG_LENHINT = 75; // (string slot, length slot) pairs `ng_len_hints` found for the next `while` (0: none)
-const NG_DISCARD = 76; // 1: the collection set being generated has no reader
+const NG_DISCARD = 76; // 1: the collection set/push being generated has no reader
 const NG_SRMAP = 77;     // slot -> struct node of a scalarized struct whose first field is in that slot (-1)
 const NG_SRCAND = 78;    // `let` nodes of the current function to scalarize (-1: not scanned)
-const NG_ARGREGS = 79; // 1 in the final pass when no slot uses an argument register
+const NG_ARGREGS = 79; // try direct argument moves in the unpinned final pass
 const NG_ARGOP = 80;   // stack of (kind, value) pairs for nested direct calls
 const NG_LOOPS = 81;     // stack of (breaks, continues, NG_AUTO mark): the loops being generated
 const NG_JOWN = 82;      // (site, slot) of locals some jump frees (`life_jump_frees`)
-const NG_LENS = 83;    // promoted lens blocks being generated (`ng_lens`)
-const NG_SLOTS = 84;
+const NG_FIRST = 83;    // first and last trial-code offsets per slot (inclusive)
+const NG_LAST = 84;
+const NG_LOOPSTART = 85; // outermost loop in the trial pass
+const NG_ORDER = 86;    // allocation worklist, hottest slots first
+const NG_LENS = 87;    // promoted lens blocks being generated (`ng_lens`)
+const NG_SLOTS = 88;
 const NG_SR_TARGET = 1000000; // a ret-slot target `-NG_SR_TARGET - slot` is a scalarized struct
 
 // Tags of the runtime and builtin names the backend lowers at the call
@@ -224,19 +228,36 @@ fn ng_disp(c: i64, k: i64) -> i64 {
 
 // Register holding slot k (-1: memory); counts the use in the first pass.
 fn ng_reg(c: i64, k: i64) -> i64 {
-    if ng(c, NG_PASS) == 1 {
-        let uses = ng(c, NG_USE);
-        if vlen(uses) <= k {
-            vfill(uses, k + 1 - vlen(uses), 0);
+    let state = cx(c, CX_GEN);
+    if vget(state, NG_PASS) == 1 {
+        let uses = vget(state, NG_USE);
+        let first = vget(state, NG_FIRST);
+        let last = vget(state, NG_LAST);
+        let pos = vlen(vget(state, NG_CODE));
+        let mut d = vget(state, NG_DEPTH);
+        if d > 6 { d = 6; }
+        let weight = 1 << (3 * d);
+        // Usually slots are first touched in creation order. Cells and
+        // nested expressions can leave gaps, filled on demand.
+        let n = vlen(uses);
+        if k >= n {
+            if k > n {
+                vfill(uses, k - n, 0);
+                vfill(first, k - n, 0);
+                vfill(last, k - n, 0);
+            }
+            vpush(uses, weight);
+            vpush(first, pos);
+            vpush(last, pos);
+        } else {
+            let prev = vget(uses, k);
+            if prev == 0 { vset(first, k, pos); }
+            vset(last, k, pos);
+            vset(uses, k, prev + weight);
         }
-        let mut d = ng(c, NG_DEPTH);
-        if d > 6 {
-            d = 6;
-        }
-        vset(uses, k, vget(uses, k) + (1 << (3 * d)));
         return -1;
     }
-    let regs = ng(c, NG_REG);
+    let regs = vget(state, NG_REG);
     if k < vlen(regs) {
         return vget(regs, k);
     }
@@ -386,6 +407,15 @@ fn ng_arg_reg(i: i64) -> i64 {
     return 1;
 }
 
+// Record the clobber in the same coordinate system as ng_reg. No trial
+// offset is compared with a final offset: register moves change code size.
+fn ng_clobber(c: i64) -> i64 {
+    if ng(c, NG_PASS) == 1 {
+        vpush(ng(c, NG_CLOBBERS), x_here(ncode(c)));
+    }
+    return 0;
+}
+
 // Call function `name` (id) with `nargs` words already pushed.
 fn ng_call_id(c: i64, name: i64, nargs: i64) -> i64 {
     if nargs <= 6 {
@@ -402,7 +432,7 @@ fn ng_call_id(c: i64, name: i64, nargs: i64) -> i64 {
 
 // The call itself: arguments already in registers (or pushed, > 6).
 fn ng_call_regs(c: i64, name: i64, nargs: i64) -> i64 {
-    ng_set(c, NG_VOLX, 1);
+    ng_clobber(c);
     let pos = x_call(ncode(c));
     let fix = ng(c, NG_CALLS);
     vpush(fix, pos);
@@ -431,6 +461,15 @@ fn ng_call_args_reg(c: i64, args: i64, count: i64) -> bool {
         vpush(ops, k);
         vpush(ops, ng(c, NG_OPV));
         if k > 0 {
+            // Moving another argument first could destroy a deferred
+            // source in an argument register. Keep the push/pop path.
+            if k == 2 {
+                let r = ng_reg(c, ng(c, NG_OPV));
+                if (r == 6 || r == 7 || r == 10 || r == 11) && r != ng_arg_reg(i) {
+                    vtrunc(ops, base);
+                    return false;
+                }
+            }
             deferred = true;
         } else {
             if deferred && nk(c, n) != K_STR && nk(c, n) != K_INT && !ng_arith(c, n, 4) {
@@ -2649,9 +2688,10 @@ fn ng_bind_args(c: i64, params: i64, args: i64, assigned: i64) -> i64 {
             q = q + 1;
         }
         if !fixed {
-            ng_gen(c, a);
+            let slot = ng_slot(c);
+            ng_gen_into(c, a, slot);
             vpush(stk, 2);
-            vpush(stk, ng_temp(c));
+            vpush(stk, slot);
         } else if ng_fold(c, a) {
             vpush(stk, 1);
             vpush(stk, ng(c, NG_OPV));
@@ -3140,6 +3180,8 @@ fn ng_call_guarded(c: i64, f: i64, args: i64) -> bool {
     ng_patch_all(c, to_call);
     let mut i: i64 = 0;
     while i < count {
+        // The unpinned path installs arguments one at a time.
+        ng_clobber(c);
         let slot = ni(c, list_at(c, params, i * 2), NI_CVAR);
         if slot >= 0 {
             ng_load_to(c, slot, ng_arg_reg(i));
@@ -3439,24 +3481,49 @@ fn ng_prim(c: i64, name: i64, args: i64, count: i64) -> bool {
         let z = vnew();
         let ik = ng_opnd(c, list_at(c, args, 1));
         let iv = ng(c, NG_OPV);
+        // A resident handle or index need not pass through rax or rcx.
+        // Keep the trial evaluation order for every nontrivial operand.
+        let handle = list_at(c, args, 0);
+        let mut base: i64 = -1;
+        if ng(c, NG_PASS) == 2 && ng_opnd(c, handle) == 2 {
+            base = ng_reg(c, ng(c, NG_OPV));
+        }
         if ik == 1 && iv >= 0 && iv < 1 << 24 {
-            // constant index: compare the length with it, load at a fixed offset
-            ng_gen(c, list_at(c, args, 0));
-            x_test_rax(b);
+            if base < 0 {
+                ng_gen(c, handle);
+                base = 0;
+            }
+            x_rr(b, 133, base, base);
             vpush(z, x_jcc(b, 4));
-            x_mi(b, 7, 0, 8, iv);            // cmp qword [rax + 8], i
+            x_mi(b, 7, base, 8, iv);         // cmp qword [base + 8], i
             vpush(z, x_jcc(b, 6));           // jbe: len <= i
-            x_rm(b, 139, 0, 0, 0);           // mov rax, [rax]
-            x_rm(b, 139, 0, 0, iv * 8);      // mov rax, [rax + i*8]
+            x_rm(b, 139, 0, base, 0);
+            x_rm(b, 139, 0, 0, iv * 8);
             return ng_cold_back(c, z, 0, -1, x_here(b)) >= 0;
         }
-        ng_gen2_coll(c, list_at(c, args, 0), list_at(c, args, 1));
-        x_test_rax(b);
+        let mut index: i64 = -1;
+        if ik == 2 && ng(c, NG_PASS) == 2 { index = ng_reg(c, iv); }
+        if index >= 0 {
+            if base < 0 {
+                ng_gen(c, handle);
+                base = 0;
+            }
+        } else if base >= 0 {
+            ng_gen(c, list_at(c, args, 1));
+            index = 0;
+        } else {
+            ng_gen2_coll(c, handle, list_at(c, args, 1));
+            base = 0;
+            index = 1;
+        }
+        x_rr(b, 133, base, base);
         vpush(z, x_jcc(b, 4));
-        x_rm(b, 59, 1, 0, 8);            // cmp rcx, [rax + 8]
+        x_rm(b, 59, index, base, 8);
         vpush(z, x_jcc(b, 3));
-        x_rm(b, 139, 0, 0, 0);           // mov rax, [rax]
-        x_rmx(b, 0, 139, 0, 0, 1, 3, 0); // mov rax, [rax + rcx*8]
+        let mut data: i64 = 0;
+        if index == 0 { data = 1; }
+        x_rm(b, 139, data, base, 0);
+        x_rmx(b, 0, 139, 0, data, index, 3, 0);
         return ng_cold_back(c, z, 0, -1, x_here(b)) >= 0;
     }
     if count == 3 && tag == NGT_COLL_SET {
@@ -3511,6 +3578,8 @@ fn ng_prim(c: i64, name: i64, args: i64, count: i64) -> bool {
         return true;
     }
     if count == 2 && tag == NGT_COLL_PUSH {
+        let disc = ng(c, NG_DISCARD) == 1;
+        ng_set(c, NG_DISCARD, 0);
         ng_gen2(c, list_at(c, args, 0), list_at(c, args, 1));
         let slow = vnew();
         x_test_rax(b);
@@ -3518,14 +3587,19 @@ fn ng_prim(c: i64, name: i64, args: i64, count: i64) -> bool {
         x_rm(b, 139, 2, 0, 8);           // mov rdx, [rax + 8]
         x_rm(b, 59, 2, 0, 16);           // cmp rdx, [rax + 16]
         vpush(slow, x_jcc(b, 4));
-        ng_set(c, NG_VOLX, 1);
+        ng_clobber(c);
         x_rm(b, 139, 6, 0, 0);           // mov rsi, [rax]
         x_rmx(b, 0, 137, 1, 6, 2, 3, 0); // mov [rsi + rdx*8], rcx
-        x_mov_rr(b, 6, 2);
-        x_ri(b, 0, 6, 1);
-        x_rm(b, 137, 6, 0, 8);           // mov [rax + 8], rsi
-        x_mov_rr(b, 0, 2);
-        ng_set(c, NG_VOLX, 1);
+        // The data pointer dies at the store. Only a used result needs
+        // the old length in rdx; otherwise increment it in place.
+        if disc {
+            x_ri(b, 0, 2, 1);
+            x_rm(b, 137, 2, 0, 8);
+        } else {
+            x_rm(b, 141, 6, 2, 1);
+            x_rm(b, 137, 6, 0, 8);
+            x_mov_rr(b, 0, 2);
+        }
         return ng_cold_back(c, slow, intern(c, "track_i64_collection_push"), 2, x_here(b)) >= 0;
     }
     if count == 1 && tag == NGT_STRLEN && ng(c, NG_DEPTH) > 0 {
@@ -4495,6 +4569,7 @@ fn ng_op_rcx(c: i64, op: i64) -> i64 {
             x_bytes2(b, 49, 192);   // xor eax, eax
         }
         x_bytes2(b, 235, 10 + 3 * m); // jmp past the idiv
+        ng_clobber(c);
         let pos = x_call(b);
         let fix = ng(c, NG_CALLS);
         vpush(fix, pos);
@@ -5600,11 +5675,11 @@ fn ng_call_body(c: i64, n: i64, args: i64) -> i64 {
             }
             if ng(c, NG_STACKARGS) == 1 {
                 ng_tail_frame(c, 0);
-            } else if ng(c, NG_FRAMELESS) == 0 {
+            } else {
                 ng_unframe(c);
             }
         } else {
-            ng_set(c, NG_VOLX, 1); // needs the rbp frame
+            ng_set(c, NG_CELLFRAME, 1); // ng_tail_frame needs rbp
             ng_tail_frame(c, arity);
         }
         let pos = x_jmp(b);
@@ -5620,7 +5695,7 @@ fn ng_call_body(c: i64, n: i64, args: i64) -> i64 {
     let tag = ng_tag(c, target);
     if tag == NGT_SYSCALL6 {
         ng_set(c, NG_CLOB, 1);
-        ng_set(c, NG_VOLX, 1);
+        ng_clobber(c);
         if ng(c, NG_TARGET) != 0 {
             // no Linux kernel: the OS layer's os_syscall(nr, a..e) (the
             // runtime never passes a sixth argument)
@@ -5638,11 +5713,11 @@ fn ng_call_body(c: i64, n: i64, args: i64) -> i64 {
             k = k + 1;
         }
         ng_set(c, NG_CLOB, 1);
-        ng_set(c, NG_VOLX, 1);
+        ng_clobber(c);
         return ng_libc_call(c, nr);
     }
     if tag == NGT_MEMSET {
-        ng_set(c, NG_VOLX, 1);
+        ng_clobber(c);
         return x_memset(b);
     }
     if tag == NGT_LOAD64 {
@@ -5721,9 +5796,8 @@ fn ng_assign_auto(c: i64, n: i64) -> bool {
     return true;
 }
 
-// True when statement `n` is a call to the collection set primitive, whose
-// result nothing reads (NG_DISCARD).
-fn ng_stmt_set(c: i64, n: i64) -> bool {
+// Statement calls whose collection result nothing reads (NG_DISCARD).
+fn ng_stmt_coll(c: i64, n: i64) -> bool {
     let k = nk(c, n);
     if k != K_CALL && k != K_MACROCALL {
         return false;
@@ -5735,7 +5809,8 @@ fn ng_stmt_set(c: i64, n: i64) -> bool {
         return false;
     }
     let args = nb(c, n);
-    if list_len(c, args) != 3 {
+    let count = list_len(c, args);
+    if count != 3 && count != 2 {
         return false;
     }
     let mut target = name;
@@ -5746,7 +5821,8 @@ fn ng_stmt_set(c: i64, n: i64) -> bool {
     if f < 0 {
         return false;
     }
-    return ng_tag(c, na(c, f)) == NGT_COLL_SET;
+    let tag = ng_tag(c, na(c, f));
+    return (count == 3 && tag == NGT_COLL_SET) || (count == 2 && tag == NGT_COLL_PUSH);
 }
 
 // A statement whose value is unused.
@@ -5791,7 +5867,7 @@ fn ng_stmt(c: i64, n: i64) -> i64 {
             return ng_index_direct(c, na(c, target), nb(c, target), true, 0);
         }
     }
-    if (k == K_CALL || k == K_MACROCALL) && ng_stmt_set(c, n) {
+    if (k == K_CALL || k == K_MACROCALL) && ng_stmt_coll(c, n) {
         ng_set(c, NG_DISCARD, 1);
         let r = ng_gen(c, n);
         ng_set(c, NG_DISCARD, 0);
@@ -5875,6 +5951,9 @@ fn ng_assign_local(c: i64, n: i64) -> bool {
         }
     }
     ng_gen(c, r);
+    // The destination is still needed after evaluating the RHS, which
+    // can itself contain calls or introduce temporary slots.
+    ng_reg(c, t);
     x_rm(b, ng_op_rm(op) - 2, 0, 5, d);
     return true;
 }
@@ -5912,8 +5991,34 @@ fn ng_align(c: i64) -> i64 {
     return 0;
 }
 
-fn ng_loop_enter(c: i64) -> i64 { return ng_set(c, NG_DEPTH, ng(c, NG_DEPTH) + 1); }
-fn ng_loop_leave(c: i64) -> i64 { return ng_set(c, NG_DEPTH, ng(c, NG_DEPTH) - 1); }
+// Every slot touched in a loop interferes for the whole loop. The
+// outermost interval subsumes nested loops, including rotated latches,
+// continue targets and inlined accumulator recursion.
+fn ng_loop_enter(c: i64) -> i64 {
+    if ng(c, NG_DEPTH) == 0 {
+        ng_set(c, NG_LOOPSTART, x_here(ncode(c)));
+    }
+    return ng_set(c, NG_DEPTH, ng(c, NG_DEPTH) + 1);
+}
+
+fn ng_loop_leave(c: i64) -> i64 {
+    ng_set(c, NG_DEPTH, ng(c, NG_DEPTH) - 1);
+    if ng(c, NG_DEPTH) == 0 && ng(c, NG_PASS) == 1 {
+        let start = ng(c, NG_LOOPSTART);
+        let end = x_here(ncode(c));
+        let first = ng(c, NG_FIRST);
+        let last = ng(c, NG_LAST);
+        let mut i: i64 = 0;
+        while i < vlen(last) {
+            if vget(last, i) >= start {
+                if vget(first, i) > start { vset(first, i, start); }
+                vset(last, i, end);
+            }
+            i = i + 1;
+        }
+    }
+    return 0;
+}
 
 // Open the jump lists of a loop body; `ng_jumps_to` patches them.
 fn ng_jumps_begin(c: i64) -> i64 {
@@ -7501,6 +7606,9 @@ fn ng_gen(c: i64, n: i64) -> i64 {
         let v = ng_temp(c);
         return ng_assign_place(c, target, v);
     }
+    // A return inside an expression may have temporary pushes below it.
+    // Keep the frame pointer to unwind them, even with no memory slots.
+    if k == K_IF || k == K_MATCH { ng_set(c, NG_CELLFRAME, 1); }
     if k == K_IF { return ng_if(c, n, false); }
     if k == K_WHILE { return ng_while(c, n); }
     if k == K_FOR { return ng_for(c, n); }
@@ -7594,9 +7702,6 @@ fn ng_gen(c: i64, n: i64) -> i64 {
 // Restore the callee-saved registers and return.
 fn ng_epilogue(c: i64) -> i64 {
     let b = ncode(c);
-    if ng(c, NG_FRAMELESS) == 1 {
-        return x_ret(b);
-    }
     ng_unframe(c);
     if ng(c, NG_STACKARGS) == 1 {
         x_byte(b, 194);
@@ -7611,15 +7716,17 @@ fn ng_unframe(c: i64) -> i64 {
     let b = ncode(c);
     let saved = ng(c, NG_SAVED);
     let n = vlen(saved);
-    if n == 0 {
-        return x_byte(b, 201); // leave
+    let frameless = ng(c, NG_FRAMELESS) == 1;
+    if !frameless {
+        if n == 0 { return x_byte(b, 201); } // leave
+        x_rm(b, 141, 4, 5, 0 - 8 * n); // lea rsp, [rbp - 8n]
     }
-    x_rm(b, 141, 4, 5, 0 - 8 * n); // lea rsp, [rbp - 8n]
     let mut i = n - 1;
     while i >= 0 {
         x_pop_r(b, vget(saved, i));
         i = i - 1;
     }
+    if frameless { return 0; }
     return x_pop_r(b, 5); // pop rbp
 }
 
@@ -7675,6 +7782,7 @@ fn ng_cold(c: i64, jumps: i64, name: i64, nargs: i64) -> i64 {
 // it sets rax to the constant `id`. The hot path falls through, so the rare
 // case pays the two jumps.
 fn ng_cold_back(c: i64, jumps: i64, id: i64, nargs: i64, back: i64) -> i64 {
+    if nargs >= 0 { ng_clobber(c); }
     let cold = ng(c, NG_COLD);
     vpush(cold, jumps);
     vpush(cold, id);
@@ -7684,7 +7792,6 @@ fn ng_cold_back(c: i64, jumps: i64, id: i64, nargs: i64, back: i64) -> i64 {
 
 fn ng_emit_cold(c: i64) -> i64 {
     let b = ncode(c);
-    let volx = ng(c, NG_VOLX);
     let cold = ng(c, NG_COLD);
     let mut i: i64 = 0;
     while i < vlen(cold) {
@@ -7706,7 +7813,6 @@ fn ng_emit_cold(c: i64) -> i64 {
         }
         i = i + 4;
     }
-    ng_set(c, NG_VOLX, volx);
     return vtrunc(cold, 0);
 }
 
@@ -7746,6 +7852,12 @@ fn ng_function_pass(c: i64, f: i64, prelude: i64) -> i64 {
     let saved = ng(c, NG_SAVED);
     if ng(c, NG_FRAMELESS) == 0 {
         frame = x_prologue(b, saved);
+    } else {
+        let mut s: i64 = 0;
+        while s < vlen(saved) {
+            x_push_r(b, vget(saved, s));
+            s = s + 1;
+        }
     }
     let mark = ng_scope_begin(c);
     let pass = ng(c, NG_PASS);
@@ -7799,6 +7911,7 @@ fn ng_function_pass(c: i64, f: i64, prelude: i64) -> i64 {
         ng_set(c, NG_ACC, acc);
         ng_set(c, NG_ACCFN, f);
         ng_set(c, NG_ACCTOP, x_here(b));
+        ng_loop_enter(c);
         ng_set(c, NG_ACCBODY, -1);
         ng_set(c, NG_ACCRET, -1);
     }
@@ -7833,6 +7946,7 @@ fn ng_function_pass(c: i64, f: i64, prelude: i64) -> i64 {
     }
     ng_acc_flush_end(c);
     ng_add_acc(c);
+    if ng(c, NG_ACC) >= 0 { ng_loop_leave(c); }
     ng_set(c, NG_ACC, -1);
     ng_epilogue(c);
     ng_scope_end(c, mark);
@@ -7862,9 +7976,134 @@ fn ng_saved_reg(i: i64) -> i64 {
     return i + 3;
 }
 
-// Two passes: the first counts slot uses (weighted by loop depth), then the
-// code is discarded and regenerated with the busiest slots in callee-saved
-// registers.
+// Allocate in descending loop-weight order, breaking ties by slot number.
+// Pinned argument registers and incoming parameter homes are exclusive.
+// Other slots can share a register when their closed intervals are disjoint.
+fn ng_allocate(c: i64) -> i64 {
+    let uses = ng(c, NG_USE);
+    let first = ng(c, NG_FIRST);
+    let last = ng(c, NG_LAST);
+    let calls = ng(c, NG_CLOBBERS);
+    let regs = ng(c, NG_REG);
+    let pins = ng(c, NG_PIN);
+    let order = ng(c, NG_ORDER);
+    let saved = ng(c, NG_SAVED);
+    let np = ng(c, NG_NPARAM);
+    vfill(regs, ng(c, NG_NSLOT), -1);
+    let mut reserved: i64 = 0;
+    let mut i: i64 = 0;
+    while i < vlen(pins) {
+        let r = vget(pins, i + 1);
+        vset(regs, vget(pins, i), r);
+        reserved = reserved | (1 << r);
+        i = i + 2;
+    }
+    if vlen(pins) == 0 { ng_set(c, NG_ARGREGS, 1); }
+    // Keep an incoming argument in place until its last read if no call
+    // intervenes. Reserving it up front avoids a save just to move it.
+    i = 0;
+    while i < np && i < 4 && np <= 6 {
+        let r = ng_arg_reg(i);
+        if (reserved & (1 << r)) == 0 && (vlen(calls) == 0 || vget(last, i) < vget(calls, 0)) {
+            vset(regs, i, r);
+            reserved = reserved | (1 << r);
+        }
+        i = i + 1;
+    }
+    vtrunc(order, 0);
+    i = 0;
+    while i < vlen(uses) {
+        let weight = vget(uses, i);
+        if weight > 0 && vget(regs, i) < 0 && !(i < np && weight == 1) {
+            let mut j = vlen(order);
+            vpush(order, i);
+            while j > 0 && vget(uses, vget(order, j - 1)) < weight {
+                vset(order, j, vget(order, j - 1));
+                j = j - 1;
+            }
+            vset(order, j, i);
+        }
+        i = i + 1;
+    }
+    let mut limit = NG_CALLEE_SAVED;
+    if ng(c, NG_CLOB) == 1 { limit = limit - 2; }
+    // Try rbp as one extra preserved register. Any spill cancels it:
+    // the stack slots will need a frame pointer after all.
+    let mut spill = np > 6 || ng(c, NG_CELLFRAME) != 0;
+    let mut extra: i64 = -1;
+    // Compact the processed prefix in place. Spilled slots do not
+    // interfere with any register and need never be visited again.
+    let mut assigned: i64 = 0;
+    i = 0;
+    while i < vlen(order) {
+        let k = vget(order, i);
+        let lo = vget(first, k);
+        let hi = vget(last, k);
+        let mut busy = reserved;
+        let mut j: i64 = 0;
+        while j < assigned {
+            let prior = vget(order, j);
+            if k < np || prior < np || (lo <= vget(last, prior) && hi >= vget(first, prior)) {
+                busy = busy | (1 << vget(regs, prior));
+            }
+            j = j + 1;
+        }
+        j = 0;
+        while j < vlen(calls) && vget(calls, j) < lo { j = j + 1; }
+        let mut r: i64 = -1;
+        if k >= np && (j == vlen(calls) || vget(calls, j) > hi) {
+            j = 0;
+            while j < 4 && r < 0 {
+                if (busy & (1 << ng_arg_reg(j))) == 0 {
+                    r = ng_arg_reg(j);
+                }
+                j = j + 1;
+            }
+        }
+        j = 0;
+        while j < limit && r < 0 {
+            let candidate = ng_saved_reg(j);
+            if (busy & (1 << candidate)) == 0 {
+                if j < vlen(saved) || (vget(uses, k) > 2 && (k >= np || vget(uses, k) > 3)) {
+                    r = candidate;
+                    if j == vlen(saved) { vpush(saved, r); }
+                }
+                j = limit;
+            }
+            j = j + 1;
+        }
+        if r < 0 {
+            if !spill && extra < 0 && vlen(saved) == limit {
+                extra = k;
+                r = 5;
+            } else {
+                spill = true;
+            }
+        }
+        if r >= 0 {
+            vset(regs, k, r);
+            vset(order, assigned, k);
+            assigned = assigned + 1;
+        }
+        i = i + 1;
+    }
+    if ng(c, NG_CLOB) == 1 {
+        // Syscall argument setup clobbers both, even if no slot uses them.
+        vpush(saved, 8);
+        vpush(saved, 9);
+    }
+    if !spill {
+        ng_set(c, NG_FRAMELESS, 1);
+        if extra >= 0 { vpush(saved, 5); }
+    } else if extra >= 0 {
+        vset(regs, extra, -1);
+    }
+    ng_set(c, NG_NSAVE, vlen(saved));
+    return 0;
+}
+
+// Discard the trial code and regenerate using its slot allocation.
+
 fn ng_function(c: i64, f: i64, prelude: i64) -> i64 {
     let b = ncode(c);
     let start = vlen(b);
@@ -7873,13 +8112,15 @@ fn ng_function(c: i64, f: i64, prelude: i64) -> i64 {
     let impfix = vlen(ng(c, NG_IMPFIX));
     ng_set(c, NG_PASS, 1);
     ng_set(c, NG_CLOB, 0);
-    ng_set(c, NG_VOLX, 0);
     ng_set(c, NG_FRAMELESS, 0);
     ng_set(c, NG_CELLFRAME, 0);
     ng_set(c, NG_NSAVE, 0);
     ng_set(c, NG_ARGREGS, 0);
     vtrunc(ng(c, NG_SAVED), 0);
     vtrunc(ng(c, NG_USE), 0);
+    vtrunc(ng(c, NG_FIRST), 0);
+    vtrunc(ng(c, NG_LAST), 0);
+    vtrunc(ng(c, NG_CLOBBERS), 0);
     vtrunc(ng(c, NG_REG), 0);
     vtrunc(ng(c, NG_PIN), 0);
     ng_set(c, NG_PRELUDE, prelude);
@@ -7888,133 +8129,11 @@ fn ng_function(c: i64, f: i64, prelude: i64) -> i64 {
     ng_set(c, NG_MUTDONE, 0);       // ng_ml_run, once for both passes
     ng_set(c, NG_SRCAND, -1);       // ng_sr_find, likewise
     ng_function_pass(c, f, prelude);
-    let uses = ng(c, NG_USE);
-    let nslot = ng(c, NG_NSLOT);
-    let np = ng(c, NG_NPARAM);
+    ng_allocate(c);
     vtrunc(b, start);
     vtrunc(ng(c, NG_CALLS), calls);
     vtrunc(ng(c, NG_STRS), strs);
     vtrunc(ng(c, NG_IMPFIX), impfix);
-    let regs = ng(c, NG_REG);
-    vfill(regs, nslot, -1);
-    let pins = ng(c, NG_PIN);
-    let mut pi: i64 = 0;
-    while pi < vlen(pins) {
-        vset(regs, vget(pins, pi), vget(pins, pi + 1));
-        pi = pi + 2;
-    }
-    let saved = ng(c, NG_SAVED);
-    let leaf = ng(c, NG_VOLX) == 0 && np <= 6;
-    // Both leaf allocation and ng_call_guarded can put slots in argument
-    // registers. In either case keep the stack path for parallel moves.
-    if !leaf && vlen(pins) == 0 {
-        ng_set(c, NG_ARGREGS, 1);
-    }
-    if leaf {
-        // no calls: the argument registers rdi, rsi, r10, r11 are free
-        // homes; parameters keep theirs, other hot slots take the rest
-        let taken = vfill(vnew(), 4, 0);
-        let mut p: i64 = 0;
-        while p < np && p < 4 {
-            if vget(uses, p) > 1 {
-                vset(regs, p, ng_arg_reg(p));
-                vset(taken, p, 1);
-            }
-            p = p + 1;
-        }
-        let mut v: i64 = 0;
-        while v < 4 {
-            if vget(taken, v) == 0 {
-                let mut best: i64 = -1;
-                let mut bw: i64 = 0;
-                let mut k: i64 = 0;
-                while k < vlen(uses) {
-                    let mut w = vget(uses, k);
-                    if k < np {
-                        w = w - 1;
-                    }
-                    if vget(regs, k) < 0 && w > 0 && w > bw {
-                        best = k;
-                        bw = w;
-                    }
-                    k = k + 1;
-                }
-                if best >= 0 {
-                    vset(regs, best, ng_arg_reg(v));
-                }
-            }
-            v = v + 1;
-        }
-    }
-    let mut r: i64 = 0;
-    while r < NG_CALLEE_SAVED {
-        let mut best: i64 = -1;
-        let mut bw: i64 = 0;
-        let mut k: i64 = 0;
-        while k < vlen(uses) {
-            let mut w = vget(uses, k);
-            if k < np {
-                w = w - 1;
-            }
-            if vget(regs, k) < 0 && w > 2 && w > bw {
-                best = k;
-                bw = w;
-            }
-            k = k + 1;
-        }
-        if best >= 0 {
-            vset(regs, best, ng_saved_reg(r));
-            vpush(saved, ng_saved_reg(r));
-        }
-        r = r + 1;
-    }
-    if ng(c, NG_CLOB) == 1 {
-        // r8/r9 clobbered by syscall set-up: keep them out of the slots
-        // and save them for the caller
-        let mut q: i64 = 0;
-        while q < vlen(regs) {
-            let rq = vget(regs, q);
-            if rq == 8 || rq == 9 {
-                vset(regs, q, -1);
-            }
-            q = q + 1;
-        }
-        let keep = vnew();
-        let mut w: i64 = 0;
-        while w < vlen(saved) {
-            if vget(saved, w) != 8 && vget(saved, w) != 9 {
-                vpush(keep, vget(saved, w));
-            }
-            w = w + 1;
-        }
-        vtrunc(saved, 0);
-        let mut e: i64 = 0;
-        while e < vlen(keep) {
-            vpush(saved, vget(keep, e));
-            e = e + 1;
-        }
-        vpush(saved, 8);
-        vpush(saved, 9);
-    }
-    ng_set(c, NG_NSAVE, vlen(saved));
-    if leaf && vlen(saved) == 0 && ng(c, NG_CELLFRAME) == 0 {
-        // every used slot in a register and no stack cell: no frame at all
-        let mut fl = true;
-        let mut k: i64 = 0;
-        while k < vlen(uses) {
-            let mut w = vget(uses, k);
-            if k < np {
-                w = w - 1;
-            }
-            if w > 0 && vget(regs, k) < 0 {
-                fl = false;
-            }
-            k = k + 1;
-        }
-        if fl {
-            ng_set(c, NG_FRAMELESS, 1);
-        }
-    }
     ng_set(c, NG_PASS, 2);
     let mut name = na(c, f);
     if ng(c, NG_RSMODE) == 1 {
@@ -8099,7 +8218,7 @@ fn ng_extern_call(c: i64, e: i64, args: i64, count: i64) -> i64 {
         kind = 2;
     }
     ng_set(c, NG_CLOB, 1);
-    ng_set(c, NG_VOLX, 1);
+    ng_clobber(c);
     if ng(c, NG_TARGET) == 2 {
         return ffi_sysv_call(b, ng(c, NG_IMPFIX), id, count, kind);
     }
@@ -8194,6 +8313,10 @@ fn generate_native_for(c: i64, target: i64) -> i64 {
     ng_set(c, NG_MISSING, vnew());
     ng_set(c, NG_REG, vnew());
     ng_set(c, NG_USE, vnew());
+    ng_set(c, NG_FIRST, vnew());
+    ng_set(c, NG_LAST, vnew());
+    ng_set(c, NG_CLOBBERS, vnew());
+    ng_set(c, NG_ORDER, vnew());
     ng_set(c, NG_SAVED, vnew());
     ng_set(c, NG_INL, vnew());
     ng_set(c, NG_COLD, vnew());
