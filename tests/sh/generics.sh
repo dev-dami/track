@@ -98,3 +98,43 @@ fn bad(x: T) {}'
     rc_is 1 "bare template"
     has "$ERR" "Type 'T' expects 1 type argument(s) but got 0." "bare template"
 }
+
+# A generic body is checked once per instantiation, so a call to a
+# single-item import alias is checked more than once: the rewrite to the
+# export is for the backends, and the export stays unregistered, so the
+# second walk must still validate the alias the call was written with.
+t_alias_call_in_generic_body() {
+    write "$T/inst.trk" 'import "std/io" as say :: { println };
+fn f<T>(x: T) { say("hello"); }
+fn main() { f(7); f("x"); }'
+    trackc_in "$T" run inst.trk
+    rc_ok "two instantiations"
+    stdout_is 'hello\nhello\n' "each instantiation"
+
+    write "$T/bare.trk" 'import "std/io" as say :: { println };
+fn main() { println("hello"); }'
+    trackc check "$T/bare.trk"
+    rc_is 1 "bare export"
+    has "$ERR" "Undefined function 'println'" "bare export"
+}
+
+# A loop that carries a borrow is walked again while its borrows grow, so a
+# rewritten alias call inside its body is checked twice as well.
+t_alias_call_in_loop_body() {
+    write "$T/loop.trk" 'import "std/io" as say :: { println };
+fn main() -> void {
+    let a = 1;
+    let b = 2;
+    let mut r = &a;
+    let mut i = 0;
+    while i < 3 {
+        say("hi");
+        r = &b;
+        i = i + 1;
+    }
+    print_int(*r);
+}'
+    trackc_in "$T" run loop.trk
+    rc_ok "loop walked twice"
+    stdout_is 'hi\nhi\nhi\n2\n' "each iteration"
+}
