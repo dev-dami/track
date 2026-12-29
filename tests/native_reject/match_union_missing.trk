@@ -1,0 +1,16 @@
+// The match names two of Value's three variants and has no '_' arm:
+// `trackc check` must reject it and name Value::Nothing.
+union Value { Int(i64), Flag(bool), Nothing }
+
+fn describe(v: Value) -> i64 {
+    let mut out: i64 = -1;
+    match v {
+        Value::Int(n) => out = n,
+        Value::Flag(f) => out = 1000 + f,
+    }
+    return out;
+}
+
+fn main() -> void {
+    print(describe(Value::Int(42)));
+}

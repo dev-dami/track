@@ -1,0 +1,16 @@
+// Both variants appear, but the arm naming Code::B is guarded, so a value
+// that fails the guard reaches the end of the match: not exhaustive.
+enum Code { A, B }
+
+fn pick(c: Code, flag: bool) -> i64 {
+    let mut out: i64 = 0;
+    match c {
+        Code::A => out = 1,
+        Code::B if flag => out = 2,
+    }
+    return out;
+}
+
+fn main() -> void {
+    print(pick(Code::A, true));
+}

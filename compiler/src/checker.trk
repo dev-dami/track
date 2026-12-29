@@ -1883,6 +1883,183 @@ fn pattern_irrefutable(c: i64, p: i64) -> bool {
     return false;
 }
 
+// 1 for a declared enum, 2 for a declared union, 0 for any other type.
+fn variant_kind(c: i64, t: i64) -> i64 {
+    let mut u = t;
+    if u >= 0 && nk(c, u) == T_REF {
+        u = na(c, u);
+    }
+    if u < 0 || nk(c, u) != T_CUSTOM {
+        return 0;
+    }
+    let kind = ni(c, na(c, u), NI_TYPEKIND);
+    if kind == 1 || kind == 2 {
+        return kind;
+    }
+    return 0;
+}
+
+// Declared variant names of enum or union type `t`, qualified the way a
+// pattern names them and in declaration order; empty for any other type.
+fn type_variants(c: i64, t: i64) -> i64 {
+    let out = vnew();
+    let kind = variant_kind(c, t);
+    if kind == 0 {
+        return out;
+    }
+    let mut u = t;
+    if nk(c, u) == T_REF {
+        u = na(c, u);
+    }
+    let name = na(c, u);
+    let decl = ni(c, name, NI_TYPENODE);
+    if decl < 0 {
+        return out;
+    }
+    let mut variants = nb(c, decl);
+    if kind == 1 {
+        variants = nc(c, decl);
+    }
+    let mut i: i64 = 0;
+    while i < list_len(c, variants) {
+        vpush(out, variant_name(c, name, list_at(c, variants, i)));
+        i = i + 2;
+    }
+    return out;
+}
+
+// True when some arm has an irrefutable pattern and no guard, so a value
+// always reaches that body.
+fn match_reaches_a_body(c: i64, arms: i64) -> bool {
+    let mut i: i64 = 0;
+    while i < list_len(c, arms) {
+        if list_at(c, arms, i + 1) < 0 && pattern_irrefutable(c, list_at(c, arms, i)) {
+            return true;
+        }
+        i = i + 3;
+    }
+    return false;
+}
+
+// True when an unguarded arm names variant `want`.
+fn match_names_variant(c: i64, arms: i64, want: i64) -> bool {
+    let mut i: i64 = 0;
+    while i < list_len(c, arms) {
+        let pat = list_at(c, arms, i);
+        if list_at(c, arms, i + 1) < 0 && nk(c, pat) == P_VARIANT {
+            if variant_name(c, na(c, pat), nb(c, pat)) == want {
+                return true;
+            }
+        }
+        i = i + 3;
+    }
+    return false;
+}
+
+// True when an unguarded arm is the bool literal `want` (1 true, 0 false).
+fn match_names_bool(c: i64, arms: i64, want: i64) -> bool {
+    let mut i: i64 = 0;
+    while i < list_len(c, arms) {
+        let pat = list_at(c, arms, i);
+        if list_at(c, arms, i + 1) < 0 && nk(c, pat) == P_LIT {
+            let lit = na(c, pat);
+            if nk(c, lit) == K_BOOL && na(c, lit) == want {
+                return true;
+            }
+        }
+        i = i + 3;
+    }
+    return false;
+}
+
+// `'a', 'b'` for the names in `names`.
+fn quoted_names(c: i64, names: i64) -> i64 {
+    let mut out = "";
+    let mut i: i64 = 0;
+    while i < vlen(names) {
+        if i > 0 {
+            out = text_cat(out, ", ");
+        }
+        out = text_cat(out, quoted(c, vget(names, i)));
+        i = i + 1;
+    }
+    return out;
+}
+
+// Every value must reach a body. An unguarded irrefutable arm covers them
+// all; an enum or union must name every declared variant unguarded, a bool
+// both true and false, and anything else (scalars, strings, tuples) needs a
+// wildcard or a binding.
+fn check_match_covers(c: i64, n: i64, tt: i64, arms: i64) -> i64 {
+    if list_len(c, arms) == 0 || match_reaches_a_body(c, arms) {
+        return 0;
+    }
+    let mut missing = vnew();
+    if variant_kind(c, tt) != 0 {
+        let variants = type_variants(c, tt);
+        let mut i: i64 = 0;
+        while i < vlen(variants) {
+            if !match_names_variant(c, arms, vget(variants, i)) {
+                vpush(missing, vget(variants, i));
+            }
+            i = i + 1;
+        }
+    } else if is_prim(c, tt, PRIM_BOOL) {
+        if !match_names_bool(c, arms, 1) {
+            vpush(missing, intern(c, "true"));
+        }
+        if !match_names_bool(c, arms, 0) {
+            vpush(missing, intern(c, "false"));
+        }
+    } else {
+        return cfail(c, n, "Match is not exhaustive: add a '_' arm to cover the remaining values.");
+    }
+    if vlen(missing) > 0 {
+        return cfail(c, n, text_cat3("Match is not exhaustive: missing ", quoted_names(c, missing), "."));
+    }
+    return 0;
+}
+
+// How many times the [name, value]* list of a struct literal names `field`.
+fn sinit_field_count(c: i64, fields: i64, field: i64) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: i64 = 0;
+    while i < list_len(c, fields) {
+        if list_at(c, fields, i) == field {
+            n = n + 1;
+        }
+        i = i + 2;
+    }
+    return n;
+}
+
+// A struct literal must name every declared field once: ngen zeroes what the
+// literal omits, which is a null pointer for a linear field, and a repeated
+// field silently drops the values written before it.
+fn check_sinit_fields(c: i64, n: i64, decl: i64, fields: i64) -> i64 {
+    if decl < 0 {
+        return 0;
+    }
+    let mut i: i64 = 0;
+    while i < list_len(c, fields) {
+        let field = list_at(c, fields, i);
+        if sinit_field_count(c, fields, field) > 1 {
+            return cfail(c, n, text_cat3("Struct ", quoted(c, na(c, n)), text_cat3(" literal has a duplicate field ", quoted(c, field), ".")));
+        }
+        i = i + 2;
+    }
+    let declared = nb(c, decl);
+    let mut d: i64 = 0;
+    while d < list_len(c, declared) {
+        let field = list_at(c, declared, d);
+        if sinit_field_count(c, fields, field) == 0 {
+            return cfail(c, n, text_cat3("Struct ", quoted(c, na(c, n)), text_cat3(" literal is missing field ", quoted(c, field), ".")));
+        }
+        d = d + 2;
+    }
+    return 0;
+}
+
 // Check arm `i` entered with `entry` spent (slots an earlier guard spent on
 // this path, or -1) and tally its exit into spent/hits unless the body
 // diverges. Returns what the arm's own guard spent, or -1.
@@ -1994,6 +2171,7 @@ fn check_match(c: i64, n: i64) -> i64 {
         m = m + 1;
     }
     update_borrow_states(c);
+    check_match_covers(c, n, tt, arms);
     return 0;
 }
 
@@ -2183,6 +2361,7 @@ fn check_expr(c: i64, n: i64) -> i64 {
             check_expr(c, list_at(c, fields, i));
             i = i + 2;
         }
+        check_sinit_fields(c, n, decl, fields);
         return 0;
     }
     if k == K_CALL {

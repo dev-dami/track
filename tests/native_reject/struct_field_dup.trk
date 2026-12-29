@@ -1,0 +1,7 @@
+// The literal names x twice: the second value silently wins.
+struct Point { x: i64, y: i64 }
+
+fn main() -> void {
+    let p = Point { x: 1, y: 2, x: 3 };
+    print(p.x);
+}
