@@ -4,14 +4,20 @@
 // Diagnostics come from trackc's own front end. The front end stops at the
 // first error by exiting the process (`fail_at`), so the server never runs
 // it in-process: each analysis writes the buffer and its path to a scratch
-// directory and re-runs this executable as `trackc lsp --check <tag>`
-// (lsp_check_child), which loads the unsaved buffer under its real path,
-// so imports resolve beside it, and prints the usual diagnostics. The
-// server parses them back. A crash or exit in the checker costs one child
-// process, never the server.
+// directory and forks a checker process, which loads the unsaved buffer
+// under its real path, so imports resolve beside it, and prints the usual
+// diagnostics into that directory. The server parses them back. A crash or
+// exit in the checker costs one process, never the server.
+//
+// For a `.trk` buffer the checker is forked from a warm "zygote" process
+// that has already lexed and parsed the buffer's imports (lsp_zygote), so
+// a check only parses the buffer itself. Whatever does not fit (an import
+// changed or broken, a markdown block, ...) takes the cold fork.
 
 import "base";
 import "ast";
+import "lexer";
+import "parser";
 import "loader";
 import "symbols";
 import "checker";
@@ -331,13 +337,20 @@ fn lsp_read() -> i64 {
 }
 
 // ------------------------------------------------------------ documents
-// Server state: [docs, initialized, shut down, scratch dir]; docs holds
-// (uri, text, completion symbols) triples.
+// Server state: [docs, initialized, shut down, scratch dir, zygote pid,
+// command pipe write end, command pipe read end, reply pipe read end,
+// zygote's document path]; docs holds (uri, text, completion symbols)
+// triples.
 
 const LS_DOCS = 0;
 const LS_INIT = 1;
 const LS_DOWN = 2;
 const LS_DIR = 3;
+const LS_ZPID = 4;
+const LS_ZCMD = 5;
+const LS_ZKEEP = 6;   // held so that writing to a dead zygote cannot SIGPIPE
+const LS_ZREPLY = 7;
+const LS_ZPATH = 8;
 
 fn lsp_doc(s: i64, uri: i64) -> i64 {
     let docs = vget(s, LS_DOCS);
@@ -460,6 +473,430 @@ fn lsp_timeout() -> i64 {
     return 10;
 }
 
+// ------------------------------------------------------------ processes
+//
+// Raw Linux system calls, by x86-64 number (arm64 Linux translates them).
+// A status is the exit code, or 128 + the signal that killed the process.
+
+// Exit status of a warm check whose zygote no longer fits the buffer.
+const LSP_MISS = 200;
+// Global positions reserved for the root buffer in the zygote, so that it
+// sorts before its imports, as in a cold load.
+const LSP_ROOT_SPAN = 16777216;
+
+fn lsp_sys(nr: i64, a: i64, b: i64, c: i64) -> i64 { return syscall6(nr, a, b, c, 0, 0, 0); }
+fn lsp_close(fd: i64) -> i64 { return lsp_sys(3, fd, 0, 0); }
+fn lsp_kill(pid: i64) -> i64 { return lsp_sys(62, pid, 9, 0); }
+
+// fork with stdout flushed first, so no child repeats a pending reply.
+fn lsp_fork() -> i64 {
+    track_stdin_read(0);
+    return lsp_sys(57, 0, 0, 0);
+}
+
+fn lsp_redirect(path: i64, flags: i64, fd: i64) -> i64 {
+    let h = lsp_sys(2, path, flags, 384); // mode 0600
+    if h >= 0 && h != fd {
+        lsp_sys(33, h, fd, 0);
+        lsp_close(h);
+    }
+    return 0;
+}
+
+fn lsp_silence() -> i64 {
+    lsp_redirect("/dev/null", 0, 0);
+    lsp_redirect("/dev/null", 1, 1);
+    return lsp_redirect("/dev/null", 1, 2);
+}
+
+fn lsp_wait(pid: i64) -> i64 {
+    let at: i64 = alloc(8);
+    store64(at, 0);
+    let mut r = lsp_sys(61, pid, at, 0);
+    while r == -4 {
+        r = lsp_sys(61, pid, at, 0);
+    }
+    let status = load64(at) & 65535;
+    if r < 0 {
+        return 127;
+    }
+    if (status & 127) == 0 {
+        return (status >> 8) & 255;
+    }
+    return 128 + (status & 127);
+}
+
+// A process that kills `pid` after the time limit; it closes `a` and `b`
+// (pipe ends, or -1). It outlives a killed server, so an orphaned check
+// still dies at the limit.
+fn lsp_watchdog(pid: i64, a: i64, b: i64) -> i64 {
+    let w = lsp_fork();
+    if w == 0 {
+        lsp_close(a);
+        lsp_close(b);
+        lsp_silence();
+        let ts: i64 = alloc(16);
+        store64(ts, lsp_timeout());
+        store64(ts + 8, 0);
+        lsp_sys(35, ts, ts, 0);
+        lsp_kill(pid);
+        quit(0);
+    }
+    return w;
+}
+
+// Wait for the checker `pid` under the time limit.
+fn lsp_supervise(pid: i64, a: i64, b: i64) -> i64 {
+    let w = lsp_watchdog(pid, a, b);
+    if w < 0 {
+        lsp_kill(pid);
+    }
+    let status = lsp_wait(pid);
+    if w > 0 {
+        lsp_kill(w);
+        lsp_wait(w);
+    }
+    return status;
+}
+
+fn lsp_check_io(tag: i64) -> i64 {
+    lsp_redirect("/dev/null", 0, 0);
+    lsp_redirect(lsp_dir(tag, "/out"), 577, 1); // write, create, truncate
+    return lsp_redirect(lsp_dir(tag, "/err"), 577, 2);
+}
+
+// Close the server's ends of the zygote's pipes (also in a forked child).
+fn lsp_zygote_close(s: i64) -> i64 {
+    if vget(s, LS_ZPID) != 0 {
+        lsp_close(vget(s, LS_ZCMD));
+        lsp_close(vget(s, LS_ZKEEP));
+        lsp_close(vget(s, LS_ZREPLY));
+    }
+    return 0;
+}
+
+fn lsp_zygote_stop(s: i64) -> i64 {
+    if vget(s, LS_ZPID) != 0 {
+        lsp_zygote_close(s);
+        lsp_kill(vget(s, LS_ZPID));
+        lsp_wait(vget(s, LS_ZPID));
+        vset(s, LS_ZPID, 0);
+    }
+    return 0;
+}
+
+// ------------------------------------------------------------- zygote
+
+// The module paths `items` (a parsed root) imports from files, in order.
+fn lsp_imports(c: i64, items: i64) -> i64 {
+    let paths = vnew();
+    let mut i: i64 = 0;
+    while i < list_len(c, items) {
+        let item = list_at(c, items, i);
+        if nk(c, item) == K_USE && !is_builtin_module(normalize_module_path(na(c, item))) {
+            vpush(paths, na(c, item));
+        }
+        i = i + 1;
+    }
+    return paths;
+}
+
+// Identity of the file at `path`: inode, size, mtime, ctime; 0 when gone.
+fn lsp_stamp(path: i64) -> i64 {
+    let st: i64 = alloc(160);
+    let mut stamp: i64 = 0;
+    if lsp_sys(4, path, st, 0) == 0 {
+        stamp = vnew_cap(6);
+        vpush(stamp, load64(st + 8));
+        vpush(stamp, load64(st + 48));
+        vpush(stamp, load64(st + 88));
+        vpush(stamp, load64(st + 96));
+        vpush(stamp, load64(st + 104));
+        vpush(stamp, load64(st + 112));
+    }
+    return stamp;
+}
+
+fn lsp_stamp_same(a: i64, b: i64) -> bool {
+    if b == 0 {
+        return false;
+    }
+    let mut i: i64 = 0;
+    while i < 6 {
+        if vget(a, i) != vget(b, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// A grandchild of the zygote: add the buffer as the root file (id 0) to the
+// loaded imports, put the items in the order a cold load gives them, and
+// check. Exits with LSP_MISS when the imports are no longer what was
+// loaded: z = [root imports, item count after each, (dir, module path,
+// file) of every import resolved, (file, stamp) of every file read].
+fn lsp_warm_check(c: i64, z: i64, tag: i64) -> i64 {
+    let text = read_text(lsp_dir(tag, "/buffer.trk"));
+    if text_len(text) >= LSP_ROOT_SPAN - 1 {
+        return quit(LSP_MISS);
+    }
+    let path = read_text(lsp_dir(tag, "/path"));
+    vset(cx(c, CX_SRCS), 0, text);
+    vset(cx(c, CX_BYTES), 0, text_bytes(text));
+    let first = lex_file(c, 0);
+    let root = parse_file(c, first);
+    vtrunc(cx(c, CX_TOKS), first * TK_WIDTH);
+    let want = lsp_imports(c, root);
+    let have = vget(z, 0);
+    let mut ok = vlen(want) == vlen(have);
+    let mut i: i64 = 0;
+    while ok && i < vlen(want) {
+        ok = text_eq(vget(want, i), vget(have, i));
+        i = i + 1;
+    }
+    let uses = vget(z, 2);
+    i = 0;
+    while ok && i < vlen(uses) {
+        let found = resolve_module(vget(uses, i), vget(uses, i + 1));
+        ok = found != 0 && text_eq(found, vget(uses, i + 2));
+        i = i + 3;
+    }
+    let files = vget(z, 3);
+    i = 0;
+    while ok && i < vlen(files) {
+        ok = lsp_stamp_same(vget(files, i + 1), lsp_stamp(vget(files, i)));
+        i = i + 2;
+    }
+    if !ok {
+        return quit(LSP_MISS);
+    }
+    vpush(cx(c, CX_MODS), module_key(path));
+    let items = cx(c, CX_ITEMS);
+    let itemfiles = cx(c, CX_ITEMFILE);
+    let loaded = vnew_cap(vlen(items) + 1);
+    let loadedfiles = vnew_cap(vlen(items) + 1);
+    i = 0;
+    while i < vlen(items) {
+        vpush(loaded, vget(items, i));
+        vpush(loadedfiles, vget(itemfiles, i));
+        i = i + 1;
+    }
+    vtrunc(items, 0);
+    vtrunc(itemfiles, 0);
+    let ends = vget(z, 1);
+    let mut from: i64 = 0;
+    let mut k: i64 = 0;
+    i = 0;
+    while i < list_len(c, root) {
+        let item = list_at(c, root, i);
+        if nk(c, item) == K_USE && !is_builtin_module(normalize_module_path(na(c, item))) {
+            while from < vget(ends, k) {
+                vpush(items, vget(loaded, from));
+                vpush(itemfiles, vget(loadedfiles, from));
+                from = from + 1;
+            }
+            k = k + 1;
+        }
+        vpush(items, item);
+        vpush(itemfiles, 0);
+        i = i + 1;
+    }
+    vset(c, CX_MAINFILE, 0);
+    return lsp_analyze(c, 0);
+}
+
+// The warm process: lex and parse the imports of the buffer once, then fork
+// one checker for every byte read from `cmd` and answer its status on
+// `reply`. Anything unusual (an import that fails to load or warns, a file
+// changed while loading, a root that does not parse) just ends it, and the
+// server checks cold.
+fn lsp_zygote(tag: i64, cmd: i64, reply: i64) -> i64 {
+    lsp_silence();
+    let guard = lsp_watchdog(lsp_sys(39, 0, 0, 0), cmd, reply);
+    if guard < 0 {
+        return quit(1);
+    }
+    let path = read_text(lsp_dir(tag, "/path"));
+    let probe = cx_new();
+    lex_init(probe);
+    add_source(probe, path, read_text(lsp_dir(tag, "/buffer.trk")));
+    let first = lex_file(probe, 0);
+    let want = lsp_imports(probe, parse_file(probe, first));
+
+    let c = cx_new();
+    lex_init(c);
+    vpush(cx(c, CX_MODS), module_key(path));
+    add_source(c, path, "");            // file 0: the buffer, set per check
+    add_source(c, "", "");              // empty file ending its positions
+    vset(cx(c, CX_BASES), 1, LSP_ROOT_SPAN);
+    let dir = path_dir(path);
+    let ends = vnew();
+    let uses = vnew();
+    let mut i: i64 = 0;
+    while i < vlen(want) {
+        let found = resolve_module(dir, vget(want, i));
+        if found == 0 {
+            return quit(1);
+        }
+        if !module_loaded(c, module_key(found)) {
+            load_module(c, found);
+        }
+        vpush(ends, vlen(cx(c, CX_ITEMS)));
+        vpush(uses, dir);
+        vpush(uses, vget(want, i));
+        vpush(uses, found);
+        i = i + 1;
+    }
+    if vlen(cx(c, CX_WARN)) > 0 {
+        return quit(1);
+    }
+    let items = cx(c, CX_ITEMS);
+    let itemfiles = cx(c, CX_ITEMFILE);
+    let paths = cx(c, CX_PATHS);
+    i = 0;
+    while i < vlen(items) {
+        let item = vget(items, i);
+        if nk(c, item) == K_USE && !is_builtin_module(normalize_module_path(na(c, item))) {
+            let from = path_dir(vget(paths, vget(itemfiles, i)));
+            vpush(uses, from);
+            vpush(uses, na(c, item));
+            vpush(uses, resolve_module(from, na(c, item)));
+        }
+        i = i + 1;
+    }
+    // stamp first, then compare: a later write changes the stamp
+    let files = vnew();
+    i = 2;
+    while i < vlen(paths) {
+        let file = vget(paths, i);
+        let stamp = lsp_stamp(file);
+        if stamp == 0 || !text_eq(read_text(file), vget(cx(c, CX_SRCS), i)) {
+            return quit(1);
+        }
+        vpush(files, file);
+        vpush(files, stamp);
+        i = i + 1;
+    }
+    lsp_kill(guard);
+    lsp_wait(guard);
+    let z = vnew_cap(4);
+    vpush(z, want);
+    vpush(z, ends);
+    vpush(z, uses);
+    vpush(z, files);
+    let buf: i64 = alloc(8);
+    while true {
+        let mut r = lsp_sys(0, cmd, buf, 1);
+        while r == -4 {
+            r = lsp_sys(0, cmd, buf, 1);
+        }
+        if r != 1 {
+            return quit(0); // the server is gone
+        }
+        let pid = lsp_fork();
+        if pid == 0 {
+            lsp_close(cmd);
+            lsp_close(reply);
+            lsp_check_io(tag);
+            lsp_warm_check(c, z, tag);
+            return quit(0);
+        }
+        let mut status: i64 = 127;
+        if pid > 0 {
+            status = lsp_supervise(pid, cmd, reply);
+        }
+        store8(buf, status);
+        lsp_sys(1, reply, buf, 1);
+    }
+    return 0;
+}
+
+fn lsp_zygote_start(s: i64, tag: i64, path: i64) -> bool {
+    let fds: i64 = alloc(16);
+    if lsp_sys(22, fds, 0, 0) != 0 {
+        return false;
+    }
+    if lsp_sys(22, fds + 8, 0, 0) != 0 {
+        lsp_close(load64(fds) & 4294967295);
+        lsp_close(load64(fds) >> 32);
+        return false;
+    }
+    let cmd_r = load64(fds) & 4294967295;
+    let cmd_w = load64(fds) >> 32;
+    let rep_r = load64(fds + 8) & 4294967295;
+    let rep_w = load64(fds + 8) >> 32;
+    let pid = lsp_fork();
+    if pid == 0 {
+        lsp_close(cmd_w);
+        lsp_close(rep_r);
+        lsp_zygote(tag, cmd_r, rep_w);
+        return quit(1) == 0;
+    }
+    lsp_close(rep_w);
+    if pid < 0 {
+        lsp_close(cmd_r);
+        lsp_close(cmd_w);
+        lsp_close(rep_r);
+        return false;
+    }
+    vset(s, LS_ZPID, pid);
+    vset(s, LS_ZCMD, cmd_w);
+    vset(s, LS_ZKEEP, cmd_r);
+    vset(s, LS_ZREPLY, rep_r);
+    vset(s, LS_ZPATH, path);
+    return true;
+}
+
+// Check the scratch buffer in a warm checker: its status, or -1 when only
+// a cold check will do. A zygote that no longer fits is replaced once.
+fn lsp_check_warm(s: i64, tag: i64, path: i64) -> i64 {
+    let buf: i64 = alloc(8);
+    let mut tries: i64 = 0;
+    while tries < 2 {
+        if vget(s, LS_ZPID) != 0 && !text_eq(vget(s, LS_ZPATH), path) {
+            lsp_zygote_stop(s);
+        }
+        if vget(s, LS_ZPID) == 0 && !lsp_zygote_start(s, tag, path) {
+            return -1;
+        }
+        store8(buf, 99);
+        let mut r = lsp_sys(1, vget(s, LS_ZCMD), buf, 1);
+        if r == 1 {
+            r = lsp_sys(0, vget(s, LS_ZREPLY), buf, 1);
+            while r == -4 {
+                r = lsp_sys(0, vget(s, LS_ZREPLY), buf, 1);
+            }
+        }
+        if r != 1 {
+            lsp_zygote_stop(s);
+            return -1;
+        }
+        let status = load64(buf) & 255;
+        if status != LSP_MISS {
+            return status;
+        }
+        lsp_zygote_stop(s);
+        tries = tries + 1;
+    }
+    return -1;
+}
+
+// Check the scratch buffer in a fresh fork of the server: its status.
+fn lsp_check_cold(s: i64, tag: i64) -> i64 {
+    let pid = lsp_fork();
+    if pid == 0 {
+        lsp_zygote_close(s);
+        lsp_check_io(tag);
+        lsp_check_child(tag);
+        return quit(0);
+    }
+    if pid < 0 {
+        return 127;
+    }
+    return lsp_supervise(pid, -1, -1);
+}
+
 // ----------------------------------------------------------- diagnostics
 
 // Append one diagnostic (severity 1 error, 2 warning) to the array body.
@@ -475,29 +912,26 @@ fn lsp_diag(diags: i64, line: i64, col: i64, severity: i64, code: i64, msg: i64)
     return sb_add(diags, "}");
 }
 
-// Run the checker child on `text` as file `path` and append its
-// diagnostics to `diags` (a builder holding a JSON array body), lines
-// shifted by `line0`. With `doc` >= 0 the doc's completion symbols are
-// replaced when the child got past parsing.
+// Run a checker on `text` as file `path` and append its diagnostics to
+// `diags` (a builder holding a JSON array body), lines shifted by `line0`.
+// With `doc` >= 0 (a whole `.trk` document) the check may use the warm
+// zygote, and the doc's completion symbols are replaced when the checker
+// got past parsing.
 //
-// The child runs under `timeout -k 1 <secs>` (the checker has inputs
-// that take minutes), exec'd so no shell sits between: the server waits
-// on timeout, timeout on the child, and a server killed mid-check leaves
-// a child that dies within the limit. Without coreutils timeout a
-// background watchdog kills the child instead. A check that runs out of
-// time yields one diagnostic.
+// A watchdog kills the checker after lsp_timeout() seconds (it has inputs
+// that take minutes); a check that runs out of time yields one diagnostic.
 fn lsp_check(s: i64, diags: i64, path: i64, text: i64, line0: i64, doc: i64) -> i64 {
     let tag = lsp_tag(s);
     write_text(lsp_dir(tag, "/buffer.trk"), text);
     write_text(lsp_dir(tag, "/path"), path);
     let secs: i64 = text_of_int(lsp_timeout());
-    let io: i64 = text_cat3(" </dev/null >", lsp_sh(tag, "/out"), text_cat(" 2>", lsp_sh(tag, "/err")));
-    let child: i64 = text_cat3("\"/proc/$PPID/exe\" lsp --check ", tag, io);
-    let cmd = sb_new();
-    sb_add(cmd, text_cat3("if command -v timeout >/dev/null 2>&1; then exec timeout -k 1 ", secs, " "));
-    sb_add(cmd, text_cat3(child, "; fi; ", child));
-    sb_add(cmd, text_cat3(" & c=$!; (sleep ", secs, "; kill -9 $c) >/dev/null 2>&1 & w=$!; wait $c; r=$?; kill $w 2>/dev/null; exit $r"));
-    let status = shell(sb_text(cmd));
+    let mut status: i64 = -1;
+    if doc >= 0 {
+        status = lsp_check_warm(s, tag, path);
+    }
+    if status < 0 {
+        status = lsp_check_cold(s, tag);
+    }
     if status == 124 || status == 137 {
         return lsp_diag(diags, line0, 0, 1, "E0000", text_cat3("trackc: check timed out after ", secs, "s"));
     }
@@ -577,9 +1011,8 @@ fn lsp_update(s: i64, uri: i64, text: i64) -> i64 {
     return lsp_notify("textDocument/publishDiagnostics", sb_text(diags));
 }
 
-// `trackc lsp --check <tag>`: the front end of `trackc check` on the
-// scratch buffer, loaded under the document's path. Prints `#syms` and the root module's
-// completion symbols to stdout once it parses, diagnostics to stderr.
+// The cold checker: the front end of `trackc check` on the scratch buffer,
+// loaded under the document's path.
 fn lsp_check_child(tag: i64) -> i64 {
     let c = cx_new();
     lex_init(c);
@@ -587,6 +1020,12 @@ fn lsp_check_child(tag: i64) -> i64 {
     vpush(cx(c, CX_MODS), module_key(path));
     let f = load_source(c, path, read_text(lsp_dir(tag, "/buffer.trk")));
     vset(c, CX_MAINFILE, f);
+    return lsp_analyze(c, f);
+}
+
+// Print `#syms` and root file `f`'s completion symbols to stdout, then
+// check the loaded program, diagnostics to stderr.
+fn lsp_analyze(c: i64, f: i64) -> i64 {
     out("#syms\n");
     let items = cx(c, CX_ITEMS);
     let mut i: i64 = 0;
@@ -758,6 +1197,7 @@ fn lsp_hover(s: i64, msg: i64) -> i64 {
 // --------------------------------------------------------------- server
 
 fn lsp_quit(s: i64, code: i64) -> i64 {
+    lsp_zygote_stop(s);
     if vget(s, LS_DIR) != 0 && text_len(vget(s, LS_DIR)) > 0 {
         shell(text_cat("rm -rf ", lsp_sh(vget(s, LS_DIR), "")));
     }
@@ -820,11 +1260,13 @@ fn lsp_handle(s: i64, body: i64) -> i64 {
 
 // `trackc lsp`: serve until `exit` or end of input.
 fn lsp_main() -> i64 {
-    if arg_count() == 4 && text_eq(arg_text(2), "--check") {
-        return lsp_check_child(arg_text(3));
-    }
-    let s = vnew_cap(4);
+    let s = vnew_cap(9);
     vpush(s, vnew());
+    vpush(s, 0);
+    vpush(s, 0);
+    vpush(s, 0);
+    vpush(s, 0);
+    vpush(s, 0);
     vpush(s, 0);
     vpush(s, 0);
     vpush(s, 0);
