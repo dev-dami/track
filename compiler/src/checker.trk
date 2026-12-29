@@ -24,7 +24,7 @@ const ST_ACTIVE = 0;
 const ST_LOCKED = 1;
 const ST_SPENT = 2;
 
-const VW = 10;
+const VW = 11;
 const V_NAME = 0;
 const V_STATE = 1;
 const V_TYPE = 2;
@@ -35,6 +35,7 @@ const V_BORROWS = 6;
 const V_DEAD = 7;
 const V_ORIGIN = 8;  // life.trk: origin set of the value (see life.trk)
 const V_VALUE = 9;   // what is known about the value (`value_type`), or -1
+const V_MAYBE = 10;  // names in V_BORROWS held on some paths only, or -1
 
 // Checker state slots (vector stored in CX_CHK)
 const CK_VARS = 0;
@@ -76,8 +77,7 @@ const CK_CONSTSLOTS = 35; // variable slots of the top-level constants
 const CK_TOPLETS = 36;    // names of script locals, for diagnostics after their scope closes
 const CK_SCRIPT = 37;     // checking top-level statements, including their nested blocks
 const CK_IMPORTS = 38;    // single-item std imports: alias name -> exported name
-const CK_CARRIED = 39;     // names only a merge of paths added to a borrow (see `merge_borrows`)
-const CK_SLOTS = 40;
+const CK_SLOTS = 39;
 
 fn ck(c: i64, slot: i64) -> i64 { return vget(cx(c, CX_CHK), slot); }
 fn ck_set(c: i64, slot: i64, v: i64) -> i64 { return vset(cx(c, CX_CHK), slot, v); }
@@ -709,6 +709,7 @@ fn declare(c: i64, name: i64, ty: i64, mutable: i64) -> i64 {
     vpush(v, 0);
     vpush(v, 0);
     vpush(v, ty);
+    vpush(v, -1);
     ni_set(c, name, NI_VARSLOT, slot);
     return slot;
 }
@@ -957,9 +958,125 @@ fn update_borrow_states(c: i64) -> i64 {
     return 0;
 }
 
-fn set_borrows(c: i64, slot: i64, prov: i64) -> i64 {
+fn set_borrows(c: i64, slot: i64, prov: i64, maybe: i64) -> i64 {
     sset(c, slot, V_BORROWS, prov);
+    sset(c, slot, V_MAYBE, maybe);
     return 0;
+}
+
+// Gives `slot` the borrows of `value`. A name stays "maybe" when every way
+// the value can reach it goes through a reference that only may borrow it.
+fn bind_borrows(c: i64, slot: i64, value: i64) -> i64 {
+    let prov = provenance(c, value, false);
+    let sure = provenance(c, value, true);
+    let maybe = vnew();
+    let mut i: i64 = 0;
+    while i < vlen(prov) {
+        if !prov_has(sure, vget(prov, i)) {
+            prov_add(maybe, vget(prov, i));
+        }
+        i = i + 1;
+    }
+    return set_borrows(c, slot, prov, none_if_empty(maybe));
+}
+
+fn none_if_empty(v: i64) -> i64 {
+    if vlen(v) == 0 {
+        return -1;
+    }
+    return v;
+}
+
+fn prov_len(v: i64) -> i64 {
+    if v < 0 {
+        return 0;
+    }
+    return vlen(v);
+}
+
+fn surely_borrows(prov: i64, maybe: i64, name: i64) -> bool {
+    return prov_has(prov, name) && !prov_has(maybe, name);
+}
+
+// Joins another path's borrows into `slot`: it may borrow what either path
+// left, and surely borrows only what both did. True when that changed it.
+// New vectors: the old ones may still be in the undo log.
+fn join_borrows(c: i64, slot: i64, prov: i64, maybe: i64) -> bool {
+    let cur = vf(c, slot, V_BORROWS);
+    let cur_maybe = vf(c, slot, V_MAYBE);
+    if cur < 0 && prov < 0 {
+        return false;
+    }
+    let both = vnew();
+    if cur >= 0 {
+        prov_merge(both, cur);
+    }
+    if prov >= 0 {
+        prov_merge(both, prov);
+    }
+    let some = vnew();
+    let mut i: i64 = 0;
+    while i < vlen(both) {
+        let name = vget(both, i);
+        if !(surely_borrows(cur, cur_maybe, name) && surely_borrows(prov, maybe, name)) {
+            vpush(some, name);
+        }
+        i = i + 1;
+    }
+    // both sets only grow, so their lengths tell whether anything changed
+    if cur >= 0 && vlen(both) == vlen(cur) && vlen(some) == prov_len(cur_maybe) {
+        return false;
+    }
+    set_borrows(c, slot, both, none_if_empty(some));
+    return true;
+}
+
+// Adds names from a path that says nothing about what is surely borrowed.
+fn widen_borrows(c: i64, slot: i64, prov: i64) -> i64 {
+    let cur = vf(c, slot, V_BORROWS);
+    if prov < 0 {
+        return 0;
+    }
+    let both = vnew();
+    let some = vnew();
+    if cur >= 0 {
+        prov_merge(both, cur);
+    }
+    if vf(c, slot, V_MAYBE) >= 0 {
+        prov_merge(some, vf(c, slot, V_MAYBE));
+    }
+    let mut i: i64 = 0;
+    while i < vlen(prov) {
+        if !prov_has(cur, vget(prov, i)) {
+            prov_add(both, vget(prov, i));
+            prov_add(some, vget(prov, i));
+        }
+        i = i + 1;
+    }
+    return set_borrows(c, slot, both, none_if_empty(some));
+}
+
+// True when `slot` is locked only because a merge of paths left some
+// reference maybe borrowing it: no lens holds it, and no reference below
+// `limit` surely borrows it. `live` skips shadowed references.
+fn pseudo_locked(c: i64, slot: i64, limit: i64, live: bool) -> bool {
+    if lens_locked_slot(c, slot) {
+        return false;
+    }
+    let name = vf(c, slot, V_NAME);
+    let mut some = false;
+    let mut i = ck(c, CK_FLOOR);
+    while i < limit {
+        let prov = vf(c, i, V_BORROWS);
+        if prov >= 0 && vf(c, i, V_DEAD) == 0 && vf(c, i, V_STATE) != ST_SPENT && (!live || slot_visible(c, i)) && prov_has(prov, name) {
+            if !prov_has(vf(c, i, V_MAYBE), name) {
+                return false;
+            }
+            some = true;
+        }
+        i = i + 1;
+    }
+    return some;
 }
 
 // --------------------------------------------------------- type inference
@@ -1681,8 +1798,9 @@ fn prov_merge(dst: i64, src: i64) -> i64 {
     return 0;
 }
 
-// Names whose storage an expression may reference.
-fn provenance(c: i64, n: i64) -> i64 {
+// Names whose storage an expression may reference. With `sure`, leaves out
+// what a reference read here only maybe borrows.
+fn provenance(c: i64, n: i64, sure: bool) -> i64 {
     let out = vnew();
     let k = nk(c, n);
     if k == K_ADDR {
@@ -1690,19 +1808,26 @@ fn provenance(c: i64, n: i64) -> i64 {
         if nk(c, target) == K_VAR {
             vpush(out, na(c, target));
         } else if nk(c, target) == K_INDEX {
-            prov_merge(out, provenance(c, na(c, target)));
+            prov_merge(out, provenance(c, na(c, target), sure));
         } else if nk(c, target) == K_FIELD {
             let root = place_root(c, target);
             if root >= 0 {
                 vpush(out, root);
             }
         } else {
-            prov_merge(out, provenance(c, target));
+            prov_merge(out, provenance(c, target, sure));
         }
     } else if k == K_VAR {
         let slot = lookup(c, na(c, n));
         if slot >= 0 && vf(c, slot, V_BORROWS) >= 0 {
-            prov_merge(out, vf(c, slot, V_BORROWS));
+            let prov = vf(c, slot, V_BORROWS);
+            let mut i: i64 = 0;
+            while i < vlen(prov) {
+                if !sure || !prov_has(vf(c, slot, V_MAYBE), vget(prov, i)) {
+                    prov_add(out, vget(prov, i));
+                }
+                i = i + 1;
+            }
         } else if slot >= 0 && ty_is_ref(c, vf(c, slot, V_TYPE)) {
             vpush(out, na(c, n));
         }
@@ -1712,23 +1837,23 @@ fn provenance(c: i64, n: i64) -> i64 {
         while i < list_len(c, args) {
             let a = list_at(c, args, i);
             if ty_is_ref(c, infer_type(c, a)) {
-                prov_merge(out, provenance(c, a));
+                prov_merge(out, provenance(c, a, sure));
             }
             i = i + 1;
         }
     } else if k == K_IF {
         let t = last_of(c, nb(c, n));
         if t >= 0 {
-            prov_merge(out, provenance(c, t));
+            prov_merge(out, provenance(c, t, sure));
         }
         let e = last_of(c, nc(c, n));
         if e >= 0 {
-            prov_merge(out, provenance(c, e));
+            prov_merge(out, provenance(c, e, sure));
         }
     } else if k == K_LENS {
         let l = last_of(c, nc(c, n));
         if l >= 0 {
-            prov_merge(out, provenance(c, l));
+            prov_merge(out, provenance(c, l, sure));
         }
     }
     return out;
@@ -1747,7 +1872,7 @@ fn place_root(c: i64, n: i64) -> i64 {
 }
 
 fn check_escape(c: i64, n: i64, value: i64) -> i64 {
-    let prov = provenance(c, value);
+    let prov = provenance(c, value, false);
     let params = ck(c, CK_PARAMS);
     let mut i: i64 = 0;
     while i < vlen(prov) {
@@ -1995,7 +2120,12 @@ fn check_call_target(c: i64, n: i64, name: i64) -> i64 {
 
 // --------------------------------------------------------------- checking
 
+// A read or `&`: allowed on a value only a merge locked.
 fn check_borrow(c: i64, n: i64) -> i64 {
+    return check_borrow_at(c, n, true);
+}
+
+fn check_borrow_at(c: i64, n: i64, read: bool) -> i64 {
     if nk(c, n) != K_VAR {
         return check_expr(c, n);
     }
@@ -2008,7 +2138,7 @@ fn check_borrow(c: i64, n: i64) -> i64 {
     if st == ST_SPENT {
         return cfail(c, n, text_cat3("Cannot borrow spent resource ", quoted(c, name), "."));
     }
-    if st == ST_LOCKED && !prov_has(ck(c, CK_CARRIED), name) {
+    if st == ST_LOCKED && !(read && pseudo_locked(c, slot, var_count(c), true)) {
         return cfail(c, n, text_cat3("Cannot borrow locked resource ", quoted(c, name), "."));
     }
     return 0;
@@ -2321,9 +2451,10 @@ fn mark_jump_list(c: i64, l: i64) -> i64 {
 
 // The record of the loop being checked.
 const LP_PRE = 0;    // snapshot at loop entry
-const LP_EXITS = 1;  // (slot, state, borrows) of outer slots at each exit
+const LP_EXITS = 1;  // (slot, state, borrows, maybe) of outer slots at each exit
 const LP_JUMPS = 2;  // jumps checked
-const LP_WIDTH = 3;
+const LP_BREAKS = 3; // breaks checked
+const LP_WIDTH = 4;
 
 // Linear slot `i` that was Active at loop entry is Spent: the next
 // iteration would move it again.
@@ -2387,6 +2518,7 @@ fn check_jump(c: i64, n: i64) -> i64 {
         check_back_edge(c, n, pre, true);
         return record_exit(c, loop_, false);
     }
+    vset(loop_, LP_BREAKS, vget(loop_, LP_BREAKS) + 1);
     return record_exit(c, loop_, true);
 }
 
@@ -2408,6 +2540,7 @@ fn record_exit(c: i64, loop_: i64, breaks: bool) -> i64 {
         vpush(exits, slot);
         vpush(exits, state);
         vpush(exits, vf(c, slot, V_BORROWS));
+        vpush(exits, vf(c, slot, V_MAYBE));
         k = k + 1;
     }
     return 0;
@@ -2425,11 +2558,10 @@ fn check_if(c: i64, n: i64) -> i64 {
     check_body(c, nb(c, n));
     // Only slots written in a branch can differ between the branches.
     let t1 = touched_slots(c, pre, count);
-    let then_vals = vnew_cap(vlen(t1) * 2);
+    let then_vals = vnew_cap(vlen(t1) * 4);
     let mut a: i64 = 0;
     while a < vlen(t1) {
-        vpush(then_vals, vf(c, vget(t1, a), V_STATE));
-        vpush(then_vals, vf(c, vget(t1, a), V_BORROWS));
+        push_value(c, vget(t1, a), count, then_vals);
         a = a + 1;
     }
     // Neither branch wrote a slot: there is nothing to compare or merge.
@@ -2464,27 +2596,37 @@ fn check_if(c: i64, n: i64) -> i64 {
     }
     // Else-branch values are read before the restore. Visibility is read
     // after it: names the else branch declared (shadows) leave scope.
-    let uelse = vnew_cap(vlen(u) * 2);
+    let uelse = vnew_cap(vlen(u) * 4);
     let mut k: i64 = 0;
     while k < vlen(u) {
-        let slot = vget(u, k);
-        vpush(uelse, vf(c, slot, V_STATE));
-        vpush(uelse, vf(c, slot, V_BORROWS));
+        push_value(c, vget(u, k), count, uelse);
         k = k + 1;
     }
     restore(c, pre);
+    // the values a then branch left untouched
+    let uvals = vnew_cap(vlen(u) * 4);
     let mut m: i64 = 0;
     while m < vlen(u) {
-        let slot = vget(u, m);
-        let mut then_state = vf(c, slot, V_STATE);
         let ti = vget(uthen, m);
         if ti >= 0 {
-            then_state = vget(then_vals, ti * 2);
+            let mut f: i64 = 0;
+            while f < 4 {
+                vpush(uvals, vget(then_vals, ti * 4 + f));
+                f = f + 1;
+            }
+        } else {
+            push_value(c, vget(u, m), count, uvals);
         }
-        let else_state = vget(uelse, m * 2);
+        m = m + 1;
+    }
+    m = 0;
+    while m < vlen(u) {
+        let slot = vget(u, m);
+        let then_state = vget(uvals, m * 4);
+        let else_state = vget(uelse, m * 4);
         // (a lock only a merge added may sit on one branch only)
-        let carried = then_state != ST_SPENT && else_state != ST_SPENT && prov_has(ck(c, CK_CARRIED), vf(c, slot, V_NAME));
-        if slot_visible(c, slot) && then_state != else_state && !carried && !then_div && !else_div {
+        let merge_lock = (then_state == ST_LOCKED && else_state == ST_ACTIVE && vget(uvals, m * 4 + 3) == 1) || (else_state == ST_LOCKED && then_state == ST_ACTIVE && vget(uelse, m * 4 + 3) == 1);
+        if slot_visible(c, slot) && then_state != else_state && !merge_lock && !then_div && !else_div {
             let name = vf(c, slot, V_NAME);
             cfail(c, n, text_cat3("Resource ", quoted(c, name), text_cat3(" has inconsistent state after if/else. Then branch: ", state_name(then_state), text_cat(", Else branch: ", state_name(else_state)))));
         }
@@ -2495,27 +2637,35 @@ fn check_if(c: i64, n: i64) -> i64 {
     let mut s: i64 = 0;
     while s < vlen(u) {
         let slot = vget(u, s);
-        let ti = vget(uthen, s);
-        let mut then_state = vf(c, slot, V_STATE);
-        let mut then_b = vf(c, slot, V_BORROWS);
-        if ti >= 0 {
-            then_state = vget(then_vals, ti * 2);
-            then_b = vget(then_vals, ti * 2 + 1);
-        }
         if else_div && !then_div {
-            sset(c, slot, V_STATE, then_state);
-            sset(c, slot, V_BORROWS, then_b);
-        } else if then_div {
-            sset(c, slot, V_STATE, vget(uelse, s * 2));
-            sset(c, slot, V_BORROWS, vget(uelse, s * 2 + 1));
+            sset(c, slot, V_STATE, vget(uvals, s * 4));
+            set_borrows(c, slot, vget(uvals, s * 4 + 1), vget(uvals, s * 4 + 2));
         } else {
-            sset(c, slot, V_STATE, vget(uelse, s * 2));
-            sset(c, slot, V_BORROWS, then_b);
-            merge_borrows(c, slot, vget(uelse, s * 2 + 1));
+            sset(c, slot, V_STATE, vget(uelse, s * 4));
+            if then_div {
+                set_borrows(c, slot, vget(uelse, s * 4 + 1), vget(uelse, s * 4 + 2));
+            } else {
+                set_borrows(c, slot, vget(uvals, s * 4 + 1), vget(uvals, s * 4 + 2));
+                join_borrows(c, slot, vget(uelse, s * 4 + 1), vget(uelse, s * 4 + 2));
+            }
         }
         s = s + 1;
     }
     update_borrow_states(c);
+    return 0;
+}
+
+// Pushes (state, borrows, maybe, locked by a merge only) of `slot` at the
+// end of a branch; references the branch declared (>= `count`) end with it.
+fn push_value(c: i64, slot: i64, count: i64, out: i64) -> i64 {
+    vpush(out, vf(c, slot, V_STATE));
+    vpush(out, vf(c, slot, V_BORROWS));
+    vpush(out, vf(c, slot, V_MAYBE));
+    let mut merge_only: i64 = 0;
+    if vf(c, slot, V_STATE) == ST_LOCKED && pseudo_locked(c, slot, count, false) {
+        merge_only = 1;
+    }
+    vpush(out, merge_only);
     return 0;
 }
 
@@ -2537,6 +2687,7 @@ fn check_loop_body(c: i64, n: i64, cond: i64, body: i64, pre: i64, long_message:
     while again {
         vset(loop_, LP_EXITS, vnew());
         vset(loop_, LP_JUMPS, 0);
+        vset(loop_, LP_BREAKS, 0);
         let entry = snapshot(c);
         if walks > 0 && cond >= 0 {
             check_expr(c, cond);
@@ -2555,57 +2706,100 @@ fn check_loop_body(c: i64, n: i64, cond: i64, body: i64, pre: i64, long_message:
         restore(c, entry);
         again = carry_borrows(c, loop_);
         walks = walks + 1;
-        if again && walks == LOOP_WALKS {
+        // walk LOOP_WALKS may still change something that the next one confirms
+        if again && walks > LOOP_WALKS {
             return cfail(c, n, "References are passed along too many times in this loop to check.");
         }
     }
     restore(c, pre);
-    let exits = vget(loop_, LP_EXITS);
-    let mut k: i64 = 0;
-    while k < vlen(exits) {
-        let slot = vget(exits, k);
-        if slot_visible(c, slot) {
-            if vget(exits, k + 1) == ST_SPENT {
-                sset(c, slot, V_STATE, ST_SPENT);
-            }
-            merge_borrows(c, slot, vget(exits, k + 2));
-        }
-        k = k + 3;
-    }
+    // `while true` is left only by a `break`
+    join_exits(c, loop_, cond >= 0 && nk(c, cond) == K_BOOL && na(c, cond) == 1);
     update_borrow_states(c);
     return 0;
 }
 
+fn join_exits(c: i64, loop_: i64, endless: bool) -> i64 {
+    let exits = vget(loop_, LP_EXITS);
+    // slots whose entry borrows have been set aside (endless loops)
+    let replaced = vnew();
+    let mut k: i64 = 0;
+    while k < vlen(exits) {
+        let slot = vget(exits, k);
+        let state = vget(exits, k + 1);
+        let prov = vget(exits, k + 2);
+        if slot_visible(c, slot) && (state >= 0 || !endless) {
+            if state == ST_SPENT {
+                sset(c, slot, V_STATE, ST_SPENT);
+            }
+            // when every `break` wrote the slot, entry is no way out of it
+            if endless && !prov_has(replaced, slot) && break_records(exits, slot) >= vget(loop_, LP_BREAKS) {
+                vpush(replaced, slot);
+                let before = vf(c, slot, V_BORROWS);
+                set_borrows(c, slot, prov, vget(exits, k + 3));
+                widen_borrows(c, slot, before);
+            } else {
+                join_borrows(c, slot, prov, vget(exits, k + 3));
+            }
+        }
+        k = k + 4;
+    }
+    // back edges of an endless loop add names but are no way out
+    k = 0;
+    while endless && k < vlen(exits) {
+        if vget(exits, k + 1) < 0 && slot_visible(c, vget(exits, k)) {
+            widen_borrows(c, vget(exits, k), vget(exits, k + 2));
+        }
+        k = k + 4;
+    }
+    return 0;
+}
+
+fn break_records(exits: i64, slot: i64) -> i64 {
+    let mut n: i64 = 0;
+    let mut k: i64 = 0;
+    while k < vlen(exits) {
+        if vget(exits, k) == slot && vget(exits, k + 1) >= 0 {
+            n = n + 1;
+        }
+        k = k + 4;
+    }
+    return n;
+}
+
 // Gives each outer reference what a back edge says it may borrow in the next
-// iteration. True when that added a name, so the body needs another walk.
+// iteration. True when that changed one, so the body needs another walk.
 // Names local to the body end with the iteration and are not carried.
 fn carry_borrows(c: i64, loop_: i64) -> bool {
     let count = vget(vget(loop_, LP_PRE), 0);
     let exits = vget(loop_, LP_EXITS);
-    let mut grew = false;
+    let mut changed = false;
     let mut k: i64 = 0;
     while k < vlen(exits) {
         let slot = vget(exits, k);
         let prov = vget(exits, k + 2);
-        if vget(exits, k + 1) < 0 && prov >= 0 && slot_visible(c, slot) {
-            let mut j: i64 = 0;
-            while j < vlen(prov) {
-                let target = lookup(c, vget(prov, j));
-                if target >= 0 && target < count && !prov_has(vf(c, slot, V_BORROWS), vget(prov, j)) {
-                    let one = vnew();
-                    vpush(one, vget(prov, j));
-                    merge_borrows(c, slot, one);
-                    grew = true;
+        if vget(exits, k + 1) < 0 && slot_visible(c, slot) {
+            let mut outer: i64 = -1;
+            if prov >= 0 {
+                outer = vnew();
+                let mut j: i64 = 0;
+                while j < vlen(prov) {
+                    let target = lookup(c, vget(prov, j));
+                    if target >= 0 && target < count {
+                        vpush(outer, vget(prov, j));
+                    }
+                    j = j + 1;
                 }
-                j = j + 1;
+            }
+            if join_borrows(c, slot, outer, vget(exits, k + 3)) {
+                changed = true;
             }
         }
-        k = k + 3;
+        k = k + 4;
     }
-    if grew {
+    if changed {
         update_borrow_states(c);
     }
-    return grew;
+    return changed;
 }
 
 fn prov_has(prov: i64, name: i64) -> bool {
@@ -2620,31 +2814,6 @@ fn prov_has(prov: i64, name: i64) -> bool {
         i = i + 1;
     }
     return false;
-}
-
-// Adds the names in `prov` (-1: none) to what `slot` may borrow. A new
-// vector: the old one may still be in the undo log. A name added here is
-// borrowed on some path only: it cannot be moved, but `&name` stays legal.
-fn merge_borrows(c: i64, slot: i64, prov: i64) -> i64 {
-    if prov < 0 {
-        return 0;
-    }
-    let cur = vf(c, slot, V_BORROWS);
-    let carried = ck(c, CK_CARRIED);
-    let mut i: i64 = 0;
-    while i < vlen(prov) {
-        if !prov_has(cur, vget(prov, i)) {
-            prov_add(carried, vget(prov, i));
-        }
-        i = i + 1;
-    }
-    if cur < 0 {
-        return set_borrows(c, slot, prov);
-    }
-    let both = vnew();
-    prov_merge(both, cur);
-    prov_merge(both, prov);
-    return set_borrows(c, slot, both);
 }
 
 // Element type of `for x in iter`: the elements of an array or slice
@@ -2852,7 +3021,6 @@ fn check_function(c: i64, n: i64, is_macro: bool) -> i64 {
     let saved_lens = ck(c, CK_LENSCOUNT);
     let saved_loop = ck(c, CK_LOOP);
     ck_set(c, CK_LOOP, -1);
-    let saved_carried = vlen(ck(c, CK_CARRIED));
     if is_macro {
         // Macro bodies start from an empty scope (no globals).
         ck_set(c, CK_FLOOR, var_count(c));
@@ -2885,7 +3053,6 @@ fn check_function(c: i64, n: i64, is_macro: bool) -> i64 {
     restore(c, pre);
     ck_set(c, CK_LENSCOUNT, saved_lens);
     ck_set(c, CK_LOOP, saved_loop);
-    vtrunc(ck(c, CK_CARRIED), saved_carried);
     return 0;
 }
 
@@ -3378,11 +3545,27 @@ fn check_sinit_fields(c: i64, n: i64, decl: i64, fields: i64) -> i64 {
 // Check arm `i` entered with `entry` spent (slots an earlier guard spent on
 // this path, or -1) and tally its exit into spent/hits unless the body
 // diverges. Returns what the arm's own guard spent, or -1.
-fn check_arm(c: i64, arms: i64, i: i64, tt: i64, vt: i64, entry: i64, spent: i64, hits: i64, borrows: i64) -> i64 {
+fn check_arm(c: i64, arms: i64, i: i64, tt: i64, vt: i64, entry: i64, spent: i64, hits: i64, failed: i64, ends: i64) -> i64 {
     let pre = snapshot(c);
     let count = vget(pre, 0);
     if entry >= 0 {
         spend_slots(c, entry);
+    }
+    // what an earlier guard borrowed before it failed
+    let mut f: i64 = 0;
+    while f < vlen(failed) {
+        let slot = vget(failed, f);
+        if slot_visible(c, slot) {
+            if vget(failed, f + 3) == 1 {
+                set_borrows(c, slot, vget(failed, f + 1), vget(failed, f + 2));
+            } else {
+                join_borrows(c, slot, vget(failed, f + 1), vget(failed, f + 2));
+            }
+        }
+        f = f + 4;
+    }
+    if vlen(failed) > 0 {
+        update_borrow_states(c);
     }
     bind_pattern(c, list_at(c, arms, i), tt, vt, 0, true);
     let guard = list_at(c, arms, i + 1);
@@ -3390,8 +3573,21 @@ fn check_arm(c: i64, arms: i64, i: i64, tt: i64, vt: i64, entry: i64, spent: i64
     if guard >= 0 {
         check_expr(c, guard);
         guard_spent = guard_spends(c, pre, count);
-        // a guard that fails leaves what it borrowed
-        note_borrows(c, pre, borrows);
+        // a guard that fails leaves what it borrowed; after an irrefutable
+        // pattern it always ran
+        let mut ran: i64 = 0;
+        if pattern_irrefutable(c, list_at(c, arms, i)) {
+            ran = 1;
+        }
+        let noted = note_borrows(c, pre);
+        let mut q: i64 = 0;
+        while q < vlen(noted) {
+            vpush(failed, vget(noted, q));
+            vpush(failed, vget(noted, q + 1));
+            vpush(failed, vget(noted, q + 2));
+            vpush(failed, ran);
+            q = q + 3;
+        }
     }
     check_expr(c, list_at(c, arms, i + 2));
     let t = touched_slots(c, pre, count);
@@ -3399,7 +3595,7 @@ fn check_arm(c: i64, arms: i64, i: i64, tt: i64, vt: i64, entry: i64, spent: i64
     if node_diverges(c, list_at(c, arms, i + 2)) {
         a = vlen(t);
     } else {
-        note_borrows(c, pre, borrows);
+        vpush(ends, note_borrows(c, pre));
     }
     while a < vlen(t) {
         let slot = vget(t, a);
@@ -3420,14 +3616,63 @@ fn check_arm(c: i64, arms: i64, i: i64, tt: i64, vt: i64, entry: i64, spent: i64
     return guard_spent;
 }
 
-// Pushes (slot, borrows) of each outer slot written since `pre` onto `out`.
-fn note_borrows(c: i64, pre: i64, out: i64) -> i64 {
+// (slot, borrows, maybe) of each outer slot written since `pre`.
+fn note_borrows(c: i64, pre: i64) -> i64 {
     let t = touched_slots(c, pre, vget(pre, 0));
+    let out = vnew();
     let mut k: i64 = 0;
     while k < vlen(t) {
         vpush(out, vget(t, k));
         vpush(out, vf(c, vget(t, k), V_BORROWS));
+        vpush(out, vf(c, vget(t, k), V_MAYBE));
         k = k + 1;
+    }
+    return out;
+}
+
+// After a match: a reference may borrow what it did before or at the end of
+// any arm that goes on, and surely borrows what it does at every such end.
+fn join_arms(c: i64, ends: i64) -> i64 {
+    let slots = vnew();
+    let mut e: i64 = 0;
+    while e < vlen(ends) {
+        let end = vget(ends, e);
+        let mut k: i64 = 0;
+        while k < vlen(end) {
+            if slot_visible(c, vget(end, k)) {
+                prov_add(slots, vget(end, k));
+            }
+            k = k + 3;
+        }
+        e = e + 1;
+    }
+    let mut s: i64 = 0;
+    while s < vlen(slots) {
+        let slot = vget(slots, s);
+        let before = vf(c, slot, V_BORROWS);
+        let before_maybe = vf(c, slot, V_MAYBE);
+        e = 0;
+        while e < vlen(ends) {
+            let end = vget(ends, e);
+            let mut prov = before;
+            let mut maybe = before_maybe;
+            let mut k: i64 = 0;
+            while k < vlen(end) {
+                if vget(end, k) == slot {
+                    prov = vget(end, k + 1);
+                    maybe = vget(end, k + 2);
+                }
+                k = k + 3;
+            }
+            if e == 0 {
+                set_borrows(c, slot, prov, maybe);
+            } else {
+                join_borrows(c, slot, prov, maybe);
+            }
+            e = e + 1;
+        }
+        widen_borrows(c, slot, before);
+        s = s + 1;
     }
     return 0;
 }
@@ -3455,8 +3700,10 @@ fn check_match(c: i64, n: i64) -> i64 {
     // Spends of guards on irrefutable patterns: every later arm is reached
     // only after such a guard ran and failed, so they apply on every entry.
     let forced = vnew();
-    // (slot, borrows) at the end of every arm that goes on
-    let borrows = vnew();
+    // (slot, borrows, maybe, ran) left by earlier guards, and the borrows
+    // at the end of every arm that goes on (`note_borrows`)
+    let failed = vnew();
+    let ends = vnew();
     let mut exits: i64 = 0;
     let mut i: i64 = 0;
     while i < list_len(c, arms) {
@@ -3474,10 +3721,10 @@ fn check_match(c: i64, n: i64) -> i64 {
             base = forced;
         }
         let mut ways: i64 = 1;
-        let own = check_arm(c, arms, i, tt, vt, base, spent, hits, borrows);
+        let own = check_arm(c, arms, i, tt, vt, base, spent, hits, failed, ends);
         if vlen(entry) > 0 {
             prov_merge(entry, forced);
-            check_arm(c, arms, i, tt, vt, entry, spent, hits, borrows);
+            check_arm(c, arms, i, tt, vt, entry, spent, hits, failed, ends);
             ways = 2;
         }
         if !node_diverges(c, list_at(c, arms, i + 2)) {
@@ -3504,13 +3751,7 @@ fn check_match(c: i64, n: i64) -> i64 {
         }
         m = m + 1;
     }
-    let mut b: i64 = 0;
-    while b < vlen(borrows) {
-        if slot_visible(c, vget(borrows, b)) {
-            merge_borrows(c, vget(borrows, b), vget(borrows, b + 1));
-        }
-        b = b + 2;
-    }
+    join_arms(c, ends);
     update_borrow_states(c);
     check_match_covers(c, n, tt, arms);
     return 0;
@@ -3597,7 +3838,7 @@ fn check_place(c: i64, place: i64) -> i64 {
         return check_place(c, na(c, place));
     }
     if k == K_VAR {
-        check_borrow(c, place);
+        check_borrow_at(c, place, false);
         let name = na(c, place);
         let slot = lookup(c, name);
         if vf(c, slot, V_LENS) == 2 {
@@ -3633,9 +3874,9 @@ fn check_assign(c: i64, n: i64) -> i64 {
         if ty >= 0 {
             sset(c, slot, V_TYPE, ty);
             if ty_is_ref(c, ty) {
-                set_borrows(c, slot, provenance(c, value));
+                bind_borrows(c, slot, value);
             } else {
-                sset(c, slot, V_BORROWS, -1);
+                set_borrows(c, slot, -1, -1);
             }
         }
         // on any path: what a later pattern relies on must hold for every value
@@ -3786,7 +4027,7 @@ fn check_expr(c: i64, n: i64) -> i64 {
             vf_set(c, slot, V_VALUE, let_value_type(c, n));
         }
         if ty_is_ref(c, ty) {
-            set_borrows(c, slot, provenance(c, value));
+            bind_borrows(c, slot, value);
         }
         return update_borrow_states(c);
     }
@@ -3965,7 +4206,6 @@ fn checker_init(c: i64) -> i64 {
     ck_set(c, CK_PARAMS, vnew());
     ck_set(c, CK_TOPLETS, vnew());
     ck_set(c, CK_IMPORTS, vnew());
-    ck_set(c, CK_CARRIED, vnew());
     ck_set(c, CK_FNNAMES, vnew_cap(1024));
     ck_set(c, CK_NOSUGGEST, vnew());
     ck_set(c, CK_LOOP, -1);
