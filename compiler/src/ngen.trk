@@ -2672,7 +2672,7 @@ fn ng_inline_end(c: i64, mark: i64) -> i64 {
 // The function a call node resolves to (-1 for builtins / variants).
 fn ng_call_target(c: i64, n: i64) -> i64 {
     let name = na(c, n);
-    if is_qualified(c, name) && variant_disc(c, name) >= 0 {
+    if is_qualified(c, name) && is_variant(c, name) {
         return -1;
     }
     let mut target = name;
@@ -4323,11 +4323,10 @@ fn ng_opnd(c: i64, n: i64) -> i64 {
     }
     let mut v: i64 = 0;
     if is_qualified(c, name) {
-        let disc = variant_disc(c, name);
-        if disc < 0 || is_payload_variant(c, name) {
+        if !is_variant(c, name) || is_payload_variant(c, name) {
             return 0;
         }
-        v = disc;
+        v = variant_disc(c, name);
     } else if ni(c, name, NI_CONSTOK) == 1 {
         v = ni(c, name, NI_CONSTVAL);
     } else {
@@ -5278,11 +5277,11 @@ fn ng_var(c: i64, n: i64) -> i64 {
     if local <= -2 {
         return x_mov_ri(b, 0, vget(ng(c, NG_CBIND), -2 - local));
     }
-    let disc = variant_disc(c, name);
     if is_qualified(c, name) {
-        if disc < 0 {
+        if !is_variant(c, name) {
             return x_mov_rax_imm(b, 0);
         }
+        let disc = variant_disc(c, name);
         if is_payload_variant(c, name) {
             ng_push_imm(c, disc);
             x_push_zero(b);
@@ -5448,26 +5447,24 @@ fn ng_call_body(c: i64, n: i64, args: i64) -> i64 {
     ng_set(c, NG_TAIL, 0);
     ng_set(c, NG_TAILFREE, -1);
     ng_set(c, NG_RSARG, -1);
-    if is_qualified(c, name) {
+    if is_qualified(c, name) && is_variant(c, name) {
         let disc = variant_disc(c, name);
-        if disc >= 0 {
-            if is_payload_variant(c, name) {
-                ng_push_imm(c, disc);
-                let mut i: i64 = 0;
-                while i < count {
-                    ng_gen(c, list_at(c, args, i));
-                    x_push_rax(b);
-                    i = i + 1;
-                }
-                return ng_site_cell(c, n, count + 1);
+        if is_payload_variant(c, name) {
+            ng_push_imm(c, disc);
+            let mut i: i64 = 0;
+            while i < count {
+                ng_gen(c, list_at(c, args, i));
+                x_push_rax(b);
+                i = i + 1;
             }
-            let mut j: i64 = 0;
-            while j < count {
-                ng_gen(c, list_at(c, args, j));
-                j = j + 1;
-            }
-            return x_mov_rax_imm(b, disc);
+            return ng_site_cell(c, n, count + 1);
         }
+        let mut j: i64 = 0;
+        while j < count {
+            ng_gen(c, list_at(c, args, j));
+            j = j + 1;
+        }
+        return x_mov_rax_imm(b, disc);
     }
     let mut target = name;
     if ni(c, name, NI_FN) < 0 {
@@ -5701,7 +5698,7 @@ fn ng_stmt_set(c: i64, n: i64) -> bool {
         return false;
     }
     let name = na(c, n);
-    if is_qualified(c, name) && variant_disc(c, name) >= 0 {
+    if is_qualified(c, name) && is_variant(c, name) {
         // ng_call_body lowers this one as the enum variant its name spells,
         // not as the primitive its last segment may also name
         return false;
@@ -6764,9 +6761,9 @@ fn ng_pattern_test(c: i64, p: i64, k: i64, fails: i64) -> i64 {
     }
     if pk == P_VARIANT {
         let vname = variant_name(c, na(c, p), nb(c, p));
-        let mut disc = variant_disc(c, vname);
-        if disc < 0 {
-            disc = 0;
+        let mut disc: i64 = 0;
+        if is_variant(c, vname) {
+            disc = variant_disc(c, vname);
         }
         ng_load(c, k);
         if is_payload_union(c, na(c, p)) {

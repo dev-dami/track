@@ -3346,7 +3346,7 @@ fn pl_site_kind(c: i64, n: i64) -> i64 {
         return 0;
     }
     let name = na(c, n);
-    if is_qualified(c, name) && variant_disc(c, name) >= 0 {
+    if is_qualified(c, name) && is_variant(c, name) {
         if is_payload_variant(c, name) {
             return 4;
         }
@@ -3546,7 +3546,7 @@ fn pl_place_text(place: i64) -> i64 {
 // it (`die`, so the caller ends it). Unknown callees never qualify.
 fn pl_arg_ok(c: i64, n: i64, i: i64, is_addr: bool, read_only: bool) -> bool {
     let name = na(c, n);
-    if is_qualified(c, name) && variant_disc(c, name) >= 0 {
+    if is_qualified(c, name) && is_variant(c, name) {
         return false;
     }
     let callee = life_callee(c, name);
@@ -3811,7 +3811,7 @@ fn hd_call_kind(c: i64, v: i64) -> i64 {
         return 0;
     }
     let name = na(c, v);
-    if is_qualified(c, name) && variant_disc(c, name) >= 0 {
+    if is_qualified(c, name) && is_variant(c, name) {
         return 0;
     }
     let table = ck(c, CK_LIFE);
@@ -3846,7 +3846,7 @@ fn hd_call_kind(c: i64, v: i64) -> i64 {
 // summary `pl_arg_ok` accepts.
 fn hd_arg_ok(c: i64, n: i64, i: i64, is_addr: bool) -> bool {
     let name = na(c, n);
-    if is_qualified(c, name) && variant_disc(c, name) >= 0 {
+    if is_qualified(c, name) && is_variant(c, name) {
         return false;
     }
     let callee = life_callee(c, name);
@@ -4181,7 +4181,7 @@ fn sf_moved(c: i64, v: i64) -> bool {
 fn sf_init_mask(c: i64, v: i64) -> i64 {
     if v >= 0 && nk(c, v) == K_CALL {
         let name = na(c, v);
-        if is_qualified(c, name) && variant_disc(c, name) >= 0 {
+        if is_qualified(c, name) && is_variant(c, name) {
             return 0;
         }
         let f = callee_fn(c, name);
@@ -4223,7 +4223,7 @@ fn sf_read_bit(c: i64, n: i64, name: i64, decl: i64) -> i64 {
 // `i`: a program function that lends that parameter's Str fields.
 fn sf_param_ok(c: i64, n: i64, i: i64) -> bool {
     let name = na(c, n);
-    if is_qualified(c, name) && variant_disc(c, name) >= 0 {
+    if is_qualified(c, name) && is_variant(c, name) {
         return false;
     }
     let f = callee_fn(c, name);
