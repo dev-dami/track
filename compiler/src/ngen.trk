@@ -2683,13 +2683,13 @@ fn ng_charat_strs_list(c: i64, l: i64, out: i64) -> i64 {
 // NG_STRLEN entries pushed.
 fn ng_hoist_strlen(c: i64, n: i64) -> i64 {
     let body = nb(c, n);
-    if !ng_pure(c, na(c, n), 2) || !ng_pure_list(c, body, 2) {
-        return 0;
-    }
     let strs = vnew();
     ng_charat_strs(c, na(c, n), strs);
     ng_charat_strs_list(c, body, strs);
     if vlen(strs) == 0 {
+        return 0; // no str_char_at: the purity walks have nothing to allow
+    }
+    if !ng_pure(c, na(c, n), 2) || !ng_pure_list(c, body, 2) {
         return 0;
     }
     let assigned = vnew();
@@ -2811,16 +2811,16 @@ fn ng_coll_handles_list(c: i64, l: i64, out: i64) -> i64 {
 // that could is rejected. Returns the number of NG_CHOIST entries pushed.
 fn ng_hoist_coll(c: i64, n: i64) -> i64 {
     let body = nb(c, n);
-    ng_set(c, NG_PUREC, 1);
-    let pure = ng_pure(c, na(c, n), 2) && ng_pure_list(c, body, 2);
-    ng_set(c, NG_PUREC, 0);
-    if !pure {
-        return 0;
-    }
     let hs = vnew();
     ng_coll_handles(c, na(c, n), hs);
     ng_coll_handles_list(c, body, hs);
     if vlen(hs) == 0 {
+        return 0; // no handle to hoist: the purity walks have nothing to allow
+    }
+    ng_set(c, NG_PUREC, 1);
+    let pure = ng_pure(c, na(c, n), 2) && ng_pure_list(c, body, 2);
+    ng_set(c, NG_PUREC, 0);
+    if !pure {
         return 0;
     }
     let assigned = vnew();
