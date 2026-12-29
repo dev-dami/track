@@ -298,15 +298,15 @@ fn ir_var(c: i64, s: i64, n: i64) -> i64 {
     if local >= 0 {
         return local;
     }
-    let disc = variant_disc(c, name);
     if is_qualified(c, name) {
-        if disc >= 0 && is_payload_variant(c, name) {
+        if !is_variant(c, name) {
+            return ir_unlowered(s);
+        }
+        let disc = variant_disc(c, name);
+        if is_payload_variant(c, name) {
             return ir_temps(c, s, n, ir_alloc(c, s, n, ir_pair(ir_const(s, disc), ir_const(s, 0))));
         }
-        if disc >= 0 {
-            return ir_const(s, disc);
-        }
-        return ir_unlowered(s);
+        return ir_const(s, disc);
     }
     if ni(c, name, NI_CONSTOK) == 1 {
         return ir_const(s, ni(c, name, NI_CONSTVAL));
@@ -320,7 +320,7 @@ fn ir_var(c: i64, s: i64, n: i64) -> i64 {
 fn ir_call(c: i64, s: i64, n: i64) -> i64 {
     let name = na(c, n);
     let vals = ir_operands(c, s, ir_nodes(c, nb(c, n), 0, 1));
-    if is_qualified(c, name) && variant_disc(c, name) >= 0 {
+    if is_qualified(c, name) && is_variant(c, name) {
         let disc = ir_const(s, variant_disc(c, name));
         if !is_payload_variant(c, name) {
             return disc;
@@ -534,9 +534,10 @@ fn ir_pattern_test(c: i64, s: i64, p: i64, v: i64, fail: i64) -> i64 {
         return ir_expect(s, v, want, fail);
     }
     if pk == P_VARIANT {
-        let mut disc = variant_disc(c, variant_name(c, na(c, p), nb(c, p)));
-        if disc < 0 {
-            disc = 0;
+        let vname = variant_name(c, na(c, p), nb(c, p));
+        let mut disc: i64 = 0;
+        if is_variant(c, vname) {
+            disc = variant_disc(c, vname);
         }
         let mut tag = v;
         if is_payload_union(c, na(c, p)) {

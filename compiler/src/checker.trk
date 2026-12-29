@@ -2425,7 +2425,7 @@ fn check_call_args(c: i64, n: i64) -> i64 {
         }
         return 0;
     }
-    if variant_disc(c, name) >= 0 || !fn_known(c, target) {
+    if is_variant(c, name) || !fn_known(c, target) {
         return 0;
     }
     let mut sym = target;

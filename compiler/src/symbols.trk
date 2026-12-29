@@ -26,7 +26,7 @@ fn const_eval(c: i64, n: i64) -> (i64, i64) {
             return (1, ni(c, name, NI_CONSTVAL));
         }
         let disc = variant_disc(c, name);
-        if disc >= 0 && !is_payload_variant(c, name) {
+        if is_variant(c, name) && !is_payload_variant(c, name) {
             return (1, disc);
         }
         return (0, 0);
@@ -303,7 +303,14 @@ fn ng_layout_const(n: i64) -> bool {
         || text_eq(n, "RS_LIMIT") || text_eq(n, "RS_HEAP_END") || text_eq(n, "RS_FREE");
 }
 
-// Discriminant of `Type::Variant`, or -1 when it is not a known variant.
+// True when `name` is a `Type::Variant` name. A discriminant may be negative,
+// so "is a variant" must never be spelled `variant_disc(...) >= 0`.
+fn is_variant(c: i64, name: i64) -> bool {
+    return ni(c, name, NI_OWNER) >= 0;
+}
+
+// Discriminant of `Type::Variant`, or -1 when it is not a known variant (call
+// `is_variant` first: -1 is also a legal discriminant).
 fn variant_disc(c: i64, name: i64) -> i64 {
     if ni(c, name, NI_OWNER) < 0 {
         return -1;
