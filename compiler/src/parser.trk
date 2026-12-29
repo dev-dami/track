@@ -4,8 +4,10 @@
 //   expr       := or (".." or)?
 //   or         := and ("||" and)*
 //   and        := comparison ("&&" comparison)*
-//   comparison := bitwise (("==" | "!=" | "<" | ">" | "<=" | ">=") bitwise)*
-//   bitwise    := shift (("&" | "|") shift)*
+//   comparison := bit_or (("==" | "!=" | "<" | ">" | "<=" | ">=") bit_or)*
+//   bit_or     := bit_xor ("|" bit_xor)*
+//   bit_xor    := bit_and ("^" bit_and)*
+//   bit_and    := shift ("&" shift)*
 //   shift      := additive (("<<" | ">>") additive)*
 //   additive   := term (("+" | "-") term)*
 //   term       := unary (("*" | "/" | "%") unary)*

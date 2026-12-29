@@ -1,0 +1,6 @@
+// `_1z` is glued to a binary literal.
+
+fn main() -> i64 {
+    print(0b1_1z);
+    return 0;
+}

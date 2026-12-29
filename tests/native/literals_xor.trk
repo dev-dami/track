@@ -83,5 +83,41 @@ fn main() -> i64 {
     let mut b: i64 = h;
     b = b ^ h;
     print(b);
+
+    // precedence: | below ^ below & below shifts and arithmetic (Rust's
+    // order), comparisons loosest; folded first, then from variables
+    print(1 | 2 & 4);
+    print(1 ^ 3 & 1);
+    print(6 & 3 | 8);
+    print(1 << 2 | 1);
+    print(5 ^ 1 + 2);
+    print(2 & 3 + 4);
+    print(1 ^ 2 | 4 ^ 1);
+    print(7 & 5 ^ 2 | 8);
+    print(1 | 2 & 4 == 1);
+    print(8 | 1 == 9);
+    print(4 & 6 != 4);
+    print(1 | 2 ^ 3 & 4 + 1 << 1);
+    let mut v1: i64 = 1;
+    let mut v2: i64 = 2;
+    let mut v3: i64 = 3;
+    let mut v4: i64 = 4;
+    let mut v5: i64 = 5;
+    let mut v6: i64 = 6;
+    let mut v7: i64 = 7;
+    let mut v8: i64 = 8;
+    let mut v9: i64 = 9;
+    print(v1 | v2 & v4);
+    print(v1 ^ v3 & v1);
+    print(v6 & v3 | v8);
+    print(v1 << v2 | v1);
+    print(v5 ^ v1 + v2);
+    print(v2 & v3 + v4);
+    print(v1 ^ v2 | v4 ^ v1);
+    print(v7 & v5 ^ v2 | v8);
+    print(v1 | v2 & v4 == v1);
+    print(v8 | v1 == v9);
+    print(v4 & v6 != v4);
+    print(v1 | v2 ^ v3 & v4 + v1 << v1);
     return 0;
 }

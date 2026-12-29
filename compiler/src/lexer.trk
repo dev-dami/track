@@ -285,9 +285,9 @@ fn radix_digit(b: i64, radix: i64) -> i64 {
 }
 
 // Digits of a `0x`/`0b` literal, `i` just past the prefix at `start`:
-// `_` separators are skipped anywhere, at least one digit is required, a
-// decimal digit the radix cannot take ends the scan as an error at that
-// byte, and a value past i64 range fails like a too-large decimal.
+// `_` separators are skipped anywhere, at least one digit is required, an
+// identifier byte that is no digit of the radix is an error at that byte,
+// and a value past i64 range fails like a too-large decimal.
 fn lex_radix(c: i64, src: i64, start: i64, i0: i64, base: i64, radix: i64) -> i64 {
     let mut i = i0;
     let mut value: i64 = 0;
@@ -300,9 +300,9 @@ fn lex_radix(c: i64, src: i64, start: i64, i0: i64, base: i64, radix: i64) -> i6
         } else {
             let d = radix_digit(b, radix);
             if d < 0 {
-                // `0b2`, `0x19g`: a digit this base has no room for is a
-                // typo, not the end of the literal
-                if b >= 48 && b <= 57 {
+                // `0b2`, `0xFFg`: a letter or digit glued to the literal
+                // is a typo, not the start of the next token
+                if is_ident_byte(b) {
                     fail_at(c, base + i, "E0002", "digit is not valid for this integer literal base");
                 }
                 open = false;
@@ -323,11 +323,16 @@ fn lex_radix(c: i64, src: i64, start: i64, i0: i64, base: i64, radix: i64) -> i6
     return i;
 }
 
+// End of file or a raw line break: a char literal cannot run past either.
+fn ends_char_line(b: i64) -> bool {
+    return b < 0 || b == 10 || b == 13;
+}
+
 // `'a'` and the escapes `'\n' '\r' '\t' '\0' '\\' '\''` are one byte each
 // and lex as an integer token of that byte's value.
 fn lex_char(c: i64, src: i64, n: i64, start: i64, base: i64) -> i64 {
     let b = src_at(src, start + 1, n);
-    if b < 0 {
+    if ends_char_line(b) {
         fail_at(c, base + start, "E0003", "unterminated character literal");
     }
     if b == 39 {
@@ -337,7 +342,7 @@ fn lex_char(c: i64, src: i64, n: i64, start: i64, base: i64) -> i64 {
     let mut i = start + 2;
     if b == 92 {
         let e = src_at(src, start + 2, n);
-        if e < 0 {
+        if ends_char_line(e) {
             fail_at(c, base + start, "E0003", "unterminated character literal");
         }
         if e == 110 {
@@ -355,7 +360,11 @@ fn lex_char(c: i64, src: i64, n: i64, start: i64, base: i64) -> i64 {
         }
         i = start + 3;
     }
-    if src_at(src, i, n) != 39 {
+    let close = src_at(src, i, n);
+    if ends_char_line(close) {
+        fail_at(c, base + start, "E0003", "unterminated character literal");
+    }
+    if close != 39 {
         fail_at(c, base + start, "E0002", "character literal must be a single byte");
     }
     push_token(c, TK_INT, value, base + start, base + i + 1);

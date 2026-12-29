@@ -181,6 +181,29 @@ shift amounts are taken modulo 64, `>>` is logical, and `/` or `%` by zero, or o
 then `SIGFPE` (shell status 136; on Windows exit code `0xC0000094`, STATUS_INTEGER_DIVIDE_BY_ZERO). trackc lowers to static x86-64 Linux executables and links
 the runtime written in Track (`compiler/rt/`); see [docs/bootstrap.md](docs/bootstrap.md).
 
+### Operator Precedence
+
+From tightest to loosest. Binary operators on one row are left associative.
+
+| Level | Operators |
+|---|---|
+| 1 | postfix: `.0`, `.method(..)`, `[..]`, call |
+| 2 | unary `-` `!` `*` `&` `&mut` |
+| 3 | `*` `/` `%` |
+| 4 | `+` `-` |
+| 5 | `<<` `>>` |
+| 6 | `&` |
+| 7 | `^` |
+| 8 | `\|` |
+| 9 | `==` `!=` `<` `>` `<=` `>=` |
+| 10 | `&&` |
+| 11 | `\|\|` |
+| 12 | `..` (does not chain) |
+
+The bitwise levels follow Rust, C and Go: `1 | 2 & 4` is `1 | (2 & 4)`.
+Comparisons are looser than all of them, as in Rust and unlike C, so
+`x & 1 == 1` is `(x & 1) == 1`.
+
 ## 12. Diagnostics & Error Reporting
 
 Track compiler diagnostics report span location, root cause, and ownership state transitions:

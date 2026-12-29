@@ -41,7 +41,8 @@ type ALIAS_NAME = TargetType;
 - Folded by both compilers: integer literals, other constants, unit enum variants, unary `-` and `!`, `+ - * / %`, `& ^ |`, `<< >>`, comparisons and `&& ||` (comparisons and logic give `0` or `1`)
 - A constant `/` or `%` by zero, or `INT64_MIN / -1`, is a compile error (E0200), in constants and in explicit enum discriminants
 - A parameter or local named like a constant shadows it: in `fn d(TWO: i64) -> i64 { return 7 / TWO; }` the division happens at run time and `d(0)` flushes stdout and traps (SIGFPE)
-- Integer literals are decimal, `0x`/`0X` hex or `0b`/`0B` binary; hex and binary take `_` separators. A char literal such as `'a'`, `'\n'`, `'\r'`, `'\t'`, `'\0'`, `'\\'` or `'\''` is the integer value of that one byte. A literal past i64 range is E0002, and so is `0x` with no digits, a digit the base cannot take (`0b2`), and an empty or multi-byte char literal
+- Integer literals are decimal, `0x`/`0X` hex or `0b`/`0B` binary; hex and binary take `_` separators. A char literal such as `'a'`, `'\n'`, `'\r'`, `'\t'`, `'\0'`, `'\\'` or `'\''` is the integer value of that one byte. A literal past i64 range is E0002, and so is `0x` with no digits, a digit the base cannot take (`0b2`, `0xFFg`: any letter or digit glued to a hex or binary literal), and an empty or multi-byte char literal. A char literal with a raw line break or no closing quote is E0003
+- Precedence, tightest first: unary, `* / %`, `+ -`, `<< >>`, `&`, `^`, `|`, comparisons, `&&`, `||`; see [Operator Precedence](../SPEC.md#operator-precedence)
 
 ## Literals
 
