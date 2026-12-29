@@ -64,7 +64,7 @@ const NG_TAIL = 36;    // the call being generated is in tail position
 const NG_TAILDONE = 37; // ... and was emitted as a jump
 const NG_SLEN = 38;    // slot -> length of the array literal it always holds (-1)
 const NG_SMAX = 39;    // slot -> upper bound of its value, known to be >= 0 (-1)
-const NG_ASSIGNED = 40; // names assigned anywhere in the function (-1: unknown)
+const NG_ASSIGNED = 40; // names assigned anywhere in the function (-1: unknown, -2: not scanned)
 const NG_PIN = 41;     // (slot, register) pairs: slots pinned to a caller-saved register
 const NG_ACCBODY = 42; // accumulator loop: code position after its guard (-1)
 const NG_ACCRET = 43;  // accumulator loop: guard jumps waiting for the loop's exit code (-1)
@@ -1004,36 +1004,79 @@ fn ng_scan_assigns(c: i64, l: i64, out: i64) -> bool {
     return true;
 }
 
+// Statement or expression `n`: any expression can hold a block (`if`), so
+// every child is walked, and a kind not listed gives up.
 fn ng_scan_node(c: i64, n: i64, out: i64) -> bool {
     if n < 0 {
         return true;
     }
     let k = nk(c, n);
-    if k == K_MATCH || k == K_LETD {
-        return false;
+    if k == K_INT || k == K_BOOL || k == K_STR || k == K_VAR {
+        return true;
+    }
+    if k == K_BIN {
+        return ng_scan_node(c, nb(c, n), out) && ng_scan_node(c, nc(c, n), out);
+    }
+    if k == K_UN {
+        return ng_scan_node(c, nb(c, n), out);
+    }
+    if k == K_CALL {
+        return ng_scan_assigns(c, nb(c, n), out);
     }
     if k == K_ASSIGN {
         if nk(c, na(c, n)) == K_VAR {
             vpush(out, na(c, na(c, n)));
+        } else if !ng_scan_node(c, na(c, n), out) {
+            return false;
         }
         return ng_scan_node(c, nb(c, n), out);
     }
     if k == K_IF {
-        return ng_scan_assigns(c, nb(c, n), out) && ng_scan_assigns(c, nc(c, n), out);
+        return ng_scan_node(c, na(c, n), out) && ng_scan_assigns(c, nb(c, n), out) && ng_scan_assigns(c, nc(c, n), out);
     }
     if k == K_WHILE {
-        return ng_scan_assigns(c, nb(c, n), out);
+        return ng_scan_node(c, na(c, n), out) && ng_scan_assigns(c, nb(c, n), out);
     }
     if k == K_FOR {
-        return ng_scan_assigns(c, nc(c, n), out);
+        return ng_scan_node(c, nb(c, n), out) && ng_scan_assigns(c, nc(c, n), out);
     }
     if k == K_LET {
         return ng_scan_node(c, nd(c, n), out);
     }
-    if k == K_RETURN {
+    if k == K_RETURN || k == K_ADDR || k == K_FIELD || k == K_TINDEX {
         return ng_scan_node(c, na(c, n), out);
     }
-    return true;
+    if k == K_INDEX || k == K_RANGE {
+        return ng_scan_node(c, na(c, n), out) && ng_scan_node(c, nb(c, n), out);
+    }
+    if k == K_SLICE {
+        return ng_scan_node(c, na(c, n), out) && ng_scan_node(c, nb(c, n), out) && ng_scan_node(c, nc(c, n), out);
+    }
+    if k == K_ARRAY || k == K_TUPLE {
+        return ng_scan_assigns(c, na(c, n), out);
+    }
+    if k == K_SINIT {
+        let fields = nb(c, n); // [name, value]*
+        let mut i: i64 = 1;
+        while i < list_len(c, fields) {
+            if !ng_scan_node(c, list_at(c, fields, i), out) {
+                return false;
+            }
+            i = i + 2;
+        }
+        return true;
+    }
+    if k == K_LENS {
+        return ng_scan_assigns(c, nc(c, n), out); // the lens name is immutable
+    }
+    if k == K_MACROCALL {
+        return ng_scan_assigns(c, nb(c, n), out) && (nc(c, n) < 0 || ng_scan_assigns(c, nc(c, n), out));
+    }
+    if k == K_CONST {
+        return ng_scan_node(c, nb(c, n), out);
+    }
+    // declarations (`main`'s prelude holds the top-level ones) assign nothing
+    return k == K_STRUCT || k == K_ENUM || k == K_UNION || k == K_TYPEDEF || k == K_USE || k == K_EXTERN || k == K_FN || k == K_MACRODEF;
 }
 
 fn ng_scan_assigns_vec(c: i64, v: i64, out: i64) -> bool {
@@ -1047,7 +1090,18 @@ fn ng_scan_assigns_vec(c: i64, v: i64, out: i64) -> bool {
     return true;
 }
 
+// Most functions never ask (only an array literal's `let` does), so the
+// function is scanned on the first question.
 fn ng_name_assigned(c: i64, name: i64) -> bool {
+    if ng(c, NG_ASSIGNED) == -2 {
+        let found = vnew();
+        let prelude = ng(c, NG_PRELUDE);
+        if ng_scan_assigns(c, ne(c, ng(c, NG_CURFN)), found) && (prelude < 0 || ng_scan_assigns_vec(c, prelude, found)) {
+            ng_set(c, NG_ASSIGNED, found);
+        } else {
+            ng_set(c, NG_ASSIGNED, -1);
+        }
+    }
     let set = ng(c, NG_ASSIGNED);
     if set < 0 {
         return true;
@@ -3318,7 +3372,7 @@ fn ng_hoist_strlen(c: i64, n: i64) -> i64 {
         return 0;
     }
     let assigned = vnew();
-    if !ng_scan_assigns(c, body, assigned) {
+    if !ng_scan_node(c, na(c, n), assigned) || !ng_scan_assigns(c, body, assigned) {
         return 0;
     }
     let declared = vnew();
@@ -3459,7 +3513,7 @@ fn ng_hoist_coll(c: i64, n: i64) -> i64 {
         return 0;
     }
     let assigned = vnew();
-    if !ng_scan_assigns(c, body, assigned) {
+    if !ng_scan_node(c, na(c, n), assigned) || !ng_scan_assigns(c, body, assigned) {
         return 0;
     }
     let declared = vnew();
@@ -6489,12 +6543,7 @@ fn ng_function_pass(c: i64, f: i64, prelude: i64) -> i64 {
     }
     vtrunc(ng(c, NG_SLEN), 0);
     vtrunc(ng(c, NG_SMAX), 0);
-    let assigned = vnew();
-    if ng_scan_assigns(c, ne(c, f), assigned) && (prelude < 0 || ng_scan_assigns_vec(c, prelude, assigned)) {
-        ng_set(c, NG_ASSIGNED, assigned);
-    } else {
-        ng_set(c, NG_ASSIGNED, -1);
-    }
+    ng_set(c, NG_ASSIGNED, -2);
     ng_set(c, NG_ACC, -1);
     ng_set(c, NG_ACCLVL, 0);
     ng_set(c, NG_ACCCARRY, vnew());

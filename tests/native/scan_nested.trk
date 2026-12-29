@@ -1,0 +1,94 @@
+// Assignments nested in expressions must be seen by the facts the loop
+// hoists rely on: a string or collection handle reassigned inside an `if`
+// that sits in a call argument, an operand or a condition is not hoisted.
+fn id(x: i64) -> i64 {
+    return x;
+}
+
+fn in_argument(v: i64) -> void {
+    let mut s: i64 = track_i64_collection_get(v, 0);
+    let long: i64 = track_i64_collection_get(v, 1);
+    let mut i: i64 = 0;
+    let mut acc: i64 = 0;
+    while i < 6 {
+        acc = acc * 1000 + str_char_at(s, i);
+        acc = acc + id(if i == 2 { s = long; 0 } else { 0 });
+        i = i + 1;
+    }
+    print(acc);
+}
+
+fn in_operand(v: i64) -> void {
+    let mut s: i64 = track_i64_collection_get(v, 0);
+    let long: i64 = track_i64_collection_get(v, 1);
+    let mut i: i64 = 0;
+    let mut acc: i64 = 0;
+    while i < 6 {
+        acc = acc * 1000 + str_char_at(s, i);
+        acc = acc + -(if i == 2 { s = long; 0 } else { 0 });
+        i = i + 1;
+    }
+    print(acc);
+}
+
+fn in_if_condition(v: i64) -> void {
+    let mut s: i64 = track_i64_collection_get(v, 0);
+    let long: i64 = track_i64_collection_get(v, 1);
+    let mut i: i64 = 0;
+    let mut acc: i64 = 0;
+    while i < 6 {
+        acc = acc * 1000 + str_char_at(s, i);
+        if id(if i == 2 { s = long; 0 } else { 0 }) == 1 {
+            acc = 0;
+        }
+        i = i + 1;
+    }
+    print(acc);
+}
+
+fn in_while_condition(v: i64) -> void {
+    let mut s: i64 = track_i64_collection_get(v, 0);
+    let long: i64 = track_i64_collection_get(v, 1);
+    let mut i: i64 = 0;
+    let mut acc: i64 = 0;
+    while i < 6 {
+        acc = acc * 1000 + str_char_at(s, i);
+        while id(if i == 2 { s = long; 0 } else { 0 }) == 1 {
+            acc = 0;
+        }
+        i = i + 1;
+    }
+    print(acc);
+}
+
+fn handle() -> void {
+    let a: i64 = track_i64_collection_new(4);
+    let b: i64 = track_i64_collection_new(8);
+    let mut k: i64 = 0;
+    while k < 6 {
+        track_i64_collection_push(b, 10 + k);
+        k = k + 1;
+    }
+    track_i64_collection_push(a, 1);
+    track_i64_collection_push(a, 2);
+    let mut h: i64 = a;
+    let mut i: i64 = 0;
+    let mut acc: i64 = 0;
+    while i < 6 {
+        acc = acc * 100 + track_i64_collection_get(h, i);
+        acc = acc + id(if i == 1 { h = b; 0 } else { 0 });
+        i = i + 1;
+    }
+    print(acc);
+}
+
+fn main() -> void {
+    let v: i64 = track_i64_collection_new(2);
+    track_i64_collection_push(v, "abc");
+    track_i64_collection_push(v, "abcDEF");
+    in_argument(v);
+    in_operand(v);
+    in_if_condition(v);
+    in_while_condition(v);
+    handle();
+}
