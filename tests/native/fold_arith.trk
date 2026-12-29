@@ -1,0 +1,171 @@
+// Arithmetic folding sequences in the native backend: `x +- imm32` and `a + b`
+// as one lea, `x * 3/5/9` as one lea, other constant multipliers as one
+// 3-operand imul, and the register the constant remainder and an in-bounds
+// element store write. Two's-complement wrap has to stay identical at the ends
+// of i64, constants that do not fit a sign-extended imm32 must take the wide
+// path, `acc = acc * 31 + i` must keep its shape, and an `add` whose flags a
+// following comparison reads must not become a flagless lea.
+const BIG = 9223372036854775807;
+const MIN = -9223372036854775807 - 1;
+
+fn m3(x: i64) -> i64 { return x * 3; }
+fn m5(x: i64) -> i64 { return x * 5; }
+fn m7(x: i64) -> i64 { return x * 7; }
+fn m9(x: i64) -> i64 { return x * 9; }
+fn mn3(x: i64) -> i64 { return x * -3; }
+fn mn7(x: i64) -> i64 { return x * -7; }
+fn m31(x: i64) -> i64 { return x * 2147483647; }
+fn mn31(x: i64) -> i64 { return x * -2147483648; }
+fn m33(x: i64) -> i64 { return x * 2147483648; }
+
+fn edgemul(x: i64) -> void {
+    print(m3(x));
+    print(m5(x));
+    print(m7(x));
+    print(m9(x));
+    print(mn3(x));
+    print(mn7(x));
+    print(m31(x));
+    print(mn31(x));
+    print(m33(x));
+    print(x * 11);
+    print(x * 2147483647 + 1);
+}
+
+// `x +- imm32` wide and narrow, and the same through variables so that the
+// addend is not an immediate operand.
+fn addsub(x: i64, y: i64) -> void {
+    print(x + 2147483647);
+    print(x + -2147483648);
+    print(x - 2147483647);
+    print(x - -2147483648);
+    print(x + 1);
+    print(x - 1);
+    print(x + y);
+    print(x - y);
+    print(y + x);
+}
+
+// Comparisons that read the flags of the add right before them.
+fn flags(a: i64, b: i64) -> void {
+    if a + b < 0 { print(1); } else { print(0); }
+    if a + b == 0 { print(1); } else { print(0); }
+    if a + 1 > b { print(1); } else { print(0); }
+    if a - 1 <= b { print(1); } else { print(0); }
+    let s = a + b;
+    if s < 0 { print(1); } else { print(0); }
+    if s == 0 { print(1); } else { print(0); }
+    let mut n: i64 = 0;
+    while a + n < b && n < 40 {
+        n = n + 1;
+    }
+    print(n);
+    let mut t: i64 = 0;
+    while t < 6 {
+        if t + 2 == 4 { print(7); }
+        t = t + 1;
+    }
+}
+
+// `acc = acc * 31 + i` keeps its shift/add shape, and `k = k * 3 + k` folds.
+fn accs() -> void {
+    let mut acc: i64 = 1;
+    let mut i: i64 = 0;
+    while i < 300 {
+        acc = (acc * 31 + i) % 1000000007;
+        i = i + 1;
+    }
+    print(acc);
+    let mut k: i64 = 5;
+    let mut n: i64 = 0;
+    while n < 20 {
+        k = k * 3 + k;
+        print(k);
+        n = n + 1;
+    }
+    let mut p: i64 = 3;
+    let mut q: i64 = 0;
+    while q < 12 {
+        p = p * 7 + p * 3;
+        q = q + 1;
+    }
+    print(p);
+}
+
+// A call between an element read and the sum: the addend is not an operand the
+// backend may fold, and the callee grows the collection the first operand came
+// from.
+fn bump(h: i64, n: i64) -> i64 {
+    track_i64_collection_push(h, n * 3);
+    return n * 5;
+}
+
+fn crossed() -> void {
+    let v: i64 = track_i64_collection_new(4);
+    track_i64_collection_push(v, 11);
+    track_i64_collection_push(v, 12);
+    let a = track_i64_collection_get(v, 0);
+    let b = bump(v, 5);
+    print(a + b);
+    print(track_i64_collection_get(v, 0));
+    print(track_i64_collection_len(v));
+    print(track_i64_collection_get(v, 0) + bump(v, 2));
+    print(track_i64_collection_len(v));
+    print(track_i64_collection_get(v, 3) - track_i64_collection_get(v, 1));
+    print(a * 3 + track_i64_collection_get(v, 1));
+}
+
+// Remainders by constants on negative dividends, and a computed value stored
+// through an in-bounds index.
+fn remneg(x: i64) -> void {
+    print(x % 3);
+    print(x % 5);
+    print(x % 7);
+    print(x % 9);
+    print(x % 8);
+    print(x % 2147483647);
+    print(x % 2147483648);
+}
+
+fn stores() -> void {
+    let mut xs = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let mut i: i64 = 0;
+    while i < 200 {
+        let j: i64 = i & 15;
+        xs[j] = (i * 7) & 15;
+        xs[(i * 3) & 15] = i * 5 + 1;
+        i = i + 1;
+    }
+    let mut s: i64 = 0;
+    let mut n: i64 = 0;
+    while n < 16 {
+        s = s + xs[n] * 3 + xs[n] * 1000;
+        n = n + 1;
+    }
+    print(s);
+    print(xs[0]);
+    print(xs[15]);
+}
+
+fn main() -> void {
+    let vals = [0, 1, -1, 3, -3, 7, -7, 123456789, -987654321, 4611686018427387903, -4611686018427387904, BIG, MIN];
+    let mut i: i64 = 0;
+    while i < 13 {
+        edgemul(vals[i]);
+        addsub(vals[i], 12345);
+        addsub(vals[i], -4);
+        remneg(vals[i]);
+        flags(vals[i], vals[12 - i]);
+        i = i + 1;
+    }
+    accs();
+    crossed();
+    stores();
+    // the last index of the array still traps
+    let mut z = [10, 20, 30];
+    let mut t: i64 = 0;
+    while t < 3 {
+        print(z[t] * 3 + t);
+        t = t + 1;
+    }
+}

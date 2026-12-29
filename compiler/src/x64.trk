@@ -394,6 +394,19 @@ fn x_imul_ri(b: i64, reg: i64, imm: i64) -> i64 {
     return x_u32(b, imm);
 }
 
+// imul dst, src, imm (imm8 0x6B or imm32 0x69, sign-extended)
+fn x_imul_rri(b: i64, dst: i64, src: i64, imm: i64) -> i64 {
+    x_byte(b, 72 + ((dst >> 3) << 2) + (src >> 3));
+    if x_fits8(imm) {
+        x_byte(b, 107);
+        x_byte(b, 192 + ((dst & 7) << 3) + (src & 7));
+        return x_byte(b, imm);
+    }
+    x_byte(b, 105);
+    x_byte(b, 192 + ((dst & 7) << 3) + (src & 7));
+    return x_u32(b, imm);
+}
+
 // shift reg by imm8 (ext: shl 4, shr 5, sar 7)
 fn x_shift_ri(b: i64, ext: i64, reg: i64, imm: i64) -> i64 {
     x_byte(b, 72 + (reg >> 3));
