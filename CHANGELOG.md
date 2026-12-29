@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Operands and arguments evaluate left to right; before, inlining could change
+  a program's output.
+
 ### Removed
 - **All C code and the C backend.** `compiler/src/cgen.trk`,
   `runtime_c.trk`, `runtime/track_runtime.c`, the C seed

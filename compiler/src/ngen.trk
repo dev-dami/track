@@ -4488,6 +4488,11 @@ fn ng_clobbers(c: i64, x: i64, y: i64) -> bool {
     if k != K_VAR && k != K_FIELD {
         return false;
     }
+    // Not a heap-autofree local: the assignment frees its old cell, so a
+    // copy taken before it would dangle. It is read late instead.
+    if k == K_VAR && ng_auto_entry(c, ni(c, na(c, x), NI_CVAR)) >= 0 {
+        return false;
+    }
     return ng_writes(c, y, k == K_FIELD);
 }
 

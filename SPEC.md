@@ -211,6 +211,18 @@ The bitwise levels follow Rust, C and Go: `1 | 2 & 4` is `1 | (2 & 4)`.
 Comparisons are looser than all of them, as in Rust and unlike C, so
 `x & 1 == 1` is `(x & 1) == 1`.
 
+### Evaluation order
+
+Operands, indexes, call arguments, and the elements of array, tuple and struct
+literals (in the order written) are evaluated left to right. A variable or
+field is read at its place in that order, so in
+`x - if c { x = 10; 0 } else { 0 }` the left side is the value `x` had before
+the `if` ran. `&&` and `||` evaluate the right side only when needed. An
+assignment evaluates its right side first, then the target. No optimization,
+inlining included, changes this order. One gap: an owned heap local that a
+later operand reassigns is not kept (the assignment frees it), so do not rely
+on the result of such an expression.
+
 ## 12. Diagnostics & Error Reporting
 
 Track compiler diagnostics report span location, root cause, and ownership state transitions:

@@ -230,6 +230,19 @@ fn ir_may_assign(c: i64, n: i64) -> bool {
     return true;
 }
 
+// Register `v` is a heap-autofree local.
+fn ir_is_auto(s: i64, v: i64) -> bool {
+    let auto = vget(s, IS_AUTO);
+    let mut i: i64 = 0;
+    while i < vlen(auto) {
+        if vget(auto, i) == v {
+            return true;
+        }
+        i = i + 2;
+    }
+    return false;
+}
+
 // Evaluate `nodes` (a vector of AST nodes) in order into registers.
 fn ir_operands(c: i64, s: i64, nodes: i64) -> i64 {
     let out = vnew();
@@ -240,7 +253,9 @@ fn ir_operands(c: i64, s: i64, nodes: i64) -> i64 {
         while j < vlen(nodes) && !ir_may_assign(c, vget(nodes, j)) {
             j = j + 1;
         }
-        if j < vlen(nodes) {
+        // (a heap-autofree local is read late, as in ngen's ng_clobbers:
+        // the assignment frees the cell a copy would point to)
+        if j < vlen(nodes) && !ir_is_auto(s, v) {
             v = ir_val(s, IR_COPY, v, -1, -1);
         }
         vpush(out, v);
