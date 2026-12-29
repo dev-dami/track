@@ -556,6 +556,42 @@ fn std_exports(c: i64, path: i64) -> i64 {
     return e;
 }
 
+// The namespace a `use` of `path` without an alias gives its exports.
+fn default_namespace(path: i64) -> i64 {
+    let slash = last_slash(path);
+    if slash >= 0 {
+        return str_substr(path, slash + 1, text_len(path) - slash - 1);
+    }
+    return path;
+}
+
+// Whether check_use on `n`, a `use` without alias or export list, would add
+// to the function table or change a return type in it.
+fn use_changes_functions(c: i64, n: i64) -> bool {
+    let path = na(c, n);
+    let norm = normalize_path_text(path);
+    if !builtin_namespace(norm) {
+        return false;
+    }
+    let exports = std_exports(c, norm);
+    let prefix = default_namespace(path);
+    let mut j: i64 = 0;
+    while j < vlen(exports) {
+        let name = intern(c, text_cat3(prefix, "::", vget(exports, j)));
+        if !fn_known(c, name) {
+            return true;
+        }
+        let old = ni(c, name, NI_FNRET);
+        let new = vget(exports, j + 1);
+        // std_exports makes a new pointer type node on every call
+        if old != new && !(old >= 0 && nk(c, old) == T_PTR && nk(c, new) == T_PTR && na(c, old) == na(c, new)) {
+            return true;
+        }
+        j = j + 2;
+    }
+    return false;
+}
+
 // Index of `name` (text) in an exports vector, or -1.
 fn export_index(exports: i64, name: i64) -> i64 {
     let mut i: i64 = 0;
@@ -577,11 +613,6 @@ fn check_use(c: i64, n: i64) -> i64 {
     let exports = std_exports(c, norm);
     let imports = nb(c, n);
     let alias = nc(c, n);
-    let mut default_ns = path;
-    let slash = last_slash(path);
-    if slash >= 0 {
-        default_ns = str_substr(path, slash + 1, text_len(path) - slash - 1);
-    }
     if imports >= 0 {
         let mut i: i64 = 0;
         while i < list_len(c, imports) {
@@ -606,7 +637,7 @@ fn check_use(c: i64, n: i64) -> i64 {
         }
         return 0;
     }
-    let mut prefix = default_ns;
+    let mut prefix = default_namespace(path);
     if alias >= 0 {
         prefix = name_text(c, alias);
     }
@@ -4125,7 +4156,7 @@ fn call_symbol(c: i64, n: i64) -> i64 {
     if name < 0 {
         return -1;
     }
-    if is_qualified(c, name) && variant_disc(c, name) >= 0 {
+    if is_qualified(c, name) && is_variant(c, name) {
         return -1;
     }
     if ni(c, name, NI_FN) < 0 {

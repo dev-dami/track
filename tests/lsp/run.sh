@@ -286,6 +286,150 @@ if [ "$update" = 0 ]; then
     done
 fi
 
+# A write in the buffer can give a local an imported handle: the check that
+# reuses the imports' results must see it, as `trackc check` does.
+reused="$scratch/reused"
+mkdir "$reused"
+printf 'struct P { x: i64 }\nfn mk() -> P { return P { x: 7 }; }\nfn dep_init() -> i64 { let mut a = 0; a = 1; return a; }\n' > "$reused/dep.trk"
+reused_doc='import \"dep\";\nfn main() -> i64 {\n    let mut v = 0;\n    v = mk();\n    return match v { P { x } => x, _ => 0 };\n}\n'
+{
+    hello
+    doc didOpen "file://$reused/main.trk" "$reused_doc"
+    await "$scratch/reused.raw" 1
+    doc didChange "file://$reused/main.trk" "$reused_doc"
+    bye
+} | timeout 60 "$trackc" lsp > "$scratch/reused.raw" || true
+unframe < "$scratch/reused.raw" | grep publishDiagnostics > "$scratch/reused.out" || true
+check reused_import '[ "$(grep -c "\"diagnostics\":\[\]" "$scratch/reused.out")" = 2 ]'
+
+# An error in both an import and the buffer is reported where `trackc check`
+# reports it: in the import.
+arity="$scratch/arity"
+mkdir "$arity"
+printf 'struct Box<T, U> { val: T, other: U }\nfn wrap<T>(x: T) -> Box<T> { return Box<T> { val: x }; }\n' > "$arity/lib.trk"
+{
+    hello
+    doc didOpen "file://$arity/main.trk" 'import \"lib\";\nfn main() -> i64 {\n    let b = Box<i64> { val: 3 };\n    return b.val;\n}\n'
+    bye
+} | timeout 60 "$trackc" lsp > "$scratch/arity.raw" || true
+unframe < "$scratch/arity.raw" | grep publishDiagnostics > "$scratch/arity.out" || true
+check import_error_first 'grep -q "expects 2 type argument" "$scratch/arity.out" && grep -q "lib.trk" "$scratch/arity.out"'
+
+# `parity NAME DIR BUFFER`: the diagnostic the LSP publishes for BUFFER (a
+# JSON string body) is the one `trackc check` prints: the same message at the
+# same position, written into the message when it is in an import.
+parity() {
+    printf '%b' "$(printf %s "$3" | sed 's/\\"/"/g')" > "$2/main.trk"
+    { hello; doc didOpen "file://$2/main.trk" "$3"; bye; } |
+        timeout 60 "$trackc" lsp > "$scratch/$1.raw" || true
+    unframe < "$scratch/$1.raw" | grep publishDiagnostics > "$scratch/$1.out" || true
+    (cd "$2" && "$trackc" check main.trk) > "$scratch/$1.cli" 2>&1 || true
+    message=$(sed -n 's/^error\[[A-Z0-9]*\]: //p' "$scratch/$1.cli" | head -1)
+    at=$(sed -n 's/^ *--> //p' "$scratch/$1.cli" | head -1)
+    published="$scratch/$1.out"
+    case $at in
+        main.trk:*)
+            line=${at#*:}
+            want="$message"
+            start="\"start\":{\"line\":$((${line%:*} - 1)),\"character\":$((${line#*:} - 1))}" ;;
+        *)
+            want="$at: $message"
+            start='"start":{"line":0,"character":0}' ;;
+    esac
+    check "$1" '[ -n "$message" ] && grep -qF -- "$want" "$published" &&
+        grep -qF -- "$start" "$published"'
+}
+
+# Array sizes are folded in the order `trackc check` meets them.
+sizes="$scratch/sizes"
+mkdir "$sizes"
+printf 'const N = -1; fn dep_f(a: [i64; N]) -> i64 { return 0; }\n' > "$sizes/dep.trk"
+parity size_order "$sizes" 'import \"dep\";\nconst M = -2;\nfn main() -> i64 { let a: [i64; M] = [1]; return 0; }\n'
+
+# An aliased std import changes what an import's call means.
+aliased="$scratch/aliased"
+mkdir "$aliased"
+printf 'fn dep_f(x: i64) -> i64 { return qxqxz(x); }\n' > "$aliased/dep.trk"
+parity alias_import "$aliased" 'import \"dep\";\nimport \"std/fs\" as qxqxz :: { file_close };\nfn main() -> i64 { return dep_f(0); }\n'
+
+# A plain std import registers functions the imports' calls then resolve to:
+# a near name becomes an error, and a call gets its return type. Each is
+# checked on open and after an edit (`parity` opens, `edited` edits).
+edited() {
+    printf '%b' "$(printf %s "$3" | sed 's/\\"/"/g')" > "$2/main.trk"
+    : > "$scratch/$1.raw"
+    { hello
+      doc didOpen "file://$2/main.trk" "$3"
+      await "$scratch/$1.raw" 1
+      doc didChange "file://$2/main.trk" "$3// edit\\n"
+      await "$scratch/$1.raw" 2
+      bye
+    } | timeout 60 "$trackc" lsp > "$scratch/$1.raw" || true
+    unframe < "$scratch/$1.raw" | grep publishDiagnostics | sed -n 2p > "$scratch/$1.edit"
+    (cd "$2" && "$trackc" check main.trk) > "$scratch/$1.cli" 2>&1 || true
+    message=$(sed -n 's/^error\[[A-Z0-9]*\]: //p' "$scratch/$1.cli" | head -1)
+    at=$(sed -n 's/^ *--> //p' "$scratch/$1.cli" | head -1)
+    # an error in the buffer is published without its position in the message
+    want="$at: $message"
+    case $at in main.trk:*) want="\"$message\"" ;; esac
+    check "$1" '[ -n "$message" ] && grep -qF -- "$want" "$scratch/$1.edit"'
+}
+std_main='import \"dep\";\nimport \"std/fs\";\nfn main() -> i64 { return dep_f(); }\n'
+near="$scratch/std_near"
+mkdir "$near"
+printf 'fn dep_f() -> i64 { return fsfile_close(0); }\n' > "$near/dep.trk"
+parity std_near_name "$near" "$std_main"
+edited std_near_name_edit "$near" "$std_main"
+ret="$scratch/std_ret"
+mkdir "$ret"
+printf 'fn dep_f() -> i64 { for i in fs::file_exists("a") { return i; } return 0; }\n' > "$ret/dep.trk"
+parity std_return_type "$ret" "$std_main"
+edited std_return_type_edit "$ret" "$std_main"
+
+# A std import before a file import registers its functions first, which
+# picks the suggestion among equally near names.
+tie="$scratch/std_tie"
+mkdir "$tie"
+printf 'fn fsxyfile_close() -> i64 { return 0; }\nimport "std/fs";\n' > "$tie/dep.trk"
+tie_main='import \"std/fs\";\nimport \"dep\";\nfn main() -> i64 { return fsabfile_close(0); }\n'
+parity std_tie "$tie" "$tie_main"
+edited std_tie_edit "$tie" "$tie_main"
+
+# A function of the buffer named like a qualified call of an import takes
+# that call: its argument count is checked against the buffer's function.
+tail_dir="$scratch/call_tail"
+mkdir "$tail_dir"
+printf 'import "math/vec";\nfn dep_f() -> i64 { return vec::dot(1); }\n' > "$tail_dir/dep.trk"
+tail_main='import \"dep\";\nfn dot(a: i64, b: i64) -> i64 { return a + b; }\nfn main() -> i64 { return dep_f(); }\n'
+parity call_tail "$tail_dir" "$tail_main"
+edited call_tail_edit "$tail_dir" "$tail_main"
+
+# A runtime function only the buffer names has its summary there too:
+# without it `exit(s)` reads as a callee that may mutate `s`.
+late="$scratch/rt_late"
+mkdir "$late"
+printf 'fn d() -> i64 { return 0; }\n' > "$late/dep.trk"
+late_main='import \"dep\";\nfn g(s: &Str) { exit(s); }\nfn main() -> i64 { let s = str_concat(\"a\", \"b\"); g(&s); return d(); }\n'
+: > "$scratch/rt_late.raw"
+{ hello; doc didOpen "file://$late/main.trk" "$late_main"; bye; } |
+    timeout 60 "$trackc" lsp > "$scratch/rt_late.raw" || true
+unframe < "$scratch/rt_late.raw" | grep publishDiagnostics > "$scratch/rt_late.out" || true
+check rt_late_name 'grep -q "\"diagnostics\":\[\]" "$scratch/rt_late.out"'
+
+# A runtime name used only by qualified calls in generics nothing
+# instantiates: the full check and the incremental one see the same summary.
+gtail="$scratch/generic_tail"
+mkdir "$gtail"
+printf 'fn u<T>(x: T) { foo::exit(1); }\nfn d() -> i64 { return 0; }\n' > "$gtail/dep.trk"
+gtail_main='import \"dep\";\nfn h<T>(s: &Str, x: T) { bar::exit(s); }\nfn g<T>(x: T) { let s = str_concat(\"a\", \"b\"); h(&s, x); }\nfn main() -> i64 { return d(); }\n'
+printf '%b' "$(printf %s "$gtail_main" | sed 's/\\"/"/g')" > "$gtail/main.trk"
+(cd "$gtail" && "$trackc" check main.trk) > "$scratch/generic_tail.cli" 2>&1 || true
+{ hello; doc didOpen "file://$gtail/main.trk" "$gtail_main"; bye; } |
+    timeout 60 "$trackc" lsp > "$scratch/generic_tail.raw" || true
+unframe < "$scratch/generic_tail.raw" | grep publishDiagnostics > "$scratch/generic_tail.out" || true
+check generic_tail '! grep -q "warning\[\|error\[" "$scratch/generic_tail.cli" &&
+    grep -q "\"diagnostics\":\[\]" "$scratch/generic_tail.out"'
+
 if [ "$update" = 0 ]; then
     echo "lsp sessions: $pass passed, $fail failed"
     [ "$fail" = 0 ]

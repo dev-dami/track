@@ -1251,6 +1251,13 @@ fn life_tables(c: i64) -> i64 {
     return rt_summaries(c);
 }
 
+// The runtime summaries of names interned since life_tables, which only made
+// records for the names then known (lsp.trk adds the buffer's later).
+fn life_late_names(c: i64) -> i64 {
+    life_grow(vget(ck(c, CK_LIFE), LT_RTBYNAME), name_count(c), -1);
+    return rt_summaries(c);
+}
+
 fn life_grow(v: i64, n: i64, x: i64) -> i64 {
     while vlen(v) < n {
         vpush(v, x);
@@ -2094,8 +2101,8 @@ fn rt(c: i64, name: i64, params: i64, result: i64) -> i64 {
     let recs = vget(table, LT_RTRECS);
     let byname = vget(table, LT_RTBYNAME);
     let id = name_find(c, name);
-    if id < 0 || id >= vlen(byname) {
-        return 0; // the program never names it
+    if id < 0 || id >= vlen(byname) || vget(byname, id) >= 0 {
+        return 0; // the program never names it, or it has its record
     }
     let p = text_bytes(params);
     let np = vlen(p);

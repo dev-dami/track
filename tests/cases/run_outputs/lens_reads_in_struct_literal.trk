@@ -1,0 +1,8 @@
+struct Big { a: i64, b: i64, c: i64, d: i64, e: i64 }
+struct Box { x: i64 }
+fn main() -> i64 {
+    let mut s = Big { a: 1, b: 2, c: 3, d: 4, e: 5 };
+    with s -> l { let p = Box { x: l.a }; l.a = p.x + l.a; }
+    print(s.a);
+    return 0;
+}

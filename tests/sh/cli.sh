@@ -180,3 +180,26 @@ fn main() -> i64 { print(h(6)); return 0; }
     has "$OUT" "v9 = add v7 v8" "lens expression"
     has "$OUT" "v4 = copy v9" "becomes the if value"
 }
+
+t_cli_ir_repeat_literal_statement_is_lowered() {
+    ir_of 'fn side() -> i64 { print(1); return 1; }
+fn main() -> i64 { [side(); 2]; return 0; }
+'
+    has "$OUT" "call side" "the value is evaluated"
+    has "$OUT" "= alloc " "the array is made"
+}
+
+t_cli_ir_prints_xor() {
+    ir_of 'fn main() -> i64 { let a = 5; let b = 3; return a ^ b; }
+'
+    has "$OUT" " = xor v" "xor has its name"
+    lacks "$OUT" "?" "no unknown operator"
+}
+
+t_cli_all_defined_accepts_a_negative_variant_call() {
+    write "$T/neg.trk" 'enum E { Neg = -1 }
+fn main() -> i64 { let x = E::Neg(); return x; }
+'
+    trackc_in "$T" check --all-defined neg.trk
+    rc_ok "check --all-defined"
+}

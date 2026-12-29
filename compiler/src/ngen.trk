@@ -7564,7 +7564,16 @@ fn ng_lens_count(c: i64, n: i64, x: i64, r: i64, w: i64) -> i64 {
     if k == K_ARRAY || k == K_TUPLE {
         return ng_lens_counts(c, na(c, n), x, r, w);
     }
-    if k == K_SINIT || k == K_CALL {
+    if k == K_SINIT {
+        let fields = nb(c, n);
+        let mut i: i64 = 1;
+        while i < list_len(c, fields) {
+            ng_lens_count(c, list_at(c, fields, i), x, r, w);
+            i = i + 2;
+        }
+        return 0;
+    }
+    if k == K_CALL {
         return ng_lens_counts(c, nb(c, n), x, r, w);
     }
     if k == K_IF {
@@ -7589,8 +7598,7 @@ fn ng_lens_count(c: i64, n: i64, x: i64, r: i64, w: i64) -> i64 {
     return 0;
 }
 
-// `ng_lens_count` over a list; the odd entries of a struct literal's list
-// are its values and the even ones field names, never nodes to follow.
+// `ng_lens_count` over a list of nodes.
 fn ng_lens_counts(c: i64, l: i64, x: i64, r: i64, w: i64) -> i64 {
     let mut i: i64 = 0;
     while i < list_len(c, l) {

@@ -854,7 +854,8 @@ fn ir_stmt(c: i64, s: i64, n: i64) -> i64 {
     if k == K_LENS {
         return ir_lens(c, s, n, false);
     }
-    if k >= K_FN && k != K_MACROCALL && k != K_ASSIGN && k != K_MATCH && k != K_FIELD {
+    if k == K_FN || k == K_USE || k == K_CONST || k == K_TYPEDEF || k == K_MACRODEF
+        || k == K_ENUM || k == K_UNION || k == K_STRUCT || k == K_EXTERN {
         return 0; // a declaration in a body produces no code
     }
     return ir_expr(c, s, n);
@@ -1268,6 +1269,7 @@ fn ir_op_text(op: i64) -> i64 {
     if op == OP_GTE { return "ge"; }
     if op == OP_BAND { return "and"; }
     if op == OP_BOR { return "or"; }
+    if op == OP_BXOR { return "xor"; }
     if op == OP_SHL { return "shl"; }
     if op == OP_SHR { return "shr"; }
     return "?";
