@@ -64,7 +64,7 @@ const NG_TAIL = 36;    // the call being generated is in tail position
 const NG_TAILDONE = 37; // ... and was emitted as a jump
 const NG_SLEN = 38;    // slot -> length of the array literal it always holds (-1)
 const NG_SMAX = 39;    // slot -> upper bound of its value, known to be >= 0 (-1)
-const NG_ASSIGNED = 40; // names assigned anywhere in the function (-1: unknown)
+const NG_ASSIGNED = 40; // names assigned anywhere in the function (-1: unknown, -2: not scanned)
 const NG_PIN = 41;     // (slot, register) pairs: slots pinned to a caller-saved register
 const NG_ACCBODY = 42; // accumulator loop: code position after its guard (-1)
 const NG_ACCRET = 43;  // accumulator loop: guard jumps waiting for the loop's exit code (-1)
@@ -1089,7 +1089,18 @@ fn ng_scan_assigns_vec(c: i64, v: i64, out: i64) -> bool {
     return true;
 }
 
+// Most functions never ask (only an array literal's `let` does), so the
+// function is scanned on the first question.
 fn ng_name_assigned(c: i64, name: i64) -> bool {
+    if ng(c, NG_ASSIGNED) == -2 {
+        let found = vnew();
+        let prelude = ng(c, NG_PRELUDE);
+        if ng_scan_assigns(c, ne(c, ng(c, NG_CURFN)), found) && (prelude < 0 || ng_scan_assigns_vec(c, prelude, found)) {
+            ng_set(c, NG_ASSIGNED, found);
+        } else {
+            ng_set(c, NG_ASSIGNED, -1);
+        }
+    }
     let set = ng(c, NG_ASSIGNED);
     if set < 0 {
         return true;
@@ -6362,12 +6373,7 @@ fn ng_function_pass(c: i64, f: i64, prelude: i64) -> i64 {
     }
     vtrunc(ng(c, NG_SLEN), 0);
     vtrunc(ng(c, NG_SMAX), 0);
-    let assigned = vnew();
-    if ng_scan_assigns(c, ne(c, f), assigned) && (prelude < 0 || ng_scan_assigns_vec(c, prelude, assigned)) {
-        ng_set(c, NG_ASSIGNED, assigned);
-    } else {
-        ng_set(c, NG_ASSIGNED, -1);
-    }
+    ng_set(c, NG_ASSIGNED, -2);
     ng_set(c, NG_ACC, -1);
     ng_set(c, NG_ACCLVL, 0);
     ng_set(c, NG_ACCCARRY, vnew());
