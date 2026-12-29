@@ -55,13 +55,20 @@ only. A checker crash becomes a diagnostic, never a dead server.
   that does not parse when the zygote starts), is checked by a plain fork
   of the server, which loads everything itself. Both paths print the same
   diagnostics.
-- **Time limit.** A watchdog process kills the checker after `<secs>`
-  seconds: `$TRACKC_LSP_TIMEOUT`, default 10. A check that runs out of
-  time publishes one diagnostic, `trackc: check timed out after <secs>s`,
-  and the server keeps answering. The same limit covers the zygote's
-  loading. If the server is killed mid-check, the watchdog still kills the
-  orphaned checker at the limit, and the idle zygote exits when its
-  command pipe closes.
+- **Time limit.** A check gets `$TRACKC_LSP_TIMEOUT` seconds, default 10,
+  once from start to end: the zygote's loading, the warm checker and any
+  cold fallback share one deadline. A check that runs out of time publishes
+  one diagnostic, `trackc: check timed out after <secs>s`, and the server
+  keeps answering.
+- **Processes.** Each timed job (a cold check, a warm check, the zygote)
+  has a supervisor with two children, the job and a sleeper that exits at
+  the deadline. Whichever exits first, the supervisor kills the other and
+  reaps both, so no timer outlives its job. If the server is killed
+  mid-check, the supervisor still ends the check at the deadline, and the
+  idle zygote exits when its command pipe closes.
+- **Redirect failures.** A checker that cannot open its output files (the
+  scratch directory was removed) does not run; the server publishes
+  `trackc: cannot write to the scratch directory`.
 - **Scratch directory.** `<tag>` is a fresh UUID from
   `/proc/sys/kernel/random/uuid`, and the directory is made with
   `mkdir -m 700`, which refuses any existing path (a planted symlink

@@ -190,6 +190,81 @@ check stale_import '[ "$(sed -n 1p "$scratch/stale.out" | grep -c "\"diagnostics
     sed -n 2p "$scratch/stale.out" | grep -q "expects 1 argument" &&
     [ "$(sed -n 3p "$scratch/stale.out" | grep -c "\"diagnostics\":\[\]")" = 1 ]'
 
+# `doc METHOD URI TEXT` sends TEXT as didOpen or didChange, framed.
+doc() {
+    if [ "$1" = didOpen ]; then
+        printf '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"%s","languageId":"track","version":1,"text":"%s"}}}\n' "$2" "$3"
+    else
+        printf '{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"%s"},"contentChanges":[{"text":"%s"}]}}\n' "$2" "$3"
+    fi | frame
+}
+hello() { printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}' | frame; }
+bye() { printf '%s\n' '{"jsonrpc":"2.0","id":3,"method":"shutdown"}' '{"jsonrpc":"2.0","method":"exit"}' | frame; }
+
+# Broken edits end the zygote early; no process of the server may remain,
+# its timer included. A private copy of trackc tells its processes apart.
+own="$scratch/trackc-own"
+cp "$trackc" "$own"
+running() {
+    n=0
+    for exe in /proc/[0-9]*/exe; do
+        [ "$(readlink "$exe" 2>/dev/null)" = "$own" ] && n=$((n + 1))
+    done
+    echo "$n"
+}
+{
+    hello
+    doc didOpen file:///bad.trk 'fn main( {'
+    doc didChange file:///bad.trk 'import \"no_such_module\";\nfn main() -> i64 { return 0; }'
+    doc didChange file:///bad.trk 'fn main() -> i64 { return 0'
+    bye
+} | TRACKC_LSP_TIMEOUT=30 timeout 60 "$own" lsp > "$scratch/orphan.raw" || true
+left=$(running)
+check no_orphans '[ "$left" = 0 ] && [ "$(unframe < "$scratch/orphan.raw" | grep -c publishDiagnostics)" = 3 ]'
+
+# `await FILE N` waits for the Nth publishDiagnostics in FILE.
+await() {
+    tries=0
+    while [ "$(grep -o publishDiagnostics "$1" | wc -l)" -lt "$2" ] && [ $tries -lt 100 ]; do
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+}
+
+# The scratch directory vanishes mid-session: warm (.trk) and cold (.md)
+# checks each publish a framed diagnostic, and nothing else reaches stdout.
+gone="$scratch/gone"
+mkdir "$gone"
+: > "$scratch/gone.raw"
+{
+    hello
+    doc didOpen file:///a.trk 'fn main() -> i64 { return 0; }'
+    await "$scratch/gone.raw" 1
+    rm -rf "$gone"/trackc-lsp-*
+    doc didChange file:///a.trk 'fn main() -> i64 { return 1; }'
+    doc didOpen file:///a.md '```track\nfn main() -> i64 { return 1; }\n```'
+    bye
+} | TMPDIR="$gone" timeout 60 "$trackc" lsp > "$scratch/gone.raw" || true
+unframe < "$scratch/gone.raw" > "$scratch/gone.out"
+check scratch_gone '! grep -q "BAD FRAMING\|SHORT BODY\|#syms" "$scratch/gone.out" &&
+    [ "$(grep -c "cannot write to the scratch directory" "$scratch/gone.out")" = 2 ]'
+
+# An import that never finishes loading (a FIFO nobody writes) costs the
+# time limit once, not once warm and once cold.
+hang="$scratch/hang"
+mkdir "$hang"
+mkfifo "$hang/dep.trk"
+{
+    hello
+    doc didOpen "file://$hang/main.trk" 'import \"dep\";\nfn main() -> i64 { return 0; }'
+    bye
+} > "$scratch/hang.framed"
+started=$(date +%s%N)
+TRACKC_LSP_TIMEOUT=1 timeout 60 "$trackc" lsp < "$scratch/hang.framed" > "$scratch/hang.raw" || true
+took=$(( ($(date +%s%N) - started) / 1000000 ))
+check slow_import_once '[ "$took" -ge 900 ] && [ "$took" -lt 1700 ] &&
+    unframe < "$scratch/hang.raw" | grep -q "check timed out after 1s"'
+
 if [ "$update" = 0 ]; then
     echo "lsp sessions: $pass passed, $fail failed"
     [ "$fail" = 0 ]
