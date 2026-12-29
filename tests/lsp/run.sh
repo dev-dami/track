@@ -409,6 +409,18 @@ tail_main='import \"dep\";\nfn dot(a: i64, b: i64) -> i64 { return a + b; }\nfn 
 parity call_tail "$tail_dir" "$tail_main"
 edited call_tail_edit "$tail_dir" "$tail_main"
 
+# A runtime function only the buffer names has its summary there too:
+# without it `exit(s)` reads as a callee that may mutate `s`.
+late="$scratch/rt_late"
+mkdir "$late"
+printf 'fn d() -> i64 { return 0; }\n' > "$late/dep.trk"
+late_main='import \"dep\";\nfn g(s: &Str) { exit(s); }\nfn main() -> i64 { let s = str_concat(\"a\", \"b\"); g(&s); return d(); }\n'
+: > "$scratch/rt_late.raw"
+{ hello; doc didOpen "file://$late/main.trk" "$late_main"; bye; } |
+    timeout 60 "$trackc" lsp > "$scratch/rt_late.raw" || true
+unframe < "$scratch/rt_late.raw" | grep publishDiagnostics > "$scratch/rt_late.out" || true
+check rt_late_name 'grep -q "\"diagnostics\":\[\]" "$scratch/rt_late.out"'
+
 if [ "$update" = 0 ]; then
     echo "lsp sessions: $pass passed, $fail failed"
     [ "$fail" = 0 ]

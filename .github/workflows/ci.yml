@@ -52,6 +52,8 @@ jobs:
 
       - name: trackc lsp passes its recorded sessions
         run: env PATH=/usr/bin:/bin tests/lsp/run.sh "$TRACKC"
+      - name: trackc lsp's incremental checks match its full ones
+        run: env PATH=/usr/bin:/bin tests/lsp/sweep.sh "$TRACKC"
 
       - name: Self-hosting from .trk alone (n2 = n3 = n4, nothing on PATH)
         run: env PATH=/usr/bin:/bin scripts/selfhost.sh "$TRACKC"

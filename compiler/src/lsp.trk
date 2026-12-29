@@ -897,6 +897,7 @@ fn lsp_analyze_rest(c: i64, root: i64, pre: i64) -> i64 {
     // the imports' table of reused names has not seen the buffer's writes
     ck_set(c, CK_REUSED, -1);
     check_items(c, from, vget(pre, 1));
+    life_late_names(c);
     life_items(c, from);
     life_fail_pending(c);
     life_warnings_from(c, vget(pre, 2));
