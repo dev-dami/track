@@ -72,6 +72,13 @@ with u -> user {
 2. **Non-Escaping Guarantee**: A lens reference (`user`) is valid **only** within the lexical boundaries of the `with` block. It cannot be assigned to an outer variable, returned, or stored in a heap structure.
 3. **Zero Lifetime Annotations**: Lens exclusivity is enforced purely by block scope boundaries without lifetime parameter syntax (`'a`).
 
+What the checker enforces: while the lens is active the target cannot be
+moved, borrowed, read or assigned. The `with` body is a block: bindings made in
+it end with it, borrow states update after each statement, and leaving an inner
+lens releases only that lens's target. A lens writes (`user.age = 1`) only if
+its target is a `let mut` binding, a reference (`&T`) or a writable lens;
+otherwise it is read-only. A lens alias itself is never reassigned (§10).
+
 ---
 
 ## 5. Control-Flow Merge Rules & Loop Back-Edge Propagation

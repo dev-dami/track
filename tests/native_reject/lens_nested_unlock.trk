@@ -1,0 +1,12 @@
+// Leaving an inner lens must not unlock the outer lens's target.
+struct P { x: i64 }
+fn main() -> void {
+    let mut a = P { x: 1 };
+    let mut b = P { x: 2 };
+    with a -> x {
+        with b -> y {
+            y.x = 3;
+        }
+        print(a.x);
+    }
+}
