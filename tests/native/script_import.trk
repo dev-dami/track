@@ -1,0 +1,3 @@
+use "std/io" as prnt::{print};
+let x = 1;
+prnt(x);

@@ -12,6 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Box<Box<Str>>`), struct literals with inferred or written arguments,
   generic functions over `Box<T>`, and arity / argument-mismatch errors.
 
+### Fixed
+- A function naming a top-level `let` was accepted and could read 0 or lose
+  writes. The checker now reports E0200.
+- Operands and arguments evaluate left to right; before, inlining could change
+  a program's output.
+
 ### Removed
 - **All C code and the C backend.** `compiler/src/cgen.trk`,
   `runtime_c.trk`, `runtime/track_runtime.c`, the C seed

@@ -175,6 +175,12 @@ destructuring pattern). Mutability belongs to the binding: a later
 out of scope at the end of its block. Parameters, `for` loop variables, and
 lens aliases are immutable. Assigning to an undeclared name is an error.
 
+A top-level `let` binds a local visible only to subsequent top-level
+statements. These statements run before the body of `fn main`. Functions,
+including `main` and generic functions, cannot access those locals. Pass a
+value as an argument or declare a top-level `const`, which is visible in
+functions too.
+
 `for x in a..b { ... }` binds `x` to `a`, `a + 1`, ..., `b - 1`.
 `for x in arr { ... }` binds `x` to each element of the array (or slice)
 `arr` in order; `arr` moves into the loop, so iterate `&arr` to keep using
@@ -223,6 +229,18 @@ From tightest to loosest. Binary operators on one row are left associative.
 The bitwise levels follow Rust, C and Go: `1 | 2 & 4` is `1 | (2 & 4)`.
 Comparisons are looser than all of them, as in Rust and unlike C, so
 `x & 1 == 1` is `(x & 1) == 1`.
+
+### Evaluation order
+
+Operands, indexes, call arguments, and the elements of array, tuple and struct
+literals (in the order written) are evaluated left to right. A variable or
+field is read at its place in that order, so in
+`x - if c { x = 10; 0 } else { 0 }` the left side is the value `x` had before
+the `if` ran. `&&` and `||` evaluate the right side only when needed. An
+assignment evaluates its right side first, then the target. No optimization,
+inlining included, changes this order. One gap: an owned heap local that a
+later operand reassigns is not kept (the assignment frees it), so do not rely
+on the result of such an expression.
 
 ## 12. Diagnostics & Error Reporting
 

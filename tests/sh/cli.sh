@@ -121,17 +121,19 @@ t_cli_ir_assign_keeps_the_value_from_before_the_index() {
 }
 '
     has "$OUT" "v7 = copy v6" "snapshot of x"
-    has "$OUT" "setindex v4 v8 v7" "stores the snapshot"
+    has "$OUT" "v8 = copy v4" "the array is read before the index"
+    has "$OUT" "setindex v8 v9 v7" "stores the snapshot"
 }
 
-t_cli_ir_binop_reads_a_left_local_after_the_right_side() {
+t_cli_ir_binop_reads_a_left_local_before_the_right_side() {
     ir_of 'fn main() -> i64 {
     let mut x = 1;
     print(x - if true { x = 10; 0 } else { 0 });
     return 0;
 }
 '
-    has "$OUT" "= sub v1 v2" "x is v1, read after the if"
+    has "$OUT" "v2 = copy v1" "x is copied before the if"
+    has "$OUT" "= sub v2 v3" "the sub uses the copy"
 }
 
 t_cli_ir_index_reads_a_local_array_after_the_index() {

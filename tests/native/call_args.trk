@@ -194,12 +194,9 @@ fn consts() -> void {
 }
 
 // Keep the outer calls out of the inliner so they exercise argument
-// placement. change itself can inline and write the top-level x.
-let mut x: i64 = 1;
-
-fn change() -> i64 {
-    x = 2;
-    let x: i64 = 3;
+// placement. The argument of the inline call to change writes x.
+fn change(x: i64) -> i64 {
+    let x: i64 = x + 1;
     return x;
 }
 
@@ -275,9 +272,11 @@ fn assigned() -> void {
     print(x);
 }
 
+let mut x: i64 = 1;
+print(show(x, change(if true { x = 2; x } else { 0 })));
+print(x);
+
 fn main() -> void {
-    print(show(x, change()));
-    print(x);
     consts();
     arity();
     scratch();

@@ -9,7 +9,7 @@ regression_multiple_macro_calls	0	-	@macro add_one(x: i32) -> i32 { return x + 1
 regression_complex_match_guards	0	-	union Number { Int(i32), Big(i64), Zero, } fn check_num(n: Number) -> i32 { match n { Number::Int(val) if val > 100 => print(val), Number::Int(val) => print(val), Number::Big(val) => print(val), Number::Zero => print(0), _ => print(-1), } return 0; }
 regression_nested_lens_blocks	0	-	fn main() -> void { let mut outer = Outer { inner: Inner { value: 42 } }; with outer -> o { with o -> i { let v = i.value(); } } }
 regression_shadowed_variables	0	-	fn main() -> void { let x = 10; if true { let x = 20; print(x); } print(x); }
-regression_top_level_variables_and_deref	0	-	let x = 1; let r = &x; fn main() -> void { print("Hello, Track!"); print(*r); }
+regression_top_level_variables_and_deref	0	-	let x = 1; let r = &x; fn show(r: &i64) -> void { print("Hello, Track!"); print(*r); } show(r);
 soundness_loop_consumed_variable_use_rejected	1	error[E0200]: Cannot consume linear resource 'v' inside a loop.	fn main() -> void { let mut v = vec_init(16); while true { let x = v; } let y = v; }
 soundness_loop_reinitialization_accepted	0	-	fn main() -> void { let mut v = vec_init(16); while true { let tmp = v; v = vec_init(16); } let end = v; }
 soundness_lens_escape_rejected	1	error[E0200]: Lens 'lens' cannot be moved, stored, returned, or escape its with block.	fn main() -> void { let mut v = vec_init(16); with v -> lens { let leaked = lens; } }
@@ -40,3 +40,19 @@ cli_check_generics_valid	0	-	fn identity<T>(x: T) -> T { return x; } fn main() -
 cli_check_generics_arity_mismatch	1	error[E0200]: Function 'pair' expects 2 argument(s) but got 1.	fn pair<T, U>(a: T, b: U) -> (T, U) { return (a, b); } fn main() -> void { let p = pair(1); }
 cli_check_const_across_functions	0	-	const BASE = 100; const OFF = BASE + 23; fn get() -> i64 { return OFF; } fn main() -> void { print(get()); }
 cli_check_invalid_syntax_fails	1	error[E0100]: expected expression, found ';'	fn main() -> void { let x = ; }
+top_let_read	1	error[E0200]: 'x' is a top-level variable; functions can't use it (pass it as a parameter or make it a const)	let x = 5; fn read() -> i64 { return x; }
+top_let_write	1	error[E0200]: 'x' is a top-level variable; functions can't use it (pass it as a parameter or make it a const)	let mut x = 1; fn change() -> i64 { x = 2; let x = 3; return x; } fn main() -> void { print(change()); }
+top_let_main	1	error[E0200]: 'x' is a top-level variable; functions can't use it (pass it as a parameter or make it a const)	let mut x = 0; fn main() -> void { let mut n = x; }
+top_let_forward	1	error[E0200]: 'x' is a top-level variable; functions can't use it (pass it as a parameter or make it a const)	fn read() -> i64 { return x; } let x = 5;
+top_let_generic	1	error[E0200]: 'x' is a top-level variable; functions can't use it (pass it as a parameter or make it a const)	let (a, (x, b)) = (1, (2, 3)); fn f<T>(a: T) -> void { if true { print(x); } } f(5);
+top_let_borrow	1	error[E0200]: 'x' is a top-level variable; functions can't use it (pass it as a parameter or make it a const)	let x = 1; fn f() -> void { let r = &x; }
+top_let_field	1	error[E0200]: 'x' is a top-level variable; functions can't use it (pass it as a parameter or make it a const)	struct S { a: i64 } let mut x = S { a: 1 }; fn f() -> void { x.a = 2; }
+top_let_lens	1	error[E0200]: 'x' is a top-level variable; functions can't use it (pass it as a parameter or make it a const)	let mut x = 5; fn f() -> void { with x -> y { print(y); } }
+top_let_shadow	0	-	let x = 1; fn f<T>(x: T) -> T { return x; } fn g() -> i64 { let x = 2; return x; } print(f(x) + g());
+top_let_deref	1	error[E0200]: 'r' is a top-level variable; functions can't use it (pass it as a parameter or make it a const)	let x = 1; let r = &x; fn main() -> void { print("Hello, Track!"); print(*r); }
+script_block_fn	1	error[E0200]: 'x' is a top-level variable; functions can't use it (pass it as a parameter or make it a const)	let x = 5; if true { fn read() -> i64 { return x; } }
+script_for_capture	1	error[E0200]: 'x' is a top-level variable; functions can't use it (pass it as a parameter or make it a const)	for x in 0..5 { fn read() -> i64 { return x; } } print(1);
+script_if_capture	1	error[E0200]: 'x' is a top-level variable; functions can't use it (pass it as a parameter or make it a const)	if true { let x = 5; fn read() -> i64 { return x; } }
+script_while_capture	1	error[E0200]: 'x' is a top-level variable; functions can't use it (pass it as a parameter or make it a const)	while false { let x = 5; fn read() -> i64 { return x; } }
+script_match_capture	1	error[E0200]: 'x' is a top-level variable; functions can't use it (pass it as a parameter or make it a const)	match 5 { x => fn read() -> i64 { return x; } }
+nested_generic_fn	1	error[E0200]: 'x' is a top-level variable; functions can't use it (pass it as a parameter or make it a const)	let x = 5; fn outer() -> void { fn read<T>(t: T) -> i64 { return x; } }

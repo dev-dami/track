@@ -203,8 +203,11 @@ fn ir_may_assign(c: i64, n: i64) -> bool {
         return false;
     }
     let k = nk(c, n);
-    if k == K_INT || k == K_BOOL || k == K_STR || k == K_VAR {
+    if k == K_INT || k == K_BOOL || k == K_STR || k == K_VAR || k == K_BREAK || k == K_CONTINUE {
         return false;
+    }
+    if k == K_ARRAY_REP {
+        return ir_may_assign(c, list_at(c, na(c, n), 0));
     }
     if k == K_BIN {
         return ir_may_assign(c, nb(c, n)) || ir_may_assign(c, nc(c, n));
@@ -232,6 +235,19 @@ fn ir_may_assign(c: i64, n: i64) -> bool {
     return true;
 }
 
+// Register `v` is a heap-autofree local.
+fn ir_is_auto(s: i64, v: i64) -> bool {
+    let auto = vget(s, IS_AUTO);
+    let mut i: i64 = 0;
+    while i < vlen(auto) {
+        if vget(auto, i) == v {
+            return true;
+        }
+        i = i + 2;
+    }
+    return false;
+}
+
 // Evaluate `nodes` (a vector of AST nodes) in order into registers.
 fn ir_operands(c: i64, s: i64, nodes: i64) -> i64 {
     let out = vnew();
@@ -242,25 +258,15 @@ fn ir_operands(c: i64, s: i64, nodes: i64) -> i64 {
         while j < vlen(nodes) && !ir_may_assign(c, vget(nodes, j)) {
             j = j + 1;
         }
-        if j < vlen(nodes) {
+        // (a heap-autofree local is read late, as in ngen's ng_clobbers:
+        // the assignment frees the cell a copy would point to)
+        if j < vlen(nodes) && !ir_is_auto(s, v) {
             v = ir_val(s, IR_COPY, v, -1, -1);
         }
         vpush(out, v);
         i = i + 1;
     }
     return out;
-}
-
-// The two operands of a binary operator or an index, as ngen's ng_gen2 /
-// ng_binop / ng_cmp / ng_index_direct order them: a bare local on the left
-// is read after the right side ran (`x + { x = 10; 0 }` is 10); any other
-// left side is computed first and kept.
-fn ir_gen2(c: i64, s: i64, x: i64, y: i64) -> i64 {
-    if nk(c, x) == K_VAR && ni(c, na(c, x), NI_CVAR) >= 0 {
-        let vy = ir_expr(c, s, y);
-        return ir_pair(ir_expr(c, s, x), vy);
-    }
-    return ir_operands(c, s, ir_pair(x, y));
 }
 
 // Every `step`th node of list `l` from index `from`.
@@ -742,7 +748,7 @@ fn ir_assign(c: i64, s: i64, n: i64) -> i64 {
         let base = ir_expr(c, s, na(c, target));
         ir_emit(s, IR_STORE, -1, base, nb(c, target), v);
     } else if k == K_INDEX {
-        let at = ir_gen2(c, s, na(c, target), nb(c, target));
+        let at = ir_operands(c, s, ir_pair(na(c, target), nb(c, target)));
         ir_emit(s, IR_SETINDEX, -1, vget(at, 0), vget(at, 1), v);
     } else {
         return ir_unlowered(s);
@@ -882,7 +888,7 @@ fn ir_expr(c: i64, s: i64, n: i64) -> i64 {
             ir_begin(s, end);
             return r;
         }
-        let v = ir_gen2(c, s, nb(c, n), nc(c, n));
+        let v = ir_operands(c, s, ir_pair(nb(c, n), nc(c, n)));
         return ir_val(s, IR_BIN, op, vget(v, 0), vget(v, 1));
     }
     if k == K_UN {
@@ -901,7 +907,7 @@ fn ir_expr(c: i64, s: i64, n: i64) -> i64 {
         return ir_load(s, ir_expr(c, s, na(c, n)), nb(c, n));
     }
     if k == K_INDEX {
-        let v = ir_gen2(c, s, na(c, n), nb(c, n));
+        let v = ir_operands(c, s, ir_pair(na(c, n), nb(c, n)));
         return ir_val(s, IR_INDEX, vget(v, 0), vget(v, 1), -1);
     }
     if k == K_TUPLE {
@@ -1017,11 +1023,13 @@ fn ir_function(c: i64, s: i64, f: i64, prelude: i64) -> i64 {
     }
     vset(s, IS_NPARAM, vget(s, IS_NREG));
     if prelude >= 0 {
+        let script = vlen(vget(s, IS_BOUND));
         let mut p: i64 = 0;
         while p < vlen(prelude) {
             ir_stmt(c, s, vget(prelude, p));
             p = p + 1;
         }
+        ir_scope_end(c, s, script);
     }
     let want = returns && !is_main;
     let v = ir_block(c, s, ne(c, f), want);

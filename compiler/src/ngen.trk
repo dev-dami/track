@@ -914,7 +914,7 @@ fn ng_sr_prelude(c: i64) -> bool {
     let mut i: i64 = 0;
     while i < vlen(prelude) {
         let k = nk(c, vget(prelude, i));
-        if !(k == K_STRUCT || k == K_FN || k == K_CONST || k == K_USE || k == K_TYPEDEF || k == K_ENUM || k == K_UNION || k == K_MACRODEF || k == K_EXTERN) {
+        if script_statement(k) {
             return false;
         }
         i = i + 1;
@@ -1628,7 +1628,7 @@ fn ng_scan_node(c: i64, n: i64, out: i64) -> bool {
         return true;
     }
     let k = nk(c, n);
-    if k == K_INT || k == K_BOOL || k == K_STR || k == K_VAR {
+    if k == K_INT || k == K_BOOL || k == K_STR || k == K_VAR || k == K_BREAK || k == K_CONTINUE {
         return true;
     }
     if k == K_BIN {
@@ -2676,6 +2676,8 @@ fn ng_bind_args(c: i64, params: i64, args: i64, assigned: i64) -> i64 {
     let count = list_len(c, args);
     let stk = ng(c, NG_BINDSTK);
     let base = vlen(stk);
+    let params_end = ng(c, NG_NPARAM);
+    let mut w: i64 = -1; // ng_last_writer, found when first needed
     let mut i: i64 = 0;
     while i < count {
         let a = list_at(c, args, i);
@@ -2695,18 +2697,32 @@ fn ng_bind_args(c: i64, params: i64, args: i64, assigned: i64) -> i64 {
         } else if ng_fold(c, a) {
             vpush(stk, 1);
             vpush(stk, ng(c, NG_OPV));
-        } else if nk(c, a) != K_FIELD && ng_opnd(c, a) == 2 {
-            // (a scalar field is copied: the callee may assign it)
-            vpush(stk, 2);
-            vpush(stk, ng(c, NG_OPV));
-        } else if nk(c, a) == K_ADDR && ng_opnd(c, na(c, a)) == 2 {
-            // `&local` is the local's cell pointer: share its slot
-            vpush(stk, 2);
-            vpush(stk, ng(c, NG_OPV));
         } else {
-            ng_gen(c, a);
+            // The slot the parameter can share, or -1: a local, or `&local`
+            // (the local's cell pointer). A scalar field is copied: the
+            // callee may assign it.
+            let mut slot: i64 = -1;
+            if nk(c, a) != K_FIELD && ng_opnd(c, a) == 2 {
+                slot = ng(c, NG_OPV);
+            } else if nk(c, a) == K_ADDR && ng_opnd(c, na(c, a)) == 2 {
+                slot = ng(c, NG_OPV);
+            }
+            // A local a later argument assigns is copied too (as
+            // ng_clobbers); a scalar struct has no cell to copy.
+            if slot >= params_end && i + 1 < count {
+                if w < 0 {
+                    w = ng_last_writer(c, args);
+                }
+                if i < w && ng_sr_decl(c, slot) < 0 && ng_auto_entry(c, slot) < 0 {
+                    slot = -1;
+                }
+            }
+            if slot < 0 {
+                ng_gen(c, a);
+                slot = ng_temp(c);
+            }
             vpush(stk, 2);
-            vpush(stk, ng_temp(c));
+            vpush(stk, slot);
         }
         i = i + 1;
     }
@@ -3285,7 +3301,9 @@ fn ng_mem_builtin(c: i64, name: i64, args: i64) -> bool {
         tag = NGT_STORE8;
         nargs = 2;
     }
-    if nargs >= 1 && ng_pure_addr(c, list_at(c, args, 0)) {
+    // a value that assigns may change the address's locals: take the path
+    // that computes the address first
+    if nargs >= 1 && !(nargs == 2 && ng_writes(c, list_at(c, args, 1))) && ng_pure_addr(c, list_at(c, args, 0)) {
         if nargs == 1 && tag == NGT_LOAD64 {
             ng_amode_op(c, 0, 139, 0);
             return true;
@@ -3508,7 +3526,9 @@ fn ng_prim(c: i64, name: i64, args: i64, count: i64) -> bool {
                 ng_gen(c, handle);
                 base = 0;
             }
-        } else if base >= 0 {
+        } else if base >= 0 && (ik > 0 || !ng_clobbers(c, handle, list_at(c, args, 1))) {
+            // Reading the resident handle after the index is safe only
+            // when the index cannot replace it. Otherwise ng_gen2 saves it.
             ng_gen(c, list_at(c, args, 1));
             index = 0;
         } else {
@@ -4291,7 +4311,7 @@ fn ng_coll_fast(c: i64, h: i64, ix: i64, val: i64, disc: bool) -> bool {
             } else {
                 ng_opnd_to(c, vk, vv, 2);
             }
-        } else if ik > 0 {
+        } else if ik > 0 && !ng_clobbers(c, ix, val) {
             ng_gen(c, val);
             x_mov_rr(b, 2, 0);
             if ik == 2 && ng_reg(c, iv) >= 0 {
@@ -4579,6 +4599,106 @@ fn ng_op_rcx(c: i64, op: i64) -> i64 {
 }
 
 // Leave `x` in rax and `y` in rcx (evaluated left to right).
+// Operands and arguments evaluate left to right (SPEC, "Evaluation order").
+// Plain operands are read where they are used, so an earlier one may be
+// read after a later expression only if that expression cannot write its
+// slot. Only an assignment writes a local or a scalar struct's field (`x` is
+// K_FIELD): a callee cannot write a scalar struct (ng_sr_walk).
+fn ng_clobbers(c: i64, x: i64, y: i64) -> bool {
+    let k = nk(c, x);
+    if k != K_VAR && k != K_FIELD {
+        return false;
+    }
+    if k == K_FIELD {
+        return ng_writes(c, y);
+    }
+    // Parameters are immutable (slots 0..NG_NPARAM-1). An owned heap local
+    // is not copied either: the assignment frees its cell, so it is read late.
+    let slot = ni(c, na(c, x), NI_CVAR);
+    return slot >= ng(c, NG_NPARAM) && ng_writes(c, y) && ng_auto_entry(c, slot) < 0;
+}
+
+// Expression `n` holds an assignment. Every
+// expression child is walked, as rets_walk does.
+fn ng_writes(c: i64, n: i64) -> bool {
+    if n < 0 {
+        return false;
+    }
+    let k = nk(c, n);
+    // the common leaves first
+    if k == K_VAR || k == K_INT || k == K_STR || k == K_BOOL {
+        return false;
+    }
+    if k == K_BIN { return ng_writes(c, nb(c, n)) || ng_writes(c, nc(c, n)); }
+    if k == K_CALL {
+        // the walk's hot case: read the list here, not through a helper
+        let args = nb(c, n);
+        let mut i = list_len(c, args) - 1;
+        while i >= 0 {
+            let a = list_at(c, args, i);
+            let ak = nk(c, a);
+            if ak != K_VAR && ak != K_INT && ng_writes(c, a) {
+                return true;
+            }
+            i = i - 1;
+        }
+        return false;
+    }
+    if k == K_ASSIGN { return true; }
+    if k == K_UN { return ng_writes(c, nb(c, n)); }
+    if k == K_ADDR || k == K_TINDEX || k == K_FIELD || k == K_RETURN { return ng_writes(c, na(c, n)); }
+    if k == K_MACROCALL { return ng_writes_list(c, nb(c, n), 0, 1) || (nc(c, n) >= 0 && ng_writes_list(c, nc(c, n), 0, 1)); }
+    if k == K_TUPLE || k == K_ARRAY || k == K_ARRAY_REP { return ng_writes_list(c, na(c, n), 0, 1); }
+    if k == K_BREAK || k == K_CONTINUE { return false; }
+    if k == K_SINIT { return ng_writes_list(c, nb(c, n), 1, 2); }
+    if k == K_INDEX || k == K_RANGE { return ng_writes(c, na(c, n)) || ng_writes(c, nb(c, n)); }
+    if k == K_SLICE { return ng_writes(c, na(c, n)) || ng_writes(c, nb(c, n)) || ng_writes(c, nc(c, n)); }
+    if k == K_LET { return ng_writes(c, nd(c, n)); }
+    if k == K_LETD { return ng_writes(c, nc(c, n)); }
+    if k == K_IF { return ng_writes(c, na(c, n)) || ng_writes_list(c, nb(c, n), 0, 1) || ng_writes_list(c, nc(c, n), 0, 1); }
+    if k == K_WHILE { return ng_writes(c, na(c, n)) || ng_writes_list(c, nb(c, n), 0, 1); }
+    if k == K_FOR { return ng_writes(c, nb(c, n)) || ng_writes_list(c, nc(c, n), 0, 1); }
+    if k == K_LENS { return ng_writes_list(c, nc(c, n), 0, 1); }
+    if k == K_MATCH {
+        if ng_writes(c, na(c, n)) { return true; }
+        let arms = nb(c, n);
+        let mut i: i64 = 0;
+        while i < list_len(c, arms) {
+            if ng_writes(c, list_at(c, arms, i + 1)) || ng_writes(c, list_at(c, arms, i + 2)) {
+                return true;
+            }
+            i = i + 3;
+        }
+    }
+    return false;
+}
+
+fn ng_writes_list(c: i64, l: i64, from: i64, step: i64) -> bool {
+    let mut i = from;
+    while i < list_len(c, l) {
+        if ng_writes(c, list_at(c, l, i)) {
+            return true;
+        }
+        i = i + step;
+    }
+    return false;
+}
+
+// The last argument that may write a local (0 if none): only a local passed
+// before it can be written. Most arguments are leaves.
+fn ng_last_writer(c: i64, args: i64) -> i64 {
+    let mut j = list_len(c, args) - 1;
+    while j > 0 {
+        let a = list_at(c, args, j);
+        let k = nk(c, a);
+        if k != K_VAR && k != K_INT && ng_writes(c, a) {
+            return j;
+        }
+        j = j - 1;
+    }
+    return 0;
+}
+
 fn ng_gen2(c: i64, x: i64, y: i64) -> i64 {
     let b = ncode(c);
     let yk = ng_opnd(c, y);
@@ -4589,7 +4709,7 @@ fn ng_gen2(c: i64, x: i64, y: i64) -> i64 {
     }
     let xk = ng_opnd(c, x);
     let xv = ng(c, NG_OPV);
-    if xk > 0 {
+    if xk > 0 && (xv < ng(c, NG_NPARAM) || !ng_clobbers(c, x, y)) {
         ng_gen(c, y);
         x_mov_rcx_rax(b);
         return ng_opnd_to(c, xk, xv, 0);
@@ -4756,7 +4876,7 @@ fn ng_cmp(c: i64, n: i64) -> i64 {
     }
     let lk = ng_opnd(c, l);
     let lv = ng(c, NG_OPV);
-    if lk > 0 {
+    if lk > 0 && (lv < ng(c, NG_NPARAM) || !ng_clobbers(c, l, r)) {
         ng_gen(c, r);
         ng_op_apply(c, op, 0, lk, lv);
         return x_cc(x_swap_op(op));
@@ -5061,7 +5181,7 @@ fn ng_binop(c: i64, n: i64) -> i64 {
     }
     let lk = ng_opnd(c, l);
     let lv = ng(c, NG_OPV);
-    if lk > 0 && (op == OP_ADD || op == OP_MUL || op == OP_BAND || op == OP_BOR) {
+    if lk > 0 && (op == OP_ADD || op == OP_MUL || op == OP_BAND || op == OP_BOR) && (lv < ng(c, NG_NPARAM) || !ng_clobbers(c, l, r)) {
         ng_gen(c, r);
         return ng_op_apply(c, op, 0, lk, lv);
     }
@@ -5914,6 +6034,9 @@ fn ng_assign_local(c: i64, n: i64) -> bool {
         return false;
     }
     let r = nc(c, value);
+    if ng_clobbers(c, l, r) {
+        return false;
+    }
     let rk = ng_opnd(c, r);
     let rv = ng(c, NG_OPV);
     let tr = ng_reg(c, t);
@@ -7686,6 +7809,14 @@ fn ng_gen(c: i64, n: i64) -> i64 {
     }
     if k == K_SINIT { return ng_struct_init(c, n); }
     if k == K_RANGE {
+        if !ng_arith(c, na(c, n), 4) || !ng_arith(c, nb(c, n), 4) {
+            // either side may call or assign: start first
+            ng_gen(c, na(c, n));
+            x_push_rax(b);
+            ng_gen(c, nb(c, n));
+            x_pop_rcx(b);
+            return x_binop(b, OP_SUB);
+        }
         ng_gen(c, nb(c, n));
         x_push_rax(b);
         ng_gen(c, na(c, n));
@@ -7931,11 +8062,13 @@ fn ng_function_pass(c: i64, f: i64, prelude: i64) -> i64 {
         ng_call_id(c, ng_rs_name(c, na(c, f)), count + 1);
     } else {
         if prelude >= 0 {
+            let script = ng_scope_begin(c);
             let mut p: i64 = 0;
             while p < vlen(prelude) {
                 ng_stmt(c, vget(prelude, p));
                 p = p + 1;
             }
+            ng_scope_end(c, script);
             // a prelude `let mut` ran ng_ml_run before the later bindings
             ng_set(c, NG_MUTDONE, 0);
         }
