@@ -1056,10 +1056,29 @@ fn widen_borrows(c: i64, slot: i64, prov: i64) -> i64 {
     return set_borrows(c, slot, both, none_if_empty(some));
 }
 
+// True when `slot` is below `limit` and is the newest live slot of its name:
+// not killed, and not shadowed by a later slot below `limit`. A shadowed
+// slot is dead to name lookup, so its borrows bind nothing. References a
+// branch declares (>= `limit`) end with it and shadow nothing.
+fn slot_live_below(c: i64, slot: i64, limit: i64) -> bool {
+    if vf(c, slot, V_DEAD) == 1 {
+        return false;
+    }
+    let name = vf(c, slot, V_NAME);
+    let mut i = slot + 1;
+    while i < limit {
+        if vf(c, i, V_DEAD) == 0 && vf(c, i, V_NAME) == name {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
 // True when `slot` is locked only because a merge of paths left some
-// reference maybe borrowing it: no lens holds it, and no reference below
-// `limit` surely borrows it. `live` skips shadowed references.
-fn pseudo_locked(c: i64, slot: i64, limit: i64, live: bool) -> bool {
+// reference maybe borrowing it: no lens holds it, and no live reference
+// below `limit` surely borrows it.
+fn pseudo_locked(c: i64, slot: i64, limit: i64) -> bool {
     if lens_locked_slot(c, slot) {
         return false;
     }
@@ -1068,7 +1087,7 @@ fn pseudo_locked(c: i64, slot: i64, limit: i64, live: bool) -> bool {
     let mut i = ck(c, CK_FLOOR);
     while i < limit {
         let prov = vf(c, i, V_BORROWS);
-        if prov >= 0 && vf(c, i, V_DEAD) == 0 && vf(c, i, V_STATE) != ST_SPENT && (!live || slot_visible(c, i)) && prov_has(prov, name) {
+        if prov >= 0 && vf(c, i, V_STATE) != ST_SPENT && slot_live_below(c, i, limit) && prov_has(prov, name) {
             if !prov_has(vf(c, i, V_MAYBE), name) {
                 return false;
             }
@@ -2138,7 +2157,7 @@ fn check_borrow_at(c: i64, n: i64, read: bool) -> i64 {
     if st == ST_SPENT {
         return cfail(c, n, text_cat3("Cannot borrow spent resource ", quoted(c, name), "."));
     }
-    if st == ST_LOCKED && !(read && pseudo_locked(c, slot, var_count(c), true)) {
+    if st == ST_LOCKED && !(read && pseudo_locked(c, slot, var_count(c))) {
         return cfail(c, n, text_cat3("Cannot borrow locked resource ", quoted(c, name), "."));
     }
     return 0;
@@ -2662,7 +2681,7 @@ fn push_value(c: i64, slot: i64, count: i64, out: i64) -> i64 {
     vpush(out, vf(c, slot, V_BORROWS));
     vpush(out, vf(c, slot, V_MAYBE));
     let mut merge_only: i64 = 0;
-    if vf(c, slot, V_STATE) == ST_LOCKED && pseudo_locked(c, slot, count, false) {
+    if vf(c, slot, V_STATE) == ST_LOCKED && pseudo_locked(c, slot, count) {
         merge_only = 1;
     }
     vpush(out, merge_only);
@@ -3544,8 +3563,11 @@ fn check_sinit_fields(c: i64, n: i64, decl: i64, fields: i64) -> i64 {
 
 // Check arm `i` entered with `entry` spent (slots an earlier guard spent on
 // this path, or -1) and tally its exit into spent/hits unless the body
-// diverges. Returns what the arm's own guard spent, or -1.
-fn check_arm(c: i64, arms: i64, i: i64, tt: i64, vt: i64, entry: i64, spent: i64, hits: i64, failed: i64, ends: i64) -> i64 {
+// diverges. `failed` holds what the guards before this one borrowed; the
+// first `fend` entries of it are those (later ones belong to this arm's own
+// guard, which must never lock the arm that made them, on either pass).
+// Returns what the arm's own guard spent, or -1.
+fn check_arm(c: i64, arms: i64, i: i64, tt: i64, vt: i64, entry: i64, spent: i64, hits: i64, failed: i64, fend: i64, ends: i64) -> i64 {
     let pre = snapshot(c);
     let count = vget(pre, 0);
     if entry >= 0 {
@@ -3553,7 +3575,7 @@ fn check_arm(c: i64, arms: i64, i: i64, tt: i64, vt: i64, entry: i64, spent: i64
     }
     // what an earlier guard borrowed before it failed
     let mut f: i64 = 0;
-    while f < vlen(failed) {
+    while f < fend {
         let slot = vget(failed, f);
         if slot_visible(c, slot) {
             if vget(failed, f + 3) == 1 {
@@ -3564,7 +3586,7 @@ fn check_arm(c: i64, arms: i64, i: i64, tt: i64, vt: i64, entry: i64, spent: i64
         }
         f = f + 4;
     }
-    if vlen(failed) > 0 {
+    if fend > 0 {
         update_borrow_states(c);
     }
     bind_pattern(c, list_at(c, arms, i), tt, vt, 0, true);
@@ -3721,10 +3743,12 @@ fn check_match(c: i64, n: i64) -> i64 {
             base = forced;
         }
         let mut ways: i64 = 1;
-        let own = check_arm(c, arms, i, tt, vt, base, spent, hits, failed, ends);
+        // Only the guards before this arm reach it, on either pass.
+        let fend = vlen(failed);
+        let own = check_arm(c, arms, i, tt, vt, base, spent, hits, failed, fend, ends);
         if vlen(entry) > 0 {
             prov_merge(entry, forced);
-            check_arm(c, arms, i, tt, vt, entry, spent, hits, failed, ends);
+            check_arm(c, arms, i, tt, vt, entry, spent, hits, failed, fend, ends);
             ways = 2;
         }
         if !node_diverges(c, list_at(c, arms, i + 2)) {
