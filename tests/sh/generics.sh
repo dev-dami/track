@@ -98,3 +98,74 @@ fn bad(x: T) {}'
     rc_is 1 "bare template"
     has "$ERR" "Type 'T' expects 1 type argument(s) but got 0." "bare template"
 }
+
+# A generic body is checked once per instantiation, so a call to a
+# single-item import alias is checked more than once: the rewrite to the
+# export is for the backends, and the export stays unregistered, so the
+# second walk must still validate the alias the call was written with.
+t_alias_call_in_generic_body() {
+    write "$T/inst.trk" 'import "std/io" as say :: { println };
+fn f<T>(x: T) { say("hello"); }
+fn main() { f(7); f("x"); }'
+    trackc_in "$T" run inst.trk
+    rc_ok "two instantiations"
+    stdout_is 'hello\nhello\n' "each instantiation"
+
+    write "$T/bare.trk" 'import "std/io" as say :: { println };
+fn main() { println("hello"); }'
+    trackc check "$T/bare.trk"
+    rc_is 1 "bare export"
+    has "$ERR" "Undefined function 'println'" "bare export"
+
+    # The managed guard judges the export the alias reaches, on the walk that
+    # rewrites it.
+    write "$T/managed.trk" 'import "std/fs" as qx :: { file_close };
+fn f<T>(x: T) { qx(0); }
+fn main() { f(1); f("x"); }'
+    trackc check "$T/managed.trk"
+    rc_is 1 "managed alias in a generic body"
+    has "$ERR" "'file_close' is managed automatically by the compiler" "managed alias in a generic body"
+}
+
+# The rewrite records the alias the call was written with, and stops there:
+# the export it rewrote to may itself be an alias name in the same file, so
+# a second walk must not follow that chain to a third name.
+t_alias_chain_in_generic_body() {
+    write "$T/chain.trk" 'import "std/io" as say :: { println };
+import "std/fs" as println :: { file_close };
+fn f<T>(x: T) { say("hello"); }
+fn main() { f(7); f("x"); }'
+    trackc_in "$T" run chain.trk
+    rc_ok "export that is another alias, managed"
+    stdout_is 'hello\nhello\n' "each instantiation"
+
+    write "$T/eprint.trk" 'import "std/io" as say :: { println };
+import "std/io" as println :: { eprint };
+fn f<T>(x: T) { say("hello"); }
+fn main() { f(7); f("x"); }'
+    trackc_in "$T" run eprint.trk
+    rc_ok "export that is another alias, kept"
+    stdout_is 'hello\nhello\n' "say stays println"
+    eq "$ERR" "" "say stays println"
+}
+
+# A loop that carries a borrow is walked again while its borrows grow, so a
+# rewritten alias call inside its body is checked twice as well.
+t_alias_call_in_loop_body() {
+    write "$T/loop.trk" 'import "std/io" as say :: { println };
+fn main() -> void {
+    let a = 1;
+    let b = 2;
+    let mut r = &a;
+    let mut i = 0;
+    while i < 3 {
+        say("hi");
+        r = &b;
+        i = i + 1;
+    }
+    print_int(*r);
+}'
+    trackc_in "$T" run loop.trk
+    rc_ok "loop walked twice"
+    stdout_is 'hi\nhi\nhi\n2\n' "each iteration"
+}

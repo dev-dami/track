@@ -77,7 +77,8 @@ const CK_CONSTSLOTS = 35; // variable slots of the top-level constants
 const CK_TOPLETS = 36;    // names of script locals, for diagnostics after their scope closes
 const CK_SCRIPT = 37;     // checking top-level statements, including their nested blocks
 const CK_IMPORTS = 38;    // single-item std imports: alias name -> exported name
-const CK_SLOTS = 39;
+const CK_WRITTEN = 39;    // per call node: the alias name the rewrite replaced (-1: none)
+const CK_SLOTS = 40;
 
 fn ck(c: i64, slot: i64) -> i64 { return vget(cx(c, CX_CHK), slot); }
 fn ck_set(c: i64, slot: i64, v: i64) -> i64 { return vset(cx(c, CX_CHK), slot, v); }
@@ -2112,6 +2113,39 @@ fn check_managed_call(c: i64, n: i64, name: i64) -> i64 {
     if name == ck(c, CK_ID_FREE) || name == ck(c, CK_ID_STR_FREE) || name == ck(c, CK_ID_VEC_FREE) || name == ck(c, CK_ID_FILE_CLOSE) {
         return cfail(c, n, text_cat3(quoted(c, name), " is managed automatically by the compiler.", " Linear types are freed at their spend points — do not call this directly."));
     }
+    return 0;
+}
+
+// The alias this call node was rewritten from, or -1 while it still holds the
+// name it was written with. The rewrite happens once per node: a body checked
+// twice re-reads the export it left in the node, and that export may itself be
+// a single-item alias name.
+fn call_recorded(c: i64, n: i64) -> i64 {
+    let written = ck(c, CK_WRITTEN);
+    if n < vlen(written) {
+        return vget(written, n);
+    }
+    return -1;
+}
+
+// The name a call was written with. A single-item import alias is rewritten
+// to its export for the backends, but the export is not a registered name, so
+// a body checked twice (a second instantiation, a loop walked again) must
+// judge the alias the call was written with, not the name it was rewritten to.
+fn call_written_name(c: i64, n: i64) -> i64 {
+    let alias = call_recorded(c, n);
+    if alias >= 0 {
+        return alias;
+    }
+    return na(c, n);
+}
+
+fn call_note_written(c: i64, n: i64, name: i64) -> i64 {
+    let written = ck(c, CK_WRITTEN);
+    while vlen(written) <= n {
+        vpush(written, -1);
+    }
+    vset(written, n, name);
     return 0;
 }
 
@@ -4164,14 +4198,17 @@ fn check_expr(c: i64, n: i64) -> i64 {
         // A single-item alias has no :: suffix for the backends to strip.
         // Resolve it before argument, ownership and code generation passes,
         // and validate the alias itself: the exported name it stands for is
-        // not registered on its own.
+        // not registered on its own. The node records the alias it was
+        // written with, so checking this body again keeps the rewrite it
+        // already has instead of following a chain of aliases.
         let aliases = ck(c, CK_IMPORTS);
         let name = na(c, n);
-        check_call_target(c, n, name);
-        if name < vlen(aliases) && vget(aliases, name) >= 0 && ni(c, name, NI_FN) < 0 {
+        check_call_target(c, n, call_written_name(c, n));
+        if call_recorded(c, n) < 0 && name < vlen(aliases) && vget(aliases, name) >= 0 && ni(c, name, NI_FN) < 0 {
             // The rewrite puts the export behind the alias: the managed guard
             // must judge the name the call will actually reach.
             check_managed_call(c, n, vget(aliases, name));
+            call_note_written(c, n, name);
             node_set_a(c, n, vget(aliases, name));
         }
         check_call_args(c, n);
@@ -4377,6 +4414,7 @@ fn checker_init(c: i64) -> i64 {
     ck_set(c, CK_PARAMS, vnew());
     ck_set(c, CK_TOPLETS, vnew());
     ck_set(c, CK_IMPORTS, vnew());
+    ck_set(c, CK_WRITTEN, vnew());
     ck_set(c, CK_FNNAMES, vnew_cap(1024));
     ck_set(c, CK_NOSUGGEST, vnew());
     ck_set(c, CK_LOOP, -1);
