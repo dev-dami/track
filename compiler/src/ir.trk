@@ -249,6 +249,18 @@ fn ir_operands(c: i64, s: i64, nodes: i64) -> i64 {
     return out;
 }
 
+// The two operands of a binary operator or an index, as ngen's ng_gen2 /
+// ng_binop / ng_cmp / ng_index_direct order them: a bare local on the left
+// is read after the right side ran (`x + { x = 10; 0 }` is 10); any other
+// left side is computed first and kept.
+fn ir_gen2(c: i64, s: i64, x: i64, y: i64) -> i64 {
+    if nk(c, x) == K_VAR && ni(c, na(c, x), NI_CVAR) >= 0 {
+        let vy = ir_expr(c, s, y);
+        return ir_pair(ir_expr(c, s, x), vy);
+    }
+    return ir_operands(c, s, ir_pair(x, y));
+}
+
 // Every `step`th node of list `l` from index `from`.
 fn ir_nodes(c: i64, l: i64, from: i64, step: i64) -> i64 {
     let out = vnew();
@@ -632,6 +644,19 @@ fn ir_match(c: i64, s: i64, n: i64) -> i64 {
 
 // ----------------------------------------------------------- statements
 
+// The lens name is the target's register for the block, whose last value
+// is the lens's (ngen's ng_lens).
+fn ir_lens(c: i64, s: i64, n: i64, want: bool) -> i64 {
+    let mark = vlen(vget(s, IS_BOUND));
+    let target = ni(c, na(c, n), NI_CVAR);
+    if target >= 0 {
+        ir_bind(c, s, nb(c, n), target);
+    }
+    let v = ir_block(c, s, nc(c, n), want);
+    ir_scope_end(c, s, mark);
+    return v;
+}
+
 fn ir_let(c: i64, s: i64, n: i64) -> i64 {
     let value = nd(c, n);
     let v = ir_val(s, IR_COPY, ir_expr(c, s, value), -1, -1);
@@ -641,7 +666,7 @@ fn ir_let(c: i64, s: i64, n: i64) -> i64 {
         vpush(auto, v);
         vpush(auto, value);
     }
-    return 0;
+    return v;
 }
 
 fn ir_letd(c: i64, s: i64, n: i64) -> i64 {
@@ -663,7 +688,12 @@ fn ir_letd(c: i64, s: i64, n: i64) -> i64 {
 fn ir_assign(c: i64, s: i64, n: i64) -> i64 {
     let target = na(c, n);
     let k = nk(c, target);
-    let v = ir_expr(c, s, nb(c, n));
+    let mut v = ir_expr(c, s, nb(c, n));
+    if k != K_VAR {
+        // as ngen's ng_temp before ng_assign_place: the target's
+        // subexpressions may assign the variable `v` came from
+        v = ir_val(s, IR_COPY, v, -1, -1);
+    }
     if k == K_VAR {
         let local = ni(c, na(c, target), NI_CVAR);
         if local < 0 {
@@ -687,7 +717,7 @@ fn ir_assign(c: i64, s: i64, n: i64) -> i64 {
         let base = ir_expr(c, s, na(c, target));
         ir_emit(s, IR_STORE, -1, base, nb(c, target), v);
     } else if k == K_INDEX {
-        let at = ir_operands(c, s, ir_pair(na(c, target), nb(c, target)));
+        let at = ir_gen2(c, s, na(c, target), nb(c, target));
         ir_emit(s, IR_SETINDEX, -1, vget(at, 0), vget(at, 1), v);
     } else {
         return ir_unlowered(s);
@@ -736,14 +766,7 @@ fn ir_stmt(c: i64, s: i64, n: i64) -> i64 {
         return ir_letd(c, s, n);
     }
     if k == K_LENS {
-        // the lens name is the target's register for the block
-        let mark = vlen(vget(s, IS_BOUND));
-        let target = ni(c, na(c, n), NI_CVAR);
-        if target >= 0 {
-            ir_bind(c, s, nb(c, n), target);
-        }
-        ir_block(c, s, nc(c, n), false);
-        return ir_scope_end(c, s, mark);
+        return ir_lens(c, s, n, false);
     }
     if k >= K_FN && k != K_MACROCALL && k != K_ASSIGN && k != K_MATCH && k != K_FIELD {
         return 0; // a declaration in a body produces no code
@@ -779,7 +802,7 @@ fn ir_expr(c: i64, s: i64, n: i64) -> i64 {
             ir_begin(s, end);
             return r;
         }
-        let v = ir_operands(c, s, ir_pair(nb(c, n), nc(c, n)));
+        let v = ir_gen2(c, s, nb(c, n), nc(c, n));
         return ir_val(s, IR_BIN, op, vget(v, 0), vget(v, 1));
     }
     if k == K_UN {
@@ -798,7 +821,7 @@ fn ir_expr(c: i64, s: i64, n: i64) -> i64 {
         return ir_load(s, ir_expr(c, s, na(c, n)), nb(c, n));
     }
     if k == K_INDEX {
-        let v = ir_operands(c, s, ir_pair(na(c, n), nb(c, n)));
+        let v = ir_gen2(c, s, na(c, n), nb(c, n));
         return ir_val(s, IR_INDEX, vget(v, 0), vget(v, 1), -1);
     }
     if k == K_TUPLE {
@@ -856,8 +879,15 @@ fn ir_expr(c: i64, s: i64, n: i64) -> i64 {
     if k == K_ASSIGN {
         return ir_assign(c, s, n);
     }
-    // the rest are statements; as a value they are 0
-    if k == K_LET || k == K_LETD || k == K_WHILE || k == K_FOR || k == K_RETURN || k == K_LENS {
+    // a statement that ends a block: ngen (ng_gen) leaves the lens block's
+    // value or the `let`'s value in rax, and 0 for the rest
+    if k == K_LENS {
+        return ir_lens(c, s, n, true);
+    }
+    if k == K_LET {
+        return ir_let(c, s, n);
+    }
+    if k == K_LETD || k == K_WHILE || k == K_FOR || k == K_RETURN {
         ir_stmt(c, s, n);
         return ir_const(s, 0);
     }

@@ -46,6 +46,11 @@ so there is no shadowing. The IR is not SSA: assignment writes the local's
 register again, and a loop counter is updated in place. A `with` lens is the
 target's register under a second name.
 
+Operands are lowered in the order `ngen` reads them: an assignment's value is
+computed and kept before the target (`ng_assign_place`); a binary operator or
+index with a plain local on the left reads it after the right side
+(`ng_gen2`); call arguments and literal elements are taken left to right.
+
 | Op | Meaning |
 |---|---|
 | `const`, `str`, `copy` | literals and moves |
@@ -70,7 +75,7 @@ deterministic. A verify failure goes to stderr and exits 1.
 
 | Missing | Why it matters | Needed by |
 |---|---|---|
-| Value types | `print` and field offsets depend on them | emitter |
+| Value types | field offsets depend on them | emitter |
 | Lens extents | exclusivity lets a field live in a register | SROA |
 | `ngen`'s stack refusals | a `stack` site handed to a tail call must be heap (`ng_stack_bars`) | emitter |
 | Tail calls, ret-slot entry points | calling convention, not semantics | emitter |
