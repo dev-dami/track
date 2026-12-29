@@ -282,7 +282,7 @@ t_compiler_sources_are_warning_clean() {
 t_trackc_closes_checker_holes() {
     local n
     n=$(verdict_dir "$CASES/trackc_verdicts") || exit 1
-    eq "$n" 53 "verdict count"
+    eq "$n" 60 "verdict count"
 }
 
 # Lifecycle hard errors: exit 1 and the exact first diagnostic line. A case

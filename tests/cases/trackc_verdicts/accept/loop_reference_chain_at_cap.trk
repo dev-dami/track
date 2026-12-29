@@ -1,0 +1,42 @@
+struct S { n: i64 }
+fn main() -> void {
+    let s0 = S { n: 0 };
+    let mut r0 = &s0;
+    let s1 = S { n: 1 };
+    let mut r1 = &s1;
+    let s2 = S { n: 2 };
+    let mut r2 = &s2;
+    let s3 = S { n: 3 };
+    let mut r3 = &s3;
+    let s4 = S { n: 4 };
+    let mut r4 = &s4;
+    let s5 = S { n: 5 };
+    let mut r5 = &s5;
+    let s6 = S { n: 6 };
+    let mut r6 = &s6;
+    let s7 = S { n: 7 };
+    let mut r7 = &s7;
+    let s8 = S { n: 8 };
+    let mut r8 = &s8;
+    let mut i = 0;
+    while i < 20 {
+        r0 = r1;
+        r1 = r2;
+        r2 = r3;
+        r3 = r4;
+        r4 = r5;
+        r5 = r6;
+        r6 = r7;
+        r7 = r8;
+        i = i + 1;
+    }
+    print_int(r0.n);
+    print_int(r1.n);
+    print_int(r2.n);
+    print_int(r3.n);
+    print_int(r4.n);
+    print_int(r5.n);
+    print_int(r6.n);
+    print_int(r7.n);
+    print_int(r8.n);
+}
