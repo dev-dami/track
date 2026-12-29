@@ -1,0 +1,16 @@
+// The while condition runs every iteration: a string handle it reassigns is
+// not hoisted out of the loop.
+fn main() -> void {
+    let v: i64 = track_i64_collection_new(2);
+    track_i64_collection_push(v, "abc");
+    track_i64_collection_push(v, "abcDEF");
+    let mut s: i64 = track_i64_collection_get(v, 0);
+    let long: i64 = track_i64_collection_get(v, 1);
+    let mut i: i64 = 0;
+    let mut acc: i64 = 0;
+    while (if i == 2 { s = long; i < 6 } else { i < 6 }) {
+        acc = acc * 1000 + str_char_at(s, i);
+        i = i + 1;
+    }
+    print(acc);
+}

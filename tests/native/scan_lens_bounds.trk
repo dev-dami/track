@@ -1,0 +1,11 @@
+// An array literal reassigned inside a lens body is reassigned: its length
+// is no longer known, so the last index, past the new end, aborts.
+fn main() -> void {
+    let mut zs = [1, 2, 3, 4, 5, 6, 7, 8];
+    print(zs[5 & 7]);
+    with zs -> view {
+        zs = [9, 9];
+    }
+    print(zs[1]);
+    print(zs[5 & 7]);
+}

@@ -1,0 +1,188 @@
+// `x >= lo && x <= hi` and `x < lo || x > hi` against constants, which the
+// native backend tests with one unsigned compare: the ends of each range,
+// one past them, negatives, the ends of i64, and the shapes it must leave
+// as two compares.
+const LO = 97;
+const HI = 122;
+const TOP = 2147483647;
+
+fn lower(c: i64) -> bool {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95;
+}
+
+fn digit(c: i64) -> bool {
+    return c >= 48 && c <= 57;
+}
+
+fn not_digit(c: i64) -> bool {
+    return c < 48 || c > 57;
+}
+
+fn named(c: i64) -> bool {
+    return c >= LO && c <= HI;
+}
+
+fn zero_up(c: i64) -> bool {
+    return c >= 0 && c <= 9;
+}
+
+fn zero_out(c: i64) -> bool {
+    return c < 0 || c > 9;
+}
+
+fn one_value(c: i64) -> bool {
+    return c >= 5 && c <= 5;
+}
+
+fn not_one(c: i64) -> bool {
+    return c < 5 || c > 5;
+}
+
+fn wide(c: i64) -> bool {
+    return c >= 0 && c <= 2147483647;
+}
+
+fn top(c: i64) -> bool {
+    return c >= TOP && c <= TOP;
+}
+
+fn high(c: i64) -> bool {
+    return c < 2147483000 || c > 2147483647;
+}
+
+// not folded: empty, negative or too wide ranges, two variables
+fn empty(c: i64) -> bool {
+    return c >= 9 && c <= 3;
+}
+
+fn empty_out(c: i64) -> bool {
+    return c < 9 || c > 3;
+}
+
+fn below(c: i64) -> bool {
+    return c >= -5 && c <= 5;
+}
+
+fn past(c: i64) -> bool {
+    return c >= 1 && c <= 2147483648;
+}
+
+fn two(a: i64, b: i64) -> bool {
+    return a >= 1 && b <= 3;
+}
+
+fn show(b: bool) -> void {
+    if b {
+        print(1);
+    } else {
+        print(0);
+    }
+}
+
+fn check(x: i64) -> void {
+    print(x);
+    show(lower(x));
+    show(digit(x));
+    show(not_digit(x));
+    show(named(x));
+    show(zero_up(x));
+    show(zero_out(x));
+    show(one_value(x));
+    show(not_one(x));
+    show(wide(x));
+    show(top(x));
+    show(high(x));
+    show(empty(x));
+    show(empty_out(x));
+    show(below(x));
+    show(past(x));
+    show(two(x, x));
+    if x >= 48 && x <= 57 {
+        print(100);
+    } else {
+        print(101);
+    }
+    if !(x >= 48 && x <= 57) {
+        print(102);
+    }
+    if x < 65 || x > 90 {
+        print(103);
+    } else {
+        print(104);
+    }
+    if !(x < 65 || x > 90) {
+        print(105);
+    }
+    let v: bool = x >= 1 && x <= 3;
+    show(v);
+}
+
+// the tested value in a register, and the branch in both senses of a loop
+fn scan(from: i64, to: i64) -> void {
+    let mut i: i64 = from;
+    let mut a: i64 = 0;
+    let mut b: i64 = 0;
+    let mut d: i64 = 0;
+    while i < to {
+        if lower(i) {
+            a = a + 1;
+        }
+        if digit(i) || not_one(i) && i >= 3 && i <= 8 {
+            b = b + i;
+        }
+        if i < 10 || i > 20 {
+            d = d + 1;
+        }
+        i = i + 1;
+    }
+    print(a);
+    print(b);
+    print(d);
+    let mut j: i64 = 0;
+    while j >= 0 && j <= 40 {
+        j = j + 7;
+    }
+    print(j);
+}
+
+fn main() -> void {
+    check(-1);
+    check(0);
+    check(1);
+    check(2);
+    check(3);
+    check(4);
+    check(5);
+    check(6);
+    check(8);
+    check(9);
+    check(10);
+    check(47);
+    check(48);
+    check(57);
+    check(58);
+    check(64);
+    check(65);
+    check(90);
+    check(91);
+    check(94);
+    check(95);
+    check(96);
+    check(97);
+    check(122);
+    check(123);
+    check(-48);
+    check(-97);
+    check(-2147483648);
+    check(2147482999);
+    check(2147483000);
+    check(2147483646);
+    check(2147483647);
+    check(2147483648);
+    check(4294967295);
+    check(4294967344);
+    check(9223372036854775807);
+    check(0 - 9223372036854775807 - 1);
+    check(0 - 9223372036854775807);
+    scan(-200, 300);
+}

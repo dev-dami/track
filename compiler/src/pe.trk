@@ -399,11 +399,7 @@ fn pe_write_file_m(path: i64, body: i64, code: i64, imports: i64, fixups: i64, a
     let img = pe_image_m(body, code, imports, fixups, arm);
     let n = vlen(img);
     let buf: i64 = alloc(n + 8);
-    let mut i: i64 = 0;
-    while i < n {
-        memset(buf + i, vget(img, i), 1);
-        i = i + 1;
-    }
+    bytes_out(buf, img, n);
     let fd: i64 = open64(path, 577, 493);
     if fd < 0 {
         return 1;

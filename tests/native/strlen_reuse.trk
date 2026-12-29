@@ -1,0 +1,235 @@
+// str_len inlined, and `let n = str_len(s)` before a scanning loop: empty
+// and null strings, bytes >= 128, and everything that makes `n` stale by the
+// time the loop starts (a store into the string, a reassigned or shadowed
+// string or length, a call that writes).
+fn scan(s: i64) -> void {
+    let n: i64 = str_len(s);
+    let mut i: i64 = 0;
+    let mut sum: i64 = 0;
+    while i < n {
+        sum = sum * 3 + str_char_at(s, i);
+        sum = sum % 1000003;
+        i = i + 1;
+    }
+    print(n);
+    print(sum);
+}
+
+// scans past `n` to show which length the loop uses
+fn past(s: i64, n: i64) -> void {
+    let mut i: i64 = 0;
+    let mut sum: i64 = 0;
+    while i < n + 4 {
+        sum = sum * 3 + str_char_at(s, i);
+        sum = sum % 1000003;
+        i = i + 1;
+    }
+    print(sum);
+}
+
+fn cut(s: i64, at: i64) -> void {
+    store8(s + at, 0);
+}
+
+fn fresh(text: i64) -> i64 {
+    let b: i64 = track_sb_new();
+    track_sb_push(b, text);
+    let s: i64 = track_sb_str(b);
+    track_sb_free(b);
+    return s;
+}
+
+// a store between the length and the loop: the loop sees the shorter string
+fn stored() -> void {
+    let s: i64 = fresh("abcdefgh");
+    let n: i64 = str_len(s);
+    store8(s + 3, 0);
+    let mut i: i64 = 0;
+    while i < 8 {
+        print(str_char_at(s, i));
+        i = i + 1;
+    }
+    print(n);
+    print(str_len(s));
+}
+
+fn called() -> void {
+    let s: i64 = fresh("abcdefgh");
+    let n: i64 = str_len(s);
+    cut(s, 2);
+    let mut i: i64 = 0;
+    while i < n {
+        print(str_char_at(s, i));
+        i = i + 1;
+    }
+}
+
+// the store sits in an outer loop, so the second round must not reuse `n`
+fn outer() -> void {
+    let s: i64 = fresh("abcdefgh");
+    let n: i64 = str_len(s);
+    let mut r: i64 = 0;
+    while r < 3 {
+        let mut i: i64 = 0;
+        let mut sum: i64 = 0;
+        while i < n {
+            sum = sum + str_char_at(s, i);
+            i = i + 1;
+        }
+        print(sum);
+        store8(s + 6 - r * 2, 0);
+        r = r + 1;
+    }
+}
+
+fn reassigned() -> void {
+    let mut s: i64 = fresh("ab");
+    let n: i64 = str_len(s);
+    s = fresh("longer string");
+    let mut i: i64 = 0;
+    let mut sum: i64 = 0;
+    while i < 20 {
+        sum = sum + str_char_at(s, i);
+        i = i + 1;
+    }
+    print(n);
+    print(sum);
+}
+
+fn in_loop() -> void {
+    let mut s: i64 = fresh("a");
+    let mut r: i64 = 0;
+    while r < 4 {
+        let n: i64 = str_len(s);
+        let mut i: i64 = 0;
+        while i < n {
+            print(str_char_at(s, i));
+            i = i + 1;
+        }
+        if r == 1 {
+            s = fresh("xyz");
+        }
+        if r == 2 {
+            s = fresh("");
+        }
+        r = r + 1;
+    }
+    print(str_len(s));
+}
+
+fn grown_len() -> void {
+    let s: i64 = fresh("abcdef");
+    let mut n: i64 = str_len(s);
+    n = 2;
+    let mut i: i64 = 0;
+    let mut sum: i64 = 0;
+    while i < 6 {
+        sum = sum + str_char_at(s, i);
+        i = i + 1;
+    }
+    print(n);
+    print(sum);
+}
+
+fn shadowed() -> void {
+    let s: i64 = fresh("abcdef");
+    let n: i64 = str_len(s);
+    print(n);
+    let s: i64 = fresh("xy");
+    let mut i: i64 = 0;
+    let mut sum: i64 = 0;
+    while i < 6 {
+        sum = sum + str_char_at(s, i);
+        i = i + 1;
+    }
+    print(sum);
+    let m: i64 = str_len(s);
+    let m: i64 = 100;
+    let mut k: i64 = 0;
+    while k < 6 {
+        sum = sum + str_char_at(s, k);
+        k = k + 1;
+    }
+    print(m);
+    print(sum);
+}
+
+fn two_strings(a: i64, b: i64) -> void {
+    let na: i64 = str_len(a);
+    let nb: i64 = str_len(b);
+    let both: i64 = na + nb;
+    let mut i: i64 = 0;
+    let mut sum: i64 = 0;
+    while i < both {
+        sum = (sum * 5 + str_char_at(a, i) + str_char_at(b, i)) % 1000003;
+        i = i + 1;
+    }
+    print(both);
+    print(sum);
+}
+
+fn id(x: i64) -> i64 {
+    return x;
+}
+
+// `s` reassigned inside an `if` that is a call argument, between the length
+// and the loop: the loop scans the new string to its end
+fn hidden() -> void {
+    let mut s: i64 = fresh("ab");
+    let t: i64 = fresh("ABCDEFG");
+    let n: i64 = str_len(s);
+    let z: i64 = id(if n > 0 { s = t; 0 } else { 0 });
+    let mut i: i64 = z;
+    let mut h: i64 = 0;
+    while i < 7 {
+        h = h * 100 + str_char_at(s, i);
+        i = i + 1;
+    }
+    print(h);
+    print(n);
+}
+
+// the length of the loop body's own binding, and two loops after one length
+fn twice(s: i64) -> void {
+    let mut r: i64 = 0;
+    while r < 2 {
+        let n: i64 = str_len(s);
+        let lead: i64 = str_char_at(s, 0) + n * 2;
+        let mut i: i64 = 0;
+        let mut sum: i64 = lead;
+        while i < n {
+            sum = sum + str_char_at(s, i);
+            i = i + 1;
+        }
+        while i > 0 {
+            i = i - 1;
+            sum = sum + str_char_at(s, i) * 2;
+        }
+        print(sum);
+        r = r + 1;
+    }
+}
+
+fn main() -> void {
+    hidden();
+    twice("abc");
+    twice("");
+    print(str_len(""));
+    print(str_len(0));
+    print(str_len("é€ß"));
+    print(str_len("0123456789abcdef0123456789abcdef0123456789abcdef"));
+    scan("");
+    scan(0);
+    scan("plain");
+    scan("é€ß and then some more text past sixteen bytes é");
+    past("abc", str_len("abc"));
+    stored();
+    called();
+    outer();
+    reassigned();
+    in_loop();
+    grown_len();
+    shadowed();
+    two_strings("left side", "é right");
+    two_strings("", "");
+}

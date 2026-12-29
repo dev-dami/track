@@ -64,7 +64,7 @@ const NG_TAIL = 36;    // the call being generated is in tail position
 const NG_TAILDONE = 37; // ... and was emitted as a jump
 const NG_SLEN = 38;    // slot -> length of the array literal it always holds (-1)
 const NG_SMAX = 39;    // slot -> upper bound of its value, known to be >= 0 (-1)
-const NG_ASSIGNED = 40; // names assigned anywhere in the function (-1: unknown)
+const NG_ASSIGNED = 40; // names assigned anywhere in the function (-1: unknown, -2: not scanned)
 const NG_PIN = 41;     // (slot, register) pairs: slots pinned to a caller-saved register
 const NG_ACCBODY = 42; // accumulator loop: code position after its guard (-1)
 const NG_ACCRET = 43;  // accumulator loop: guard jumps waiting for the loop's exit code (-1)
@@ -93,11 +93,105 @@ const NG_TARGET = 65;  // target OS: 0 linux, 1 windows, 2 macos (TG_* in main.t
 const NG_IMPORTS = 66; // (library, symbol) text pairs of the imported functions called (ffi.trk)
 const NG_IMPFIX = 67;  // (code position, import id) fixups of their call sites
 const NG_EXTERNS = 68; // name id -> 1 + K_EXTERN node, 0 when the name is not imported
-const NG_SLOTS = 69;
+const NG_PRIMTAG = 69; // name id -> NGT_* tag of a runtime/builtin name, 0 for any other name
+const NG_TEMPV = 70;   // life.trk LT_TEMP vector: by node, consumer of a temp-autofree call
+const NG_PLACEV = 71;  // life.trk LT_PLACE vector: by node, PL_* (0: not a site)
+const NG_PRELUDE = 72; // prelude node list of the function being generated (-1: none)
+const NG_MUT = 73;     // (let node, bound) pairs: the current function's ranged `let mut`s
+const NG_MUTDONE = 74; // NG_MUT holds the current function's pairs
+const NG_LENHINT = 75; // (string slot, length slot) pairs `ng_len_hints` found for the next `while` (0: none)
+const NG_DISCARD = 76; // 1: the collection set being generated has no reader
+const NG_SLOTS = 77;
+
+// Tags of the runtime and builtin names the backend lowers at the call
+// site (NG_PRIMTAG). They make the name tests a table lookup on the name
+// id instead of a chain of str_eq calls.
+const NGT_SB_PUSH_BYTE = 1;
+const NGT_SB_PUSH = 2;
+const NGT_MEMSET = 3;
+const NGT_COLL_GET = 4;
+const NGT_COLL_SET = 5;
+const NGT_COLL_LEN = 6;
+const NGT_COLL_PUSH = 7;
+const NGT_ARRAY_LEN = 8;
+const NGT_CHAR_AT = 9;
+const NGT_SYSCALL6 = 10;
+const NGT_WRITE = 11;
+const NGT_OPEN64 = 12;
+const NGT_FCHMOD = 13;
+const NGT_CLOSE = 14;
+const NGT_LOAD64 = 15;
+const NGT_LOAD8 = 16;
+const NGT_STORE64 = 17;
+const NGT_STORE8 = 18;
+const NGT_STRLEN = 19;
+const NGT_ABORT = 20;
+const NGT_EXIT = 21;
 
 fn ng(c: i64, slot: i64) -> i64 { return vget(cx(c, CX_GEN), slot); }
 fn ng_set(c: i64, slot: i64, v: i64) -> i64 { return vset(cx(c, CX_GEN), slot, v); }
 fn ncode(c: i64) -> i64 { return ng(c, NG_CODE); }
+
+// NGT_* tag of name id `id`, 0 when it is not a runtime/builtin name (or
+// was interned after the table was built).
+fn ng_tag(c: i64, id: i64) -> i64 {
+    let tags = ng(c, NG_PRIMTAG);
+    if id >= 0 && id < vlen(tags) {
+        return vget(tags, id);
+    }
+    return 0;
+}
+
+fn ng_tag_put(c: i64, tags: i64, name: i64, tag: i64) -> i64 {
+    let id = intern(c, name);
+    if id >= vlen(tags) {
+        vfill(tags, id + 1 - vlen(tags), 0);
+    }
+    return vset(tags, id, tag);
+}
+
+fn ng_tag_build(c: i64) -> i64 {
+    let tags = vnew();
+    ng_tag_put(c, tags, "track_sb_push_byte", NGT_SB_PUSH_BYTE);
+    ng_tag_put(c, tags, "track_sb_push", NGT_SB_PUSH);
+    ng_tag_put(c, tags, "memset", NGT_MEMSET);
+    ng_tag_put(c, tags, "track_i64_collection_get", NGT_COLL_GET);
+    ng_tag_put(c, tags, "track_i64_collection_set", NGT_COLL_SET);
+    ng_tag_put(c, tags, "track_i64_collection_len", NGT_COLL_LEN);
+    ng_tag_put(c, tags, "track_i64_collection_push", NGT_COLL_PUSH);
+    ng_tag_put(c, tags, "array_len", NGT_ARRAY_LEN);
+    ng_tag_put(c, tags, "str_char_at", NGT_CHAR_AT);
+    ng_tag_put(c, tags, "syscall6", NGT_SYSCALL6);
+    ng_tag_put(c, tags, "write", NGT_WRITE);
+    ng_tag_put(c, tags, "open64", NGT_OPEN64);
+    ng_tag_put(c, tags, "fchmod", NGT_FCHMOD);
+    ng_tag_put(c, tags, "close", NGT_CLOSE);
+    ng_tag_put(c, tags, "load64", NGT_LOAD64);
+    ng_tag_put(c, tags, "load8", NGT_LOAD8);
+    ng_tag_put(c, tags, "store64", NGT_STORE64);
+    ng_tag_put(c, tags, "store8", NGT_STORE8);
+    ng_tag_put(c, tags, "str_len", NGT_STRLEN);
+    ng_tag_put(c, tags, "abort", NGT_ABORT);
+    ng_tag_put(c, tags, "exit", NGT_EXIT);
+    return tags;
+}
+
+// life_temp_of / life_place_of read through vectors cached per program.
+fn ng_temp_of(c: i64, n: i64) -> i64 {
+    let t = ng(c, NG_TEMPV);
+    if t <= 0 || n < 0 || n >= vlen(t) {
+        return -1;
+    }
+    return vget(t, n);
+}
+
+fn ng_place_of(c: i64, n: i64) -> i64 {
+    let p = ng(c, NG_PLACEV);
+    if p <= 0 || n < 0 || n >= vlen(p) {
+        return PL_NONE;
+    }
+    return vget(p, n);
+}
 
 // ------------------------------------------------------------ frame
 
@@ -293,10 +387,16 @@ fn ng_cell(c: i64, count: i64) -> i64 {
 // placement plan (life.trk, `life_place_of`) says stack, and no `return`
 // of the function hands its local to a call (`ng_bar_walk`).
 fn ng_stack_site(c: i64, n: i64) -> bool {
-    if life_place_of(c, n) != PL_STACK {
+    if ng_place_of(c, n) != PL_STACK {
         return false;
     }
-    let bars = ng(c, NG_NOSTACK);
+    let mut bars = ng(c, NG_NOSTACK);
+    if bars == -1 {
+        // first PL_STACK site of the function: walk it for its refusals once
+        bars = ng_stack_bars(c, ne(c, ng(c, NG_CURFN)), ng(c, NG_PRELUDE));
+        ng_set(c, NG_BARS, bars);
+        ng_set(c, NG_NOSTACK, bars);
+    }
     return bars == 0 || !ng_vhas(bars, n);
 }
 
@@ -594,7 +694,7 @@ fn ng_auto_base(c: i64) -> i64 {
 
 // After `let name = v` stored the value in slot `k`.
 fn ng_auto_let(c: i64, v: i64, k: i64, name: i64) -> i64 {
-    if life_place_of(c, v) != PL_AUTO {
+    if ng_place_of(c, v) != PL_AUTO {
         return 0;
     }
     let auto = ng(c, NG_AUTO);
@@ -820,7 +920,7 @@ fn ng_rs_call(c: i64, v: i64) -> bool {
 
 // True when site `n` writes the current function's return slot.
 fn ng_into_rs(c: i64, n: i64) -> bool {
-    return ng(c, NG_RS) != -1 && life_place_of(c, n) == PL_RET;
+    return ng(c, NG_RS) != -1 && ng_place_of(c, n) == PL_RET;
 }
 
 // `let name = f(..)` of a stack ret-slot call: the callee writes a frame
@@ -849,7 +949,7 @@ fn ng_assign_rs(c: i64, n: i64) -> bool {
     if nk(c, target) != K_VAR || ni(c, na(c, target), NI_CVAR) < 0 || !ng_rs_call(c, v) {
         return false;
     }
-    let place = life_place_of(c, v);
+    let place = ng_place_of(c, v);
     if place != PL_STACK && place != PL_AUTO {
         return false;
     }
@@ -905,36 +1005,85 @@ fn ng_scan_assigns(c: i64, l: i64, out: i64) -> bool {
     return true;
 }
 
+// Statement or expression `n`: any expression can hold a block (`if`), so
+// every child is walked, and a kind not listed gives up. `out` gets each
+// assigned name, and each name bound (`let`, `for`, lens, `const`) as
+// -1 - name, which only `ng_loop_writes` reads.
 fn ng_scan_node(c: i64, n: i64, out: i64) -> bool {
     if n < 0 {
         return true;
     }
     let k = nk(c, n);
-    if k == K_MATCH || k == K_LETD {
-        return false;
+    if k == K_INT || k == K_BOOL || k == K_STR || k == K_VAR {
+        return true;
+    }
+    if k == K_BIN {
+        return ng_scan_node(c, nb(c, n), out) && ng_scan_node(c, nc(c, n), out);
+    }
+    if k == K_UN {
+        return ng_scan_node(c, nb(c, n), out);
+    }
+    if k == K_CALL {
+        return ng_scan_assigns(c, nb(c, n), out);
     }
     if k == K_ASSIGN {
         if nk(c, na(c, n)) == K_VAR {
             vpush(out, na(c, na(c, n)));
+        } else if !ng_scan_node(c, na(c, n), out) {
+            return false;
         }
         return ng_scan_node(c, nb(c, n), out);
     }
     if k == K_IF {
-        return ng_scan_assigns(c, nb(c, n), out) && ng_scan_assigns(c, nc(c, n), out);
+        return ng_scan_node(c, na(c, n), out) && ng_scan_assigns(c, nb(c, n), out) && ng_scan_assigns(c, nc(c, n), out);
     }
     if k == K_WHILE {
-        return ng_scan_assigns(c, nb(c, n), out);
+        return ng_scan_node(c, na(c, n), out) && ng_scan_assigns(c, nb(c, n), out);
     }
     if k == K_FOR {
-        return ng_scan_assigns(c, nc(c, n), out);
+        vpush(out, -1 - na(c, n));
+        return ng_scan_node(c, nb(c, n), out) && ng_scan_assigns(c, nc(c, n), out);
     }
     if k == K_LET {
+        vpush(out, -1 - na(c, n));
         return ng_scan_node(c, nd(c, n), out);
     }
-    if k == K_RETURN {
+    if k == K_RETURN || k == K_ADDR || k == K_FIELD || k == K_TINDEX {
         return ng_scan_node(c, na(c, n), out);
     }
-    return true;
+    if k == K_INDEX || k == K_RANGE {
+        return ng_scan_node(c, na(c, n), out) && ng_scan_node(c, nb(c, n), out);
+    }
+    if k == K_SLICE {
+        return ng_scan_node(c, na(c, n), out) && ng_scan_node(c, nb(c, n), out) && ng_scan_node(c, nc(c, n), out);
+    }
+    if k == K_ARRAY || k == K_TUPLE {
+        return ng_scan_assigns(c, na(c, n), out);
+    }
+    if k == K_SINIT {
+        let fields = nb(c, n); // [name, value]*
+        let mut i: i64 = 1;
+        while i < list_len(c, fields) {
+            if !ng_scan_node(c, list_at(c, fields, i), out) {
+                return false;
+            }
+            i = i + 2;
+        }
+        return true;
+    }
+    if k == K_LENS {
+        vpush(out, -1 - nb(c, n)); // the lens name is immutable
+        return ng_scan_assigns(c, nc(c, n), out);
+    }
+    if k == K_MACROCALL {
+        return ng_scan_assigns(c, nb(c, n), out) && (nc(c, n) < 0 || ng_scan_assigns(c, nc(c, n), out));
+    }
+    if k == K_CONST {
+        vpush(out, -1 - na(c, n));
+        return ng_scan_node(c, nb(c, n), out);
+    }
+    // declarations (`main`'s prelude holds the top-level ones) assign nothing
+    return k == K_STRUCT || k == K_ENUM || k == K_UNION || k == K_TYPEDEF || k == K_USE || k == K_EXTERN || k == K_FN || k == K_MACRODEF;
 }
 
 fn ng_scan_assigns_vec(c: i64, v: i64, out: i64) -> bool {
@@ -948,7 +1097,18 @@ fn ng_scan_assigns_vec(c: i64, v: i64, out: i64) -> bool {
     return true;
 }
 
+// Most functions never ask (only an array literal's `let` does), so the
+// function is scanned on the first question.
 fn ng_name_assigned(c: i64, name: i64) -> bool {
+    if ng(c, NG_ASSIGNED) == -2 {
+        let found = vnew();
+        let prelude = ng(c, NG_PRELUDE);
+        if ng_scan_assigns(c, ne(c, ng(c, NG_CURFN)), found) && (prelude < 0 || ng_scan_assigns_vec(c, prelude, found)) {
+            ng_set(c, NG_ASSIGNED, found);
+        } else {
+            ng_set(c, NG_ASSIGNED, -1);
+        }
+    }
     let set = ng(c, NG_ASSIGNED);
     if set < 0 {
         return true;
@@ -979,6 +1139,61 @@ fn ng_fact_set(c: i64, which: i64, k: i64, val: i64) -> i64 {
     return vset(v, k, val);
 }
 
+// Value of a literal or constant `n` that is >= 0, else -1. A local of the
+// constant's name hides it (NI_CVAR).
+fn ng_const_val(c: i64, n: i64) -> i64 {
+    let k = nk(c, n);
+    if k == K_INT && na(c, n) >= 0 {
+        return na(c, n);
+    }
+    if k == K_VAR && ni(c, na(c, n), NI_CVAR) == -1 && ni(c, na(c, n), NI_CONSTOK) == 1
+        && !is_qualified(c, na(c, n)) && ni(c, na(c, n), NI_CONSTVAL) >= 0 {
+        return ni(c, na(c, n), NI_CONSTVAL);
+    }
+    return -1;
+}
+
+// The operators `ng_range_op` bounds; `/`, `%` and `>>` need a constant
+// on the right.
+fn ng_range_takes(op: i64) -> bool {
+    return op == OP_ADD || op == OP_MUL || op == OP_BAND || op == OP_MOD || op == OP_DIV || op == OP_SHR;
+}
+
+// Upper bound of `x op y`, known to be >= 0, for x in [0, a] and y in
+// [0, b] (y == b for `/`, `%` and `>>`); -1 when unknown. -1 as `a` or `b`
+// means that operand is unknown. `+` and `*` give up where they could wrap.
+fn ng_range_op(op: i64, a: i64, b: i64) -> i64 {
+    if op == OP_BAND {
+        // a mask >= 0 clears the sign of anything
+        if a < 0 || (b >= 0 && b < a) {
+            return b;
+        }
+        return a;
+    }
+    if a < 0 || b < 0 {
+        return -1;
+    }
+    if op == OP_ADD && a <= 9223372036854775807 - b {
+        return a + b;
+    }
+    if op == OP_MUL && (b == 0 || a <= 9223372036854775807 / b) {
+        return a * b;
+    }
+    if op == OP_MOD && b > 0 {
+        if a < b {
+            return a;
+        }
+        return b - 1;
+    }
+    if op == OP_DIV && b > 0 {
+        return a / b;
+    }
+    if op == OP_SHR && b < 64 {
+        return a >> b;
+    }
+    return -1;
+}
+
 // Upper bound of `n` when it is known to lie in [0, bound], else -1.
 fn ng_range(c: i64, n: i64) -> i64 {
     let k = nk(c, n);
@@ -998,19 +1213,487 @@ fn ng_range(c: i64, n: i64) -> i64 {
             if cv >= 0 {
                 return cv;
             }
+            return -1;
         }
+        return ng_const_val(c, n);
+    }
+    if k == K_BIN {
+        let op = na(c, n);
+        if !ng_range_takes(op) {
+            return -1;
+        }
+        let a = ng_range(c, nb(c, n));
+        if op == OP_MOD || op == OP_DIV || op == OP_SHR {
+            return ng_range_op(op, a, ng_const_val(c, nc(c, n)));
+        }
+        return ng_range_op(op, a, ng_range(c, nc(c, n)));
+    }
+    return -1;
+}
+
+// ------------------------------------------------------------ mutable ranges
+//
+// A `let mut` local gets a range [0, bound] only when every value it can
+// ever hold is shown to lie in it from the function's body alone, so the
+// fact holds wherever the local is in scope. Its name has one binding in
+// the function (that `let`, of a constant >= 0), is never used outside that
+// scope or under `&`, and either
+//   counter:     each assignment is `v = v + k` (0 < k <= 1024), all of
+//                them in one `while` (not in a loop nested in it) whose
+//                condition requires v < C or v <= C. An iteration enters
+//                with v under C and adds at most the sum S of the k, so v
+//                never passes max(init, C - 1 + S), or C + S;
+//   accumulator: each assignment is `v = e % d` (d a constant >= 1, e
+//                shown >= 0 without overflow from these same ranges) or
+//                `v = k` (k >= 0): v never passes max(init, d - 1, k).
+// A body with `match`, a `let` pattern, a lens or a macro call gets none:
+// the walk does not follow what those bind and assign.
+//
+// The walk's state is a vector of four vectors: the candidates (ML_W words
+// each), the `v = e % d` assignments as (candidate, e) pairs, the
+// candidates in scope, and [1] once a binding hides a constant.
+
+const ML_NAME = 0;
+const ML_NODE = 1;  // its `let`
+const ML_INIT = 2;
+const ML_HI = 3;    // accumulator: the bound so far
+const ML_KIND = 4;  // 0 not assigned, 1 counter, 2 accumulator, -1 no range
+const ML_LOOP = 5;  // counter: the `while` its steps are in
+const ML_SUM = 6;   // counter: the sum of its steps
+const ML_BINDS = 7; // bindings of the name
+const ML_W = 8;
+
+// Offset of the candidate named `name`, or -1.
+fn ng_ml_find(cands: i64, name: i64) -> i64 {
+    let mut i: i64 = 0;
+    while i < vlen(cands) {
+        if vget(cands, i + ML_NAME) == name {
+            return i;
+        }
+        i = i + ML_W;
+    }
+    return -1;
+}
+
+fn ng_ml_kill(cands: i64, at: i64) -> i64 {
+    return vset(cands, at + ML_KIND, -1);
+}
+
+// A constant of the walk. A local bound now hides it (a top-level `let`
+// of the prelude, which the walk does not visit); the body's own bindings,
+// which may not be bound yet, are the walk's to find (ng_ml_bind).
+fn ng_ml_const(c: i64, n: i64) -> i64 {
+    let k = nk(c, n);
+    if k == K_INT {
+        return na(c, n);
+    }
+    if k == K_VAR && ni(c, na(c, n), NI_CVAR) == -1 && ni(c, na(c, n), NI_CONSTOK) == 1
+        && !is_qualified(c, na(c, n)) {
+        return ni(c, na(c, n), NI_CONSTVAL);
+    }
+    return -1;
+}
+
+// Condition `e` compares some name with a constant, as a counter's guard must.
+fn ng_ml_bounded(c: i64, e: i64) -> bool {
+    if nk(c, e) != K_BIN {
+        return false;
+    }
+    let op = na(c, e);
+    let x = nb(c, e);
+    let y = nc(c, e);
+    if op == OP_AND {
+        return ng_ml_bounded(c, x) || ng_ml_bounded(c, y);
+    }
+    if op == OP_LT || op == OP_LTE {
+        return nk(c, x) == K_VAR && ng_ml_const(c, y) >= 0;
+    }
+    return (op == OP_GT || op == OP_GTE) && nk(c, y) == K_VAR && ng_ml_const(c, x) >= 0;
+}
+
+// The candidate `let`s under statement list `l`. True when a counter or an
+// accumulator could come of them: the list has a `while` bounded by a
+// constant or an assignment of a `%`. Most functions have neither, and the
+// full walk is skipped for them.
+fn ng_ml_lets(c: i64, l: i64, cands: i64) -> bool {
+    let mut some = false;
+    let mut i: i64 = 0;
+    while i < list_len(c, l) {
+        let n = list_at(c, l, i);
+        let k = nk(c, n);
+        if k == K_LET && nb(c, n) != 0 {
+            let init = ng_ml_const(c, nd(c, n));
+            if init >= 0 && init <= (1 << 62) && ng_ml_find(cands, na(c, n)) < 0 {
+                vpush(cands, na(c, n));
+                vpush(cands, n);
+                vpush(cands, init);
+                vpush(cands, init);
+                vpush(cands, 0);
+                vpush(cands, -1);
+                vpush(cands, 0);
+                vpush(cands, 0);
+            }
+        } else if k == K_ASSIGN && nk(c, nb(c, n)) == K_BIN && na(c, nb(c, n)) == OP_MOD {
+            some = true;
+        } else if k == K_IF {
+            let t = ng_ml_lets(c, nb(c, n), cands);
+            let e = ng_ml_lets(c, nc(c, n), cands);
+            some = some || t || e;
+        } else if k == K_WHILE {
+            let body = ng_ml_lets(c, nb(c, n), cands);
+            some = some || body || ng_ml_bounded(c, na(c, n));
+        } else if k == K_FOR {
+            let body = ng_ml_lets(c, nc(c, n), cands);
+            some = some || body;
+        }
+        i = i + 1;
+    }
+    return some;
+}
+
+// Note a binding of `name`.
+fn ng_ml_bind(c: i64, st: i64, name: i64) -> i64 {
+    if ni(c, name, NI_CONSTOK) == 1 {
+        vset(vget(st, 3), 0, 1);
+    }
+    let cands = vget(st, 0);
+    let at = ng_ml_find(cands, name);
+    if at >= 0 {
+        vset(cands, at + ML_BINDS, vget(cands, at + ML_BINDS) + 1);
+        vpush(vget(st, 2), at);
+    }
+    return 0;
+}
+
+// The candidate a read or assignment of `name` means, or -1; one outside
+// its `let`'s scope means something else, so the candidate is dropped.
+fn ng_ml_use(st: i64, name: i64) -> i64 {
+    let cands = vget(st, 0);
+    let at = ng_ml_find(cands, name);
+    if at < 0 {
         return -1;
     }
-    if k == K_BIN && na(c, n) == OP_BAND {
-        let a = ng_range(c, nb(c, n));
-        let d = ng_range(c, nc(c, n));
-        if a < 0 {
-            return d;
+    let scope = vget(st, 2);
+    let mut i: i64 = 0;
+    while i < vlen(scope) {
+        if vget(scope, i) == at {
+            return at;
         }
-        if d < 0 || a < d {
-            return a;
+        i = i + 1;
+    }
+    ng_ml_kill(cands, at);
+    return -1;
+}
+
+// Classify `name = v` inside loop `loop` (-1: none).
+fn ng_ml_assign(c: i64, st: i64, name: i64, v: i64, loop: i64) -> i64 {
+    let at = ng_ml_use(st, name);
+    if at < 0 {
+        return 0;
+    }
+    let cands = vget(st, 0);
+    let kind = vget(cands, at + ML_KIND);
+    if kind < 0 {
+        return 0;
+    }
+    let mut op: i64 = 0;
+    if nk(c, v) == K_BIN {
+        op = na(c, v);
+    }
+    if op == OP_ADD {
+        let x = nb(c, v);
+        let y = nc(c, v);
+        let mut step: i64 = -1;
+        if nk(c, x) == K_VAR && na(c, x) == name {
+            step = ng_ml_const(c, y);
+        } else if nk(c, y) == K_VAR && na(c, y) == name {
+            step = ng_ml_const(c, x);
         }
-        return d;
+        if step > 0 && step <= 1024 && loop >= 0 && nk(c, loop) == K_WHILE && (kind == 0 || (kind == 1 && vget(cands, at + ML_LOOP) == loop)) {
+            vset(cands, at + ML_KIND, 1);
+            vset(cands, at + ML_LOOP, loop);
+            return vset(cands, at + ML_SUM, vget(cands, at + ML_SUM) + step);
+        }
+        return ng_ml_kill(cands, at);
+    }
+    let mut top: i64 = -1;
+    if op == OP_MOD {
+        top = ng_ml_const(c, nc(c, v)) - 1;
+    } else {
+        top = ng_ml_const(c, v);
+    }
+    if top < 0 || top > (1 << 62) || kind == 1 {
+        return ng_ml_kill(cands, at);
+    }
+    vset(cands, at + ML_KIND, 2);
+    if top > vget(cands, at + ML_HI) {
+        vset(cands, at + ML_HI, top);
+    }
+    if op == OP_MOD {
+        vpush(vget(st, 1), at);
+        vpush(vget(st, 1), nb(c, v));
+    }
+    return 0;
+}
+
+fn ng_ml_list(c: i64, st: i64, l: i64, loop: i64, from: i64, step: i64) -> bool {
+    let mut i = from;
+    while i < list_len(c, l) {
+        if !ng_ml_node(c, st, list_at(c, l, i), loop) {
+            return false;
+        }
+        i = i + step;
+    }
+    return true;
+}
+
+// A statement list with its own scope.
+fn ng_ml_body(c: i64, st: i64, l: i64, loop: i64) -> bool {
+    let scope = vget(st, 2);
+    let mark = vlen(scope);
+    let ok = ng_ml_list(c, st, l, loop, 0, 1);
+    vtrunc(scope, mark);
+    return ok;
+}
+
+// Walk statement or expression `n`, inside loop `loop` (-1: none); false
+// on a construct the walk does not follow.
+fn ng_ml_node(c: i64, st: i64, n: i64, loop: i64) -> bool {
+    if n < 0 {
+        return true;
+    }
+    let k = nk(c, n);
+    if k == K_INT || k == K_BOOL || k == K_STR {
+        return true;
+    }
+    if k == K_VAR {
+        ng_ml_use(st, na(c, n));
+        return true;
+    }
+    if k == K_BIN {
+        return ng_ml_node(c, st, nb(c, n), loop) && ng_ml_node(c, st, nc(c, n), loop);
+    }
+    if k == K_UN {
+        return ng_ml_node(c, st, nb(c, n), loop);
+    }
+    if k == K_TINDEX || k == K_FIELD || k == K_RETURN {
+        return ng_ml_node(c, st, na(c, n), loop);
+    }
+    if k == K_ADDR {
+        if nk(c, na(c, n)) == K_VAR {
+            let at = ng_ml_find(vget(st, 0), na(c, na(c, n)));
+            if at >= 0 {
+                ng_ml_kill(vget(st, 0), at);
+            }
+            return true;
+        }
+        return ng_ml_node(c, st, na(c, n), loop);
+    }
+    if k == K_INDEX || k == K_RANGE {
+        return ng_ml_node(c, st, na(c, n), loop) && ng_ml_node(c, st, nb(c, n), loop);
+    }
+    if k == K_SLICE {
+        return ng_ml_node(c, st, na(c, n), loop) && ng_ml_node(c, st, nb(c, n), loop) && ng_ml_node(c, st, nc(c, n), loop);
+    }
+    if k == K_ARRAY || k == K_TUPLE {
+        return ng_ml_list(c, st, na(c, n), loop, 0, 1);
+    }
+    if k == K_SINIT {
+        return ng_ml_list(c, st, nb(c, n), loop, 1, 2);
+    }
+    if k == K_CALL {
+        return ng_ml_list(c, st, nb(c, n), loop, 0, 1);
+    }
+    if k == K_IF {
+        return ng_ml_node(c, st, na(c, n), loop) && ng_ml_body(c, st, nb(c, n), loop) && ng_ml_body(c, st, nc(c, n), loop);
+    }
+    if k == K_WHILE {
+        // an assignment inside the condition is not guarded by it
+        return ng_ml_node(c, st, na(c, n), -1) && ng_ml_body(c, st, nb(c, n), n);
+    }
+    if k == K_FOR {
+        if !ng_ml_node(c, st, nb(c, n), n) {
+            return false;
+        }
+        let scope = vget(st, 2);
+        let mark = vlen(scope);
+        ng_ml_bind(c, st, na(c, n));
+        let ok = ng_ml_body(c, st, nc(c, n), n);
+        vtrunc(scope, mark);
+        return ok;
+    }
+    if k == K_LET {
+        if !ng_ml_node(c, st, nd(c, n), loop) {
+            return false;
+        }
+        ng_ml_bind(c, st, na(c, n));
+        return true;
+    }
+    if k == K_ASSIGN {
+        let t = na(c, n);
+        let tk = nk(c, t);
+        if tk == K_VAR {
+            ng_ml_assign(c, st, na(c, t), nb(c, n), loop);
+        } else if tk == K_INDEX || tk == K_FIELD || tk == K_TINDEX || tk == K_UN {
+            if !ng_ml_node(c, st, t, loop) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        return ng_ml_node(c, st, nb(c, n), loop);
+    }
+    return false;
+}
+
+// The largest value `name` can have where condition `e` holds, or -1.
+fn ng_ml_guard(c: i64, e: i64, name: i64) -> i64 {
+    if nk(c, e) != K_BIN {
+        return -1;
+    }
+    let op = na(c, e);
+    let x = nb(c, e);
+    let y = nc(c, e);
+    if op == OP_AND {
+        let l = ng_ml_guard(c, x, name);
+        if l >= 0 {
+            return l;
+        }
+        return ng_ml_guard(c, y, name);
+    }
+    let mut lim: i64 = -1;
+    let mut strict: i64 = 0;
+    if (op == OP_LT || op == OP_LTE) && nk(c, x) == K_VAR && na(c, x) == name {
+        lim = ng_ml_const(c, y);
+        if op == OP_LT {
+            strict = 1;
+        }
+    } else if (op == OP_GT || op == OP_GTE) && nk(c, y) == K_VAR && na(c, y) == name {
+        lim = ng_ml_const(c, x);
+        if op == OP_GT {
+            strict = 1;
+        }
+    }
+    if lim < 0 || lim > (1 << 62) || lim - strict < 0 {
+        return -1;
+    }
+    return lim - strict;
+}
+
+// The bound of candidate `name` under the ranges assumed so far, or -1.
+fn ng_ml_hi(c: i64, cands: i64, name: i64) -> i64 {
+    let at = ng_ml_find(cands, name);
+    if at < 0 || vget(cands, at + ML_KIND) < 0 {
+        return -1;
+    }
+    return vget(cands, at + ML_HI);
+}
+
+// `ng_range` over the walk's candidates instead of the slots' facts.
+fn ng_ml_range(c: i64, cands: i64, n: i64) -> i64 {
+    let k = nk(c, n);
+    if k == K_VAR {
+        if ng_ml_find(cands, na(c, n)) >= 0 {
+            return ng_ml_hi(c, cands, na(c, n));
+        }
+        return ng_ml_const(c, n);
+    }
+    if k == K_BIN {
+        let op = na(c, n);
+        if !ng_range_takes(op) {
+            return -1;
+        }
+        let a = ng_ml_range(c, cands, nb(c, n));
+        if op == OP_MOD || op == OP_DIV || op == OP_SHR {
+            return ng_range_op(op, a, ng_ml_const(c, nc(c, n)));
+        }
+        return ng_range_op(op, a, ng_ml_range(c, cands, nc(c, n)));
+    }
+    return ng_ml_const(c, n);
+}
+
+// Fill NG_MUT with the ranged `let mut`s of the current function.
+fn ng_ml_run(c: i64) -> i64 {
+    let out = ng(c, NG_MUT);
+    vtrunc(out, 0);
+    ng_set(c, NG_MUTDONE, 1);
+    let f = ng(c, NG_CURFN);
+    let cands = vnew();
+    if !ng_ml_lets(c, ne(c, f), cands) || vlen(cands) == 0 {
+        return 0;
+    }
+    let st = vnew();
+    vpush(st, cands);
+    vpush(st, vnew());
+    vpush(st, vnew());
+    let hides = vnew();
+    vpush(hides, 0);
+    vpush(st, hides);
+    let params = nc(c, f);
+    let mut p: i64 = 0;
+    while p < list_len(c, params) {
+        ng_ml_bind(c, st, list_at(c, params, p));
+        p = p + 2;
+    }
+    vtrunc(vget(st, 2), 0);
+    if !ng_ml_list(c, st, ne(c, f), -1, 0, 1) || vget(hides, 0) != 0 {
+        return 0;
+    }
+    let mut i: i64 = 0;
+    while i < vlen(cands) {
+        if vget(cands, i + ML_BINDS) != 1 {
+            ng_ml_kill(cands, i);
+        }
+        if vget(cands, i + ML_KIND) == 1 {
+            let lim = ng_ml_guard(c, na(c, vget(cands, i + ML_LOOP)), vget(cands, i + ML_NAME));
+            let sum = vget(cands, i + ML_SUM);
+            if lim < 0 || sum > (1 << 40) {
+                ng_ml_kill(cands, i);
+            } else if lim + sum > vget(cands, i + ML_HI) {
+                vset(cands, i + ML_HI, lim + sum);
+            }
+        }
+        i = i + ML_W;
+    }
+    // Every assumed range must survive every `v = e % d`: e >= 0 there,
+    // from the ranges still assumed. Drop and repeat until all do.
+    let mods = vget(st, 1);
+    let mut again = true;
+    while again {
+        again = false;
+        let mut m: i64 = 0;
+        while m < vlen(mods) {
+            let at = vget(mods, m);
+            if vget(cands, at + ML_KIND) == 2 && ng_ml_range(c, cands, vget(mods, m + 1)) < 0 {
+                ng_ml_kill(cands, at);
+                again = true;
+            }
+            m = m + 2;
+        }
+    }
+    let mut j: i64 = 0;
+    while j < vlen(cands) {
+        if vget(cands, j + ML_KIND) >= 0 {
+            vpush(out, vget(cands, j + ML_NODE));
+            vpush(out, vget(cands, j + ML_HI));
+        }
+        j = j + ML_W;
+    }
+    return 0;
+}
+
+// The range of the `let mut` at node `n`, or -1.
+fn ng_mut_range(c: i64, n: i64) -> i64 {
+    if ng(c, NG_MUTDONE) == 0 {
+        ng_ml_run(c);
+    }
+    let v = ng(c, NG_MUT);
+    let mut i: i64 = 0;
+    while i < vlen(v) {
+        if vget(v, i) == n {
+            return vget(v, i + 1);
+        }
+        i = i + 2;
     }
     return -1;
 }
@@ -1021,11 +1704,14 @@ fn ng_let_facts(c: i64, n: i64, slot: i64) -> i64 {
     if nk(c, value) == K_ARRAY && ng(c, NG_INLDEPTH) == 0 && !ng_name_assigned(c, na(c, n)) {
         ng_fact_set(c, NG_SLEN, slot, list_len(c, na(c, value)));
     }
+    let mut r: i64 = -1;
     if nb(c, n) == 0 {
-        let r = ng_range(c, value);
-        if r >= 0 {
-            ng_fact_set(c, NG_SMAX, slot, r);
-        }
+        r = ng_range(c, value);
+    } else if ng_ml_const(c, value) >= 0 {
+        r = ng_mut_range(c, n);
+    }
+    if r >= 0 {
+        ng_fact_set(c, NG_SMAX, slot, r);
     }
     return 0;
 }
@@ -1329,11 +2015,11 @@ fn ng_forward_first(c: i64, f: i64, depth: i64) -> i64 {
         i = i + 1;
     }
     let g = na(c, call);
-    let t = name_text(c, g);
-    if (count == 2 && text_eq(t, "track_i64_collection_get"))
-        || (count == 3 && text_eq(t, "track_i64_collection_set"))
-        || (count == 1 && text_eq(t, "track_i64_collection_len"))
-        || (count == 2 && text_eq(t, "track_i64_collection_push")) {
+    let tag = ng_tag(c, g);
+    if (count == 2 && tag == NGT_COLL_GET)
+        || (count == 3 && tag == NGT_COLL_SET)
+        || (count == 1 && tag == NGT_COLL_LEN)
+        || (count == 2 && tag == NGT_COLL_PUSH) {
         return g;
     }
     if is_qualified(c, g) || ni(c, g, NI_FN) < 0 {
@@ -1349,6 +2035,8 @@ fn ng_inline_begin(c: i64, f: i64, args: i64) -> i64 {
     if e < 0 || ng(c, NG_INLDEPTH) >= 4 {
         return -1;
     }
+    // a body inlined for something else is not the flagged call
+    ng_set(c, NG_DISCARD, 0);
     let params = nc(c, f);
     let count = list_len(c, args);
     if count * 2 != list_len(c, params) || !ng_vars_unbound(c, ng_free_vars(c, e, f, NG_FREEV, -1)) {
@@ -1437,6 +2125,8 @@ fn ng_call_target(c: i64, n: i64) -> i64 {
 
 // Size of statement or expression `n` for whole-body inlining (over any
 // budget for kinds it does not handle); names it declares go on `names`.
+// Past NG_INLINE_BUDGET the walk stops, so such a size is only a lower
+// bound (ng_body_names only compares against the budget).
 fn ng_node_size(c: i64, n: i64, names: i64) -> i64 {
     if n < 0 {
         return 0;
@@ -1474,6 +2164,9 @@ fn ng_node_size(c: i64, n: i64, names: i64) -> i64 {
         let mut j: i64 = 1;
         while j < list_len(c, fields) {
             size = size + ng_node_size(c, list_at(c, fields, j), names);
+            if size > NG_INLINE_BUDGET {
+                return size; // past the budget: ng_body_names discards it anyway
+            }
             j = j + 2;
         }
         return size;
@@ -1495,6 +2188,9 @@ fn ng_list_size(c: i64, l: i64, names: i64) -> i64 {
     let mut i: i64 = 0;
     while i < list_len(c, l) {
         total = total + ng_node_size(c, list_at(c, l, i), names);
+        if total > NG_INLINE_BUDGET {
+            return total; // past the budget: ng_body_names discards it anyway
+        }
         i = i + 1;
     }
     return total;
@@ -1951,23 +2647,23 @@ fn ng_amode_op(c: i64, pre: i64, opc: i64, reg: i64) -> i64 {
 // load64/load8/store64/store8 with folded displacements.
 fn ng_mem_builtin(c: i64, name: i64, args: i64) -> bool {
     let b = ncode(c);
-    let mut text = name;
+    let mut tag = ng_tag(c, name);
     let mut nargs = list_len(c, args);
-    if nargs == 3 && text_eq(text, "memset") && nk(c, list_at(c, args, 2)) == K_INT && na(c, list_at(c, args, 2)) == 1 {
+    if nargs == 3 && tag == NGT_MEMSET && nk(c, list_at(c, args, 2)) == K_INT && na(c, list_at(c, args, 2)) == 1 {
         // one byte: a byte store, without rep stosb's registers and frame
-        text = "store8";
+        tag = NGT_STORE8;
         nargs = 2;
     }
     if nargs >= 1 && ng_pure_addr(c, list_at(c, args, 0)) {
-        if nargs == 1 && text_eq(text, "load64") {
+        if nargs == 1 && tag == NGT_LOAD64 {
             ng_amode_op(c, 0, 139, 0);
             return true;
         }
-        if nargs == 1 && text_eq(text, "load8") {
+        if nargs == 1 && tag == NGT_LOAD8 {
             ng_amode_op(c, 15, 182, 0);
             return true;
         }
-        if nargs == 2 && (text_eq(text, "store64") || text_eq(text, "store8")) {
+        if nargs == 2 && (tag == NGT_STORE64 || tag == NGT_STORE8) {
             let v = list_at(c, args, 1);
             let vk = ng_opnd(c, v);
             let vv = ng(c, NG_OPV);
@@ -1979,7 +2675,7 @@ fn ng_mem_builtin(c: i64, name: i64, args: i64) -> bool {
             }
             // the value may have clobbered the scratch; re-derive the address
             ng_pure_addr(c, list_at(c, args, 0));
-            if text_eq(text, "store64") {
+            if tag == NGT_STORE64 {
                 ng_amode_op(c, 0, 137, 1);
             } else {
                 ng_amode_op(c, 0, 136, 1);
@@ -1988,19 +2684,19 @@ fn ng_mem_builtin(c: i64, name: i64, args: i64) -> bool {
             return true;
         }
     }
-    if text_eq(text, "load64") || text_eq(text, "load8") {
+    if tag == NGT_LOAD64 || tag == NGT_LOAD8 {
         if nargs != 1 {
             return false;
         }
         let d = ng_addr(c, list_at(c, args, 0));
-        if text_eq(text, "load64") {
+        if tag == NGT_LOAD64 {
             x_rm(b, 139, 0, 0, d);
         } else {
             x_rm2(b, 182, 0, 0, d);
         }
         return true;
     }
-    if !(text_eq(text, "store64") || text_eq(text, "store8")) || nargs != 2 {
+    if !(tag == NGT_STORE64 || tag == NGT_STORE8) || nargs != 2 {
         return false;
     }
     let v = list_at(c, args, 1);
@@ -2017,7 +2713,7 @@ fn ng_mem_builtin(c: i64, name: i64, args: i64) -> bool {
         x_mov_rcx_rax(b);
         x_pop_rax(b);
     }
-    if text_eq(text, "store64") {
+    if tag == NGT_STORE64 {
         x_rm(b, 137, 1, 0, d);
     } else {
         x_byte(b, 136);              // mov byte [rax + d], cl
@@ -2047,9 +2743,9 @@ fn ng_store_rcx(c: i64, size: i64, d: i64) -> i64 {
 
 // String-builder appends with the capacity check inline; the runtime
 // function runs only when the buffer must grow (or the builder is null).
-fn ng_sb_prim(c: i64, text: i64, args: i64, count: i64) -> bool {
+fn ng_sb_prim(c: i64, tag: i64, args: i64, count: i64) -> bool {
     let b = ncode(c);
-    if count == 2 && text_eq(text, "track_sb_push_byte") {
+    if count == 2 && tag == NGT_SB_PUSH_BYTE {
         ng_gen2(c, list_at(c, args, 0), list_at(c, args, 1));
         let slow = vnew();
         x_test_rax(b);
@@ -2074,7 +2770,7 @@ fn ng_sb_prim(c: i64, text: i64, args: i64, count: i64) -> bool {
         x_patch_here(b, done);
         return true;
     }
-    if count == 2 && text_eq(text, "track_sb_push") && nk(c, list_at(c, args, 1)) == K_STR {
+    if count == 2 && tag == NGT_SB_PUSH && nk(c, list_at(c, args, 1)) == K_STR {
         let lit = na(c, list_at(c, args, 1));
         let bytes = text_bytes(lit);
         let n = vlen(bytes);
@@ -2131,25 +2827,25 @@ fn ng_sb_prim(c: i64, text: i64, args: i64, count: i64) -> bool {
     return false;
 }
 
-fn ng_prim(c: i64, text: i64, args: i64, count: i64) -> bool {
-    // every name below starts with `t`, `a`, `s` or `m`
-    let first = str_char_at(text, 0);
-    if first != 116 && first != 97 && first != 115 && first != 109 {
+fn ng_prim(c: i64, name: i64, args: i64, count: i64) -> bool {
+    // only the runtime/builtin names below have a tag
+    let tag = ng_tag(c, name);
+    if tag == 0 {
         return false;
     }
-    if count == 3 && text_eq(text, "memset") {
+    if count == 3 && tag == NGT_MEMSET {
         // rt memset of one constant byte: a byte store (ng_mem_builtin)
         let n = list_at(c, args, 2);
-        return nk(c, n) == K_INT && na(c, n) == 1 && ng_mem_builtin(c, text, args);
+        return nk(c, n) == K_INT && na(c, n) == 1 && ng_mem_builtin(c, name, args);
     }
     let b = ncode(c);
-    if ng_sb_prim(c, text, args, count) {
+    if ng_sb_prim(c, tag, args, count) {
         return true;
     }
-    if count == 2 && text_eq(text, "track_i64_collection_get") {
+    if count == 2 && tag == NGT_COLL_GET {
         let h = ng_coll_hoisted(c, list_at(c, args, 0));
         if h >= 0 {
-            return ng_coll_fast(c, h, list_at(c, args, 1), -1);
+            return ng_coll_fast(c, h, list_at(c, args, 1), -1, false);
         }
         let z = vnew();
         let ik = ng_opnd(c, list_at(c, args, 1));
@@ -2174,10 +2870,12 @@ fn ng_prim(c: i64, text: i64, args: i64, count: i64) -> bool {
         x_rmx(b, 0, 139, 0, 0, 1, 3, 0); // mov rax, [rax + rcx*8]
         return ng_cold_back(c, z, 0, -1, x_here(b)) >= 0;
     }
-    if count == 3 && text_eq(text, "track_i64_collection_set") {
+    if count == 3 && tag == NGT_COLL_SET {
+        let disc = ng(c, NG_DISCARD) == 1;
+        ng_set(c, NG_DISCARD, 0);
         let h = ng_coll_hoisted(c, list_at(c, args, 0));
         if h >= 0 {
-            return ng_coll_fast(c, h, list_at(c, args, 1), list_at(c, args, 2));
+            return ng_coll_fast(c, h, list_at(c, args, 1), list_at(c, args, 2), disc);
         }
         let v = list_at(c, args, 2);
         let vk = ng_opnd(c, v);
@@ -2202,18 +2900,20 @@ fn ng_prim(c: i64, text: i64, args: i64, count: i64) -> bool {
         vpush(z, x_jcc(b, 3));
         x_rm(b, 139, 0, 0, 0);
         x_rmx(b, 0, 137, 2, 0, 1, 3, 0); // mov [rax + rcx*8], rdx
-        x_mov_ri(b, 0, 1);
+        if !disc {
+            x_mov_ri(b, 0, 1);
+        }
         return ng_cold_back(c, z, 0, -1, x_here(b)) >= 0;
     }
-    if count == 1 && text_eq(text, "track_i64_collection_len") && ng_coll_hoisted(c, list_at(c, args, 0)) >= 0 {
+    if count == 1 && tag == NGT_COLL_LEN && ng_coll_hoisted(c, list_at(c, args, 0)) >= 0 {
         let h = ng_coll_hoisted(c, list_at(c, args, 0));
         return ng_load_to(c, vget(ng(c, NG_CHOIST), h + 2), 0) >= 0;
     }
-    if count == 1 && (text_eq(text, "track_i64_collection_len") || text_eq(text, "array_len")) {
+    if count == 1 && (tag == NGT_COLL_LEN || tag == NGT_ARRAY_LEN) {
         ng_gen(c, list_at(c, args, 0));
         x_test_rax(b);
         let z = x_jcc(b, 4);             // null: rax is already 0
-        if text_eq(text, "array_len") {
+        if tag == NGT_ARRAY_LEN {
             x_rm(b, 139, 0, 0, 0);
         } else {
             x_rm(b, 139, 0, 0, 8);
@@ -2221,7 +2921,7 @@ fn ng_prim(c: i64, text: i64, args: i64, count: i64) -> bool {
         x_patch_here(b, z);
         return true;
     }
-    if count == 2 && text_eq(text, "track_i64_collection_push") {
+    if count == 2 && tag == NGT_COLL_PUSH {
         ng_gen2(c, list_at(c, args, 0), list_at(c, args, 1));
         let slow = vnew();
         x_test_rax(b);
@@ -2239,7 +2939,13 @@ fn ng_prim(c: i64, text: i64, args: i64, count: i64) -> bool {
         ng_set(c, NG_VOLX, 1);
         return ng_cold_back(c, slow, intern(c, "track_i64_collection_push"), 2, x_here(b)) >= 0;
     }
-    if count == 2 && text_eq(text, "str_char_at") {
+    if count == 1 && tag == NGT_STRLEN && ng(c, NG_DEPTH) > 0 {
+        // in a loop the call costs more than the code does
+        ng_gen(c, list_at(c, args, 0));
+        ng_strlen_rax(b);
+        return true;
+    }
+    if count == 2 && tag == NGT_CHAR_AT {
         return ng_charat(c, list_at(c, args, 0), list_at(c, args, 1));
     }
     return false;
@@ -2431,10 +3137,8 @@ fn ng_charat_len(c: i64, ks: i64, len: i64, ix: i64) -> bool {
         }
         x_rmx(b, 15, 182, 0, rs, ri, 0, 0);     // movzx rax, byte [s + i]
     }
-    let done = x_jmp(b);
-    ng_patch_all(c, zero);
-    x_mov_ri(b, 0, 0);
-    x_patch_here(b, done);
+    // out of range: rax = 0 from a cold stub, so the hit falls through
+    ng_cold_back(c, zero, 0, -1, x_here(b));
     return true;
 }
 
@@ -2481,12 +3185,12 @@ fn ng_pure(c: i64, n: i64, depth: i64) -> bool {
         if !ng_pure_list(c, nb(c, n), depth) {
             return false;
         }
-        let t = name_text(c, na(c, n));
-        if text_eq(t, "str_char_at") || text_eq(t, "str_len") {
+        let tag = ng_tag(c, na(c, n));
+        if tag == NGT_CHAR_AT || tag == NGT_STRLEN {
             return true;
         }
-        if ng(c, NG_PUREC) == 1 && (text_eq(t, "track_i64_collection_get")
-            || text_eq(t, "track_i64_collection_set") || text_eq(t, "track_i64_collection_len")) {
+        if ng(c, NG_PUREC) == 1 && (tag == NGT_COLL_GET
+            || tag == NGT_COLL_SET || tag == NGT_COLL_LEN) {
             return true;
         }
         let f = ng_call_target(c, n);
@@ -2517,7 +3221,7 @@ fn ng_charat_strs(c: i64, n: i64, out: i64) -> i64 {
     let k = nk(c, n);
     if k == K_CALL {
         let args = nb(c, n);
-        if text_eq(name_text(c, na(c, n)), "str_char_at") && list_len(c, args) == 2 {
+        if ng_tag(c, na(c, n)) == NGT_CHAR_AT && list_len(c, args) == 2 {
             let a = list_at(c, args, 0);
             if nk(c, a) == K_VAR {
                 let ks = ni(c, na(c, a), NI_CVAR);
@@ -2573,27 +3277,134 @@ fn ng_charat_strs_list(c: i64, l: i64, out: i64) -> i64 {
     return 0;
 }
 
-// Before a store-free while loop: the length of each local string it
-// indexes with str_char_at (and never reassigns) goes in a fresh slot, so
-// those calls become a bounds test and a load. Returns the number of
-// NG_STRLEN entries pushed.
-fn ng_hoist_strlen(c: i64, n: i64) -> i64 {
-    let body = nb(c, n);
-    if !ng_pure(c, na(c, n), 2) || !ng_pure_list(c, body, 2) {
+// `st` is `let n = str_len(s)`, `n` immutable and `s` a local.
+fn ng_is_len_let(c: i64, st: i64) -> bool {
+    if nk(c, st) != K_LET || nb(c, st) != 0 {
+        return false;
+    }
+    let v = nd(c, st);
+    if nk(c, v) != K_CALL || ng_tag(c, na(c, v)) != NGT_STRLEN || list_len(c, nb(c, v)) != 1 {
+        return false;
+    }
+    let s = list_at(c, nb(c, v), 0);
+    return nk(c, s) == K_VAR && na(c, s) != na(c, st);
+}
+
+// Evaluating `e` writes no memory and assigns no local: names, literals,
+// operators, str_len and str_char_at. Deliberately narrower than `ng_pure`,
+// whose calls and `if` values can hide an assignment.
+fn ng_quiet(c: i64, e: i64) -> bool {
+    let k = nk(c, e);
+    if k == K_INT || k == K_BOOL || k == K_STR || k == K_VAR {
+        return true;
+    }
+    if k == K_BIN {
+        return ng_quiet(c, nb(c, e)) && ng_quiet(c, nc(c, e));
+    }
+    if k == K_UN {
+        return ng_quiet(c, nb(c, e));
+    }
+    if k != K_CALL {
+        return false;
+    }
+    let tag = ng_tag(c, na(c, e));
+    if tag != NGT_STRLEN && tag != NGT_CHAR_AT {
+        return false;
+    }
+    let mut i: i64 = 0;
+    while i < list_len(c, nb(c, e)) {
+        if !ng_quiet(c, list_at(c, nb(c, e), i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Before the `while` at `body[at]`: the `let n = str_len(s)` statements of
+// the same list whose `n` still is the length of `s` there, for
+// `ng_hoist_strlen`. Only `let`s and assignments of quiet values may come
+// between, none writing `s` or `n`.
+fn ng_len_hints(c: i64, body: i64, at: i64) -> i64 {
+    let mut first: i64 = 0;
+    while first < at && !ng_is_len_let(c, list_at(c, body, first)) {
+        first = first + 1;
+    }
+    if first >= at {
         return 0;
     }
+    let hint = vnew();
+    let written = vnew();
+    let mut j: i64 = at - 1;
+    let mut quiet = true;
+    while quiet && j >= first {
+        let st = list_at(c, body, j);
+        let k = nk(c, st);
+        if ng_is_len_let(c, st) {
+            let s = na(c, list_at(c, nb(c, nd(c, st)), 0));
+            let mut ok = true;
+            let mut q: i64 = 0;
+            while q < vlen(written) {
+                if vget(written, q) == s || vget(written, q) == na(c, st) {
+                    ok = false;
+                }
+                q = q + 1;
+            }
+            let ks = ni(c, s, NI_CVAR);
+            let kn = ni(c, na(c, st), NI_CVAR);
+            if ok && ks >= 0 && kn >= 0 {
+                vpush(hint, ks);
+                vpush(hint, kn);
+            }
+        }
+        if k == K_LET {
+            quiet = ng_quiet(c, nd(c, st));
+            vpush(written, na(c, st));
+        } else if k == K_ASSIGN && nk(c, na(c, st)) == K_VAR {
+            quiet = ng_quiet(c, nb(c, st));
+            vpush(written, na(c, na(c, st)));
+        } else {
+            quiet = false;
+        }
+        j = j - 1;
+    }
+    return ng_set(c, NG_LENHINT, hint);
+}
+
+// The loop (`scanned`: ng_scan_node of its condition and body) assigns or
+// rebinds a name that here means slot `ks`, so `ks` is not hoisted.
+fn ng_loop_writes(c: i64, scanned: i64, ks: i64) -> bool {
+    let mut i: i64 = 0;
+    while i < vlen(scanned) {
+        let mut name = vget(scanned, i);
+        if name < 0 {
+            name = -1 - name;
+        }
+        if ni(c, name, NI_CVAR) == ks {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ng_hoist_strlen(c: i64, n: i64) -> i64 {
+    let hint = ng(c, NG_LENHINT);
+    ng_set(c, NG_LENHINT, 0);
+    let body = nb(c, n);
     let strs = vnew();
     ng_charat_strs(c, na(c, n), strs);
     ng_charat_strs_list(c, body, strs);
     if vlen(strs) == 0 {
+        return 0; // no str_char_at: the purity walks have nothing to allow
+    }
+    if !ng_pure(c, na(c, n), 2) || !ng_pure_list(c, body, 2) {
         return 0;
     }
     let assigned = vnew();
-    if !ng_scan_assigns(c, body, assigned) {
+    if !ng_scan_node(c, na(c, n), assigned) || !ng_scan_assigns(c, body, assigned) {
         return 0;
     }
-    let declared = vnew();
-    ng_let_names(c, body, declared);
     let b = ncode(c);
     let v = ng(c, NG_STRLEN);
     let mut pushed: i64 = 0;
@@ -2608,24 +3419,23 @@ fn ng_hoist_strlen(c: i64, n: i64) -> i64 {
             }
             j = j + 2;
         }
-        let mut q: i64 = 0;
-        while q < vlen(assigned) {
-            if ni(c, vget(assigned, q), NI_CVAR) == ks {
-                ok = false;
-            }
-            q = q + 1;
-        }
-        let mut d: i64 = 0;
-        while d < vlen(declared) {
-            if ni(c, vget(declared, d), NI_CVAR) == ks {
-                ok = false; // a name the loop rebinds: not this binding
-            }
-            d = d + 1;
+        if ng_loop_writes(c, assigned, ks) {
+            ok = false;
         }
         if ok {
-            ng_load_to(c, ks, 0);
-            ng_strlen_rax(b);
-            let len = ng_temp(c);
+            let mut len: i64 = -1;
+            let mut h: i64 = 0;
+            while hint != 0 && h < vlen(hint) {
+                if vget(hint, h) == ks {
+                    len = vget(hint, h + 1); // `let n = str_len(s)`: n holds it
+                }
+                h = h + 2;
+            }
+            if len < 0 {
+                ng_load_to(c, ks, 0);
+                ng_strlen_rax(b);
+                len = ng_temp(c);
+            }
             vpush(v, ks);
             vpush(v, len);
             pushed = pushed + 1;
@@ -2643,9 +3453,9 @@ fn ng_coll_handles(c: i64, n: i64, out: i64) -> i64 {
     let k = nk(c, n);
     if k == K_CALL {
         let args = nb(c, n);
-        let t = name_text(c, na(c, n));
-        if list_len(c, args) >= 1 && (text_eq(t, "track_i64_collection_get")
-            || text_eq(t, "track_i64_collection_set") || text_eq(t, "track_i64_collection_len")) {
+        let tag = ng_tag(c, na(c, n));
+        if list_len(c, args) >= 1 && (tag == NGT_COLL_GET
+            || tag == NGT_COLL_SET || tag == NGT_COLL_LEN) {
             let a = list_at(c, args, 0);
             if nk(c, a) == K_VAR {
                 let ks = ni(c, na(c, a), NI_CVAR);
@@ -2707,24 +3517,22 @@ fn ng_coll_handles_list(c: i64, l: i64, out: i64) -> i64 {
 // that could is rejected. Returns the number of NG_CHOIST entries pushed.
 fn ng_hoist_coll(c: i64, n: i64) -> i64 {
     let body = nb(c, n);
+    let hs = vnew();
+    ng_coll_handles(c, na(c, n), hs);
+    ng_coll_handles_list(c, body, hs);
+    if vlen(hs) == 0 {
+        return 0; // no handle to hoist: the purity walks have nothing to allow
+    }
     ng_set(c, NG_PUREC, 1);
     let pure = ng_pure(c, na(c, n), 2) && ng_pure_list(c, body, 2);
     ng_set(c, NG_PUREC, 0);
     if !pure {
         return 0;
     }
-    let hs = vnew();
-    ng_coll_handles(c, na(c, n), hs);
-    ng_coll_handles_list(c, body, hs);
-    if vlen(hs) == 0 {
-        return 0;
-    }
     let assigned = vnew();
-    if !ng_scan_assigns(c, body, assigned) {
+    if !ng_scan_node(c, na(c, n), assigned) || !ng_scan_assigns(c, body, assigned) {
         return 0;
     }
-    let declared = vnew();
-    ng_let_names(c, body, declared);
     let b = ncode(c);
     let v = ng(c, NG_CHOIST);
     let mut pushed: i64 = 0;
@@ -2739,19 +3547,8 @@ fn ng_hoist_coll(c: i64, n: i64) -> i64 {
             }
             j = j + 3;
         }
-        let mut q: i64 = 0;
-        while q < vlen(assigned) {
-            if ni(c, vget(assigned, q), NI_CVAR) == ks {
-                ok = false;
-            }
-            q = q + 1;
-        }
-        let mut d: i64 = 0;
-        while d < vlen(declared) {
-            if ni(c, vget(declared, d), NI_CVAR) == ks {
-                ok = false;
-            }
-            d = d + 1;
+        if ng_loop_writes(c, assigned, ks) {
+            ok = false;
         }
         if ok {
             ng_load_to(c, ks, 0);
@@ -2797,8 +3594,10 @@ fn ng_coll_hoisted(c: i64, hn: i64) -> i64 {
 
 // collection get/set through hoisted data/length slots. Index in a
 // register (its own, or rcx), value (set) in rdx; out of range (a cold
-// stub) gives 0 and stores nothing, as the runtime does.
-fn ng_coll_fast(c: i64, h: i64, ix: i64, val: i64) -> bool {
+// stub) gives 0 and stores nothing, as the runtime does. A set whose value
+// nothing reads (`disc`) leaves rax alone and stores a constant straight
+// from the instruction, one move shorter.
+fn ng_coll_fast(c: i64, h: i64, ix: i64, val: i64, disc: bool) -> bool {
     let b = ncode(c);
     let v = ng(c, NG_CHOIST);
     let kd = vget(v, h + 1);
@@ -2806,6 +3605,8 @@ fn ng_coll_fast(c: i64, h: i64, ix: i64, val: i64) -> bool {
     let ik = ng_opnd(c, ix);
     let iv = ng(c, NG_OPV);
     let mut ri: i64 = 1;
+    let mut kv: i64 = 0;       // set of a constant: the value fits imm32
+    let mut kc: i64 = 0;
     if val >= 0 {
         let vk = ng_opnd(c, val);
         let vv = ng(c, NG_OPV);
@@ -2818,7 +3619,12 @@ fn ng_coll_fast(c: i64, h: i64, ix: i64, val: i64) -> bool {
                 ng_gen(c, ix);
                 x_mov_rr(b, 1, 0);
             }
-            ng_opnd_to(c, vk, vv, 2);
+            if vk == 1 {
+                kv = 1;
+                kc = vv;
+            } else {
+                ng_opnd_to(c, vk, vv, 2);
+            }
         } else if ik > 0 {
             ng_gen(c, val);
             x_mov_rr(b, 2, 0);
@@ -2855,8 +3661,15 @@ fn ng_coll_fast(c: i64, h: i64, ix: i64, val: i64) -> bool {
             x_rm(b, 139, 0, 5, ng_disp(c, kd));
             dr = 0;
         }
-        x_rmx(b, 0, 137, 2, dr, ri, 3, 0);       // mov [data + i*8], rdx
-        x_mov_ri(b, 0, 1);
+        if kv == 1 {
+            x_rmx(b, 0, 199, 0, dr, ri, 3, 0);   // mov qword [data + i*8], imm32
+            x_u32(b, kc);
+        } else {
+            x_rmx(b, 0, 137, 2, dr, ri, 3, 0);   // mov [data + i*8], rdx
+        }
+        if !disc {
+            x_mov_ri(b, 0, 1);
+        }
     } else {
         if dr < 0 {
             x_rm(b, 139, 2, 5, ng_disp(c, kd));
@@ -2867,25 +3680,6 @@ fn ng_coll_fast(c: i64, h: i64, ix: i64, val: i64) -> bool {
     let z = vnew();
     vpush(z, out);
     return ng_cold_back(c, z, 0, -1, x_here(b)) >= 0;
-}
-
-// Names declared by `let` anywhere in statement list `l`.
-fn ng_let_names(c: i64, l: i64, out: i64) -> i64 {
-    let mut i: i64 = 0;
-    while i < list_len(c, l) {
-        let n = list_at(c, l, i);
-        let k = nk(c, n);
-        if k == K_LET {
-            vpush(out, na(c, n));
-        } else if k == K_IF {
-            ng_let_names(c, nb(c, n), out);
-            ng_let_names(c, nc(c, n), out);
-        } else if k == K_WHILE {
-            ng_let_names(c, nb(c, n), out);
-        }
-        i = i + 1;
-    }
-    return 0;
 }
 
 // rax = strlen(rax) (0 for null), SSE2 over aligned 16-byte windows;
@@ -3160,14 +3954,14 @@ fn ng_get_regs(c: i64, n: i64) -> bool {
         return false;
     }
     let f = ng_call_target(c, n);
-    if f < 0 || nk(c, f) != K_FN || life_ret_slot_fn(c, f) || life_temp_of(c, n) >= 0 {
+    if f < 0 || nk(c, f) != K_FN || life_ret_slot_fn(c, f) || ng_temp_of(c, n) >= 0 {
         return false;
     }
     let mut g = ng_forward(c, f, 0);
     if g < 0 {
         g = na(c, f);
     }
-    if g < 0 || !text_eq(name_text(c, g), "track_i64_collection_get") {
+    if g < 0 || ng_tag(c, g) != NGT_COLL_GET {
         return false;
     }
     let h = list_at(c, args, 0);
@@ -3298,6 +4092,63 @@ fn ng_cmp(c: i64, n: i64) -> i64 {
     return x_cc(op);
 }
 
+// `x >= lo && x <= hi` or `x < lo || x > hi` on a local x with constants
+// 0 <= lo <= hi < 2^31: x lies in [lo, hi] exactly when x - lo <= hi - lo
+// unsigned, so one compare and one jump do. Both sides only read x. False
+// if `n` (an `&&` or `||`) has another shape.
+fn ng_branch_range(c: i64, n: i64, sense: bool, list: i64) -> bool {
+    let inside = na(c, n) == OP_AND;
+    let l = nb(c, n);
+    let r = nc(c, n);
+    if nk(c, l) != K_BIN || nk(c, r) != K_BIN {
+        return false;
+    }
+    if inside {
+        if na(c, l) != OP_GTE || na(c, r) != OP_LTE {
+            return false;
+        }
+    } else if na(c, l) != OP_LT || na(c, r) != OP_GT {
+        return false;
+    }
+    let x = nb(c, l);
+    let y = nb(c, r);
+    if nk(c, x) != K_VAR || nk(c, y) != K_VAR || na(c, x) != na(c, y) {
+        return false;
+    }
+    let k = ni(c, na(c, x), NI_CVAR);
+    if k < 0 {
+        return false;
+    }
+    let lo = ng_const_val(c, nc(c, l));
+    let hi = ng_const_val(c, nc(c, r));
+    if lo < 0 || hi < lo || hi > 2147483647 {
+        return false;
+    }
+    let b = ncode(c);
+    // the first pass weighs x twice, as the two compares did: ng_reg here,
+    // then ng_load (no register is assigned yet)
+    let reg = ng_reg(c, k);
+    if reg >= 0 && lo == 0 {
+        x_ri(b, 7, reg, hi);            // cmp x, hi
+    } else {
+        if reg >= 0 {
+            x_rm(b, 141, 0, reg, 0 - lo); // lea rax, [x - lo]
+        } else {
+            ng_load(c, k);
+            if lo != 0 {
+                x_ri(b, 5, 0, lo);      // sub rax, lo
+            }
+        }
+        x_ri(b, 7, 0, hi - lo);         // cmp rax, hi - lo
+    }
+    let mut cc: i64 = 7;                // ja: outside
+    if inside == sense {
+        cc = 6;                         // jbe: inside
+    }
+    vpush(list, x_jcc(b, cc));
+    return true;
+}
+
 // Emit jumps taken when the truth of `n` equals `sense`; their rel32
 // positions are appended to `list`.
 fn ng_branch(c: i64, n: i64, sense: bool, list: i64) -> i64 {
@@ -3306,6 +4157,9 @@ fn ng_branch(c: i64, n: i64, sense: bool, list: i64) -> i64 {
     if k == K_BIN {
         let op = na(c, n);
         if op == OP_AND || op == OP_OR {
+            if ng_branch_range(c, n, sense, list) {
+                return 0;
+            }
             if (op == OP_AND) != sense {
                 // AND false / OR true: either side decides
                 ng_branch(c, nb(c, n), sense, list);
@@ -3354,14 +4208,28 @@ fn ng_branch(c: i64, n: i64, sense: bool, list: i64) -> i64 {
 
 // rax = rax / d or rax % d (truncating, d >= 2 a 32-bit constant) without
 // idiv: shifts for powers of two, else a Granlund-Montgomery multiply.
-fn ng_divmod_const(c: i64, op: i64, d: i64) -> i64 {
-    return ng_divmod_const_at(c, op, d, false);
+// A dividend known to lie in [0, hi] (hi -1: unknown) takes the shorter
+// unsigned forms.
+fn ng_divmod_const(c: i64, op: i64, d: i64, hi: i64) -> i64 {
+    return ng_divmod_const_at(c, op, d, false, hi);
 }
 
 // ... with the dividend in rcx instead of rax when `in_rcx`.
-fn ng_divmod_const_at(c: i64, op: i64, d: i64, in_rcx: bool) -> i64 {
+fn ng_divmod_const_at(c: i64, op: i64, d: i64, in_rcx: bool, hi: i64) -> i64 {
     let b = ncode(c);
     let k = ng_log2(d);
+    if hi >= 0 && k > 0 {
+        if in_rcx {
+            x_mov_rr(b, 0, 1);
+        }
+        if op == OP_DIV {
+            return x_shift_ri(b, 5, 0, k);  // shr rax, k
+        }
+        return x_ri(b, 4, 0, d - 1);        // and rax, d - 1
+    }
+    if hi >= 0 && op == OP_MOD && ng_urem(c, d, in_rcx, hi) {
+        return 0;
+    }
     if in_rcx && k > 0 {
         x_mov_rr(b, 0, 1);
     }
@@ -3425,6 +4293,46 @@ fn ng_divmod_const_at(c: i64, op: i64, d: i64, in_rcx: bool) -> i64 {
     return x_rr(b, 41, 0, 2);           // rax = n - q * d
 }
 
+// rax = x % d for x in [0, hi], x in rax (rcx when `in_rcx`), d >= 3 not a
+// power of two: Lemire's direct remainder. With m = floor(2^64 / d) + 1
+// and e = m * d - 2^64 (0 < e < d), x = q * d + r gives
+// (m * x mod 2^64) * d = r * 2^64 + e * x, so the high word of that is r
+// whenever e * x < 2^64. False (nothing emitted) when hi is too large.
+fn ng_urem(c: i64, d: i64, in_rcx: bool, hi: i64) -> bool {
+    let top = 9223372036854775807;
+    // 2^64 = q * d + r, doubled from 2^63 = top + 1
+    let mut q = top / d;
+    let mut r = top % d + 1;
+    if r == d {
+        q = q + 1;
+        r = 0;
+    }
+    q = q * 2;
+    r = r * 2;
+    if r >= d {
+        r = r - d;
+        q = q + 1;
+    }
+    let e = d - r;
+    if e != 1 && hi > (top / e) * 2 {
+        return false;
+    }
+    let b = ncode(c);
+    if in_rcx {
+        x_mov_ri(b, 0, q + 1);
+        x_bytes2(b, 72, 15);
+        x_bytes2(b, 175, 193);      // imul rax, rcx
+    } else {
+        x_mov_ri(b, 2, q + 1);
+        x_bytes2(b, 72, 15);
+        x_bytes2(b, 175, 194);      // imul rax, rdx
+    }
+    x_mov_ri(b, 2, d);
+    x_bytes3(b, 72, 247, 226);      // mul rdx: rdx = high(low * d)
+    x_mov_rr(b, 0, 2);
+    return true;
+}
+
 fn x_inv_cc(cc: i64) -> i64 {
     if (cc & 1) == 1 {
         return cc - 1;
@@ -3466,11 +4374,12 @@ fn ng_binop(c: i64, n: i64) -> i64 {
         return ng_op_apply(c, op, 0, rk, rv);
     }
     if (op == OP_DIV || op == OP_MOD) && rk == 1 && rv >= 2 {
+        let hi = ng_range(c, l);
         if nk(c, l) == K_BIN && na(c, l) == OP_ADD && (ng_mulc_add(c, nb(c, l), nc(c, l), true, true) || ng_mulc_add(c, nc(c, l), nb(c, l), true, true)) {
-            return ng_divmod_const_at(c, op, rv, true);
+            return ng_divmod_const_at(c, op, rv, true, hi);
         }
         ng_gen(c, l);
-        return ng_divmod_const(c, op, rv);
+        return ng_divmod_const(c, op, rv, hi);
     }
     let lk = ng_opnd(c, l);
     let lv = ng(c, NG_OPV);
@@ -3783,26 +4692,26 @@ fn ng_var(c: i64, n: i64) -> i64 {
     return x_mov_rax_imm(b, 0);
 }
 
-fn ng_builtin(c: i64, text: i64) -> i64 {
-    if text_eq(text, "syscall6") { return 7; }
-    if text_eq(text, "memset") { return 3; }
+fn ng_builtin(tag: i64) -> i64 {
+    if tag == NGT_SYSCALL6 { return 7; }
+    if tag == NGT_MEMSET { return 3; }
     // libc system call wrappers (elf.trk), lowered to `syscall`
-    if text_eq(text, "write") { return 3; }
-    if text_eq(text, "open64") { return 3; }
-    if text_eq(text, "fchmod") { return 2; }
-    if text_eq(text, "close") { return 1; }
-    if text_eq(text, "load64") { return 1; }
-    if text_eq(text, "load8") { return 1; }
-    if text_eq(text, "store64") { return 2; }
-    if text_eq(text, "store8") { return 2; }
+    if tag == NGT_WRITE { return 3; }
+    if tag == NGT_OPEN64 { return 3; }
+    if tag == NGT_FCHMOD { return 2; }
+    if tag == NGT_CLOSE { return 1; }
+    if tag == NGT_LOAD64 { return 1; }
+    if tag == NGT_LOAD8 { return 1; }
+    if tag == NGT_STORE64 { return 2; }
+    if tag == NGT_STORE8 { return 2; }
     return -1;
 }
 
-fn ng_libc_syscall(text: i64) -> i64 {
-    if text_eq(text, "write") { return 1; }
-    if text_eq(text, "open64") { return 2; }
-    if text_eq(text, "close") { return 3; }
-    if text_eq(text, "fchmod") { return 91; }
+fn ng_libc_syscall(tag: i64) -> i64 {
+    if tag == NGT_WRITE { return 1; }
+    if tag == NGT_OPEN64 { return 2; }
+    if tag == NGT_CLOSE { return 3; }
+    if tag == NGT_FCHMOD { return 91; }
     return -1;
 }
 
@@ -3862,7 +4771,7 @@ fn ng_call(c: i64, n: i64, args: i64) -> i64 {
     while vlen(temps) > 0 && vget(temps, vlen(temps) - 3) == -1 {
         vtrunc(temps, vlen(temps) - 3);
     }
-    let consumer = life_temp_of(c, n);
+    let consumer = ng_temp_of(c, n);
     if consumer == n {
         ng_free_temp(c, ng_temp_code(c, n));
         return x_mov_rax_imm(b, 0);
@@ -3893,7 +4802,7 @@ fn ng_free_temp(c: i64, code: i64) -> i64 {
 // Heap cell in rax of literal `n`: kept in a slot for its consumer when
 // the plan makes it a temporary (card L13c). rax is unchanged.
 fn ng_temp_cell(c: i64, n: i64) -> i64 {
-    let consumer = life_temp_of(c, n);
+    let consumer = ng_temp_of(c, n);
     if consumer >= 0 {
         let temps = ng(c, NG_TEMPS);
         vpush(temps, consumer);
@@ -3912,7 +4821,7 @@ fn ng_has_temps(c: i64, n: i64) -> bool {
         if nk(c, a) == K_ADDR {
             a = na(c, a);
         }
-        if life_temp_of(c, a) == n {
+        if ng_temp_of(c, a) == n {
             return true;
         }
         i = i + 1;
@@ -3963,12 +4872,12 @@ fn ng_call_body(c: i64, n: i64, args: i64) -> i64 {
         arity = list_len(c, nc(c, f)) / 2;
         callee = na(c, f);
     } else {
-        let text = name_text(c, target);
-        builtin = ng_builtin(c, text);
-        if text_eq(text, "abort") || text_eq(text, "exit") {
+        let tag = ng_tag(c, target);
+        builtin = ng_builtin(tag);
+        if tag == NGT_ABORT || tag == NGT_EXIT {
             // exit(code) is sys_exit: flush stdout, then exit_group
             callee = intern(c, "track_abort");
-            if text_eq(text, "exit") {
+            if tag == NGT_EXIT {
                 callee = intern(c, "sys_exit");
             }
             arity = 1;
@@ -3994,7 +4903,7 @@ fn ng_call_body(c: i64, n: i64, args: i64) -> i64 {
             ng_set(c, NG_RS, rsarg);
         }
         let fwd = ng_forward(c, f, 0);
-        if !rsf && fwd > 0 && list_len(c, nc(c, f)) == count * 2 && ng_prim(c, name_text(c, fwd), args, count) {
+        if !rsf && fwd > 0 && list_len(c, nc(c, f)) == count * 2 && ng_prim(c, fwd, args, count) {
             return ng_set(c, NG_RS, saved_rs);
         }
         let mark = ng_inline_begin(c, f, args);
@@ -4003,7 +4912,7 @@ fn ng_call_body(c: i64, n: i64, args: i64) -> i64 {
             ng_inline_end(c, mark);
             return ng_set(c, NG_RS, saved_rs);
         }
-        if !rsf && ng_prim(c, name_text(c, callee), args, count) {
+        if !rsf && ng_prim(c, callee, args, count) {
             return 0;
         }
         if !tail && ng_inline_full(c, f, args) {
@@ -4014,7 +4923,7 @@ fn ng_call_body(c: i64, n: i64, args: i64) -> i64 {
         }
         ng_set(c, NG_RS, saved_rs);
     }
-    if builtin >= 0 && ng_mem_builtin(c, name_text(c, target), args) {
+    if builtin >= 0 && ng_mem_builtin(c, target, args) {
         return 0;
     }
     let mut i: i64 = 0;
@@ -4066,8 +4975,8 @@ fn ng_call_body(c: i64, n: i64, args: i64) -> i64 {
     if builtin < 0 {
         return ng_call_id(c, callee, arity);
     }
-    let text = name_text(c, target);
-    if text_eq(text, "syscall6") {
+    let tag = ng_tag(c, target);
+    if tag == NGT_SYSCALL6 {
         ng_set(c, NG_CLOB, 1);
         ng_set(c, NG_VOLX, 1);
         if ng(c, NG_TARGET) != 0 {
@@ -4078,7 +4987,7 @@ fn ng_call_body(c: i64, n: i64, args: i64) -> i64 {
         }
         return x_sys_insn(b);
     }
-    let nr = ng_libc_syscall(text);
+    let nr = ng_libc_syscall(tag);
     if nr >= 0 {
         // shift the pushed arguments into syscall6 shape: nr, a..f
         let mut k: i64 = 0;
@@ -4090,21 +4999,21 @@ fn ng_call_body(c: i64, n: i64, args: i64) -> i64 {
         ng_set(c, NG_VOLX, 1);
         return ng_libc_call(c, nr);
     }
-    if text_eq(text, "memset") {
+    if tag == NGT_MEMSET {
         ng_set(c, NG_VOLX, 1);
         return x_memset(b);
     }
-    if text_eq(text, "load64") {
+    if tag == NGT_LOAD64 {
         x_pop_rax(b);
         return x_mov_load(b);
     }
-    if text_eq(text, "load8") {
+    if tag == NGT_LOAD8 {
         x_pop_rax(b);
         return x_movzx_load(b);
     }
     x_pop_rax(b);
     x_pop_rcx(b);
-    if text_eq(text, "store64") {
+    if tag == NGT_STORE64 {
         x_mov_store(b);
     } else {
         x_movb_store(b);
@@ -4128,6 +5037,9 @@ fn ng_block_v(c: i64, body: i64, discard: bool) -> i64 {
     }
     let mut i: i64 = 0;
     while i < n {
+        if nk(c, list_at(c, body, i)) == K_WHILE {
+            ng_len_hints(c, body, i);
+        }
         if discard || i + 1 < n {
             ng_stmt(c, list_at(c, body, i));
         } else {
@@ -4165,6 +5077,34 @@ fn ng_assign_auto(c: i64, n: i64) -> bool {
     x_pop_rax(ncode(c));
     ng_store(c, k);
     return true;
+}
+
+// True when statement `n` is a call to the collection set primitive, whose
+// result nothing reads (NG_DISCARD).
+fn ng_stmt_set(c: i64, n: i64) -> bool {
+    let k = nk(c, n);
+    if k != K_CALL && k != K_MACROCALL {
+        return false;
+    }
+    let name = na(c, n);
+    if is_qualified(c, name) && variant_disc(c, name) >= 0 {
+        // ng_call_body lowers this one as the enum variant its name spells,
+        // not as the primitive its last segment may also name
+        return false;
+    }
+    let args = nb(c, n);
+    if list_len(c, args) != 3 {
+        return false;
+    }
+    let mut target = name;
+    if ni(c, target, NI_FN) < 0 {
+        target = last_segment(c, target);
+    }
+    let f = ni(c, target, NI_FN);
+    if f < 0 {
+        return false;
+    }
+    return ng_tag(c, na(c, f)) == NGT_COLL_SET;
 }
 
 // A statement whose value is unused.
@@ -4205,6 +5145,12 @@ fn ng_stmt(c: i64, n: i64) -> i64 {
             x_mov_rr(ncode(c), 2, 0);
             return ng_index_direct(c, na(c, target), nb(c, target), true);
         }
+    }
+    if (k == K_CALL || k == K_MACROCALL) && ng_stmt_set(c, n) {
+        ng_set(c, NG_DISCARD, 1);
+        let r = ng_gen(c, n);
+        ng_set(c, NG_DISCARD, 0);
+        return r;
     }
     return ng_gen(c, n);
 }
@@ -4574,7 +5520,7 @@ fn ng_acc_temp_arg(c: i64, call: i64, a: i64) -> i64 {
     if nk(c, e) == K_ADDR {
         e = na(c, e);
     }
-    if life_temp_of(c, e) == call {
+    if ng_temp_of(c, e) == call {
         return e;
     }
     return -1;
@@ -4826,7 +5772,7 @@ fn ng_find_acc_in(c: i64, f: i64, l: i64, autos: i64) -> i64 {
     while i < list_len(c, l) {
         let n = list_at(c, l, i);
         let k = nk(c, n);
-        if k == K_LET && life_place_of(c, nd(c, n)) == PL_AUTO {
+        if k == K_LET && ng_place_of(c, nd(c, n)) == PL_AUTO {
             vpush(autos, na(c, n));
         }
         if k == K_RETURN && ng_is_acc_return(c, f, na(c, n)) {
@@ -5632,12 +6578,7 @@ fn ng_function_pass(c: i64, f: i64, prelude: i64) -> i64 {
     }
     vtrunc(ng(c, NG_SLEN), 0);
     vtrunc(ng(c, NG_SMAX), 0);
-    let assigned = vnew();
-    if ng_scan_assigns(c, ne(c, f), assigned) && (prelude < 0 || ng_scan_assigns_vec(c, prelude, assigned)) {
-        ng_set(c, NG_ASSIGNED, assigned);
-    } else {
-        ng_set(c, NG_ASSIGNED, -1);
-    }
+    ng_set(c, NG_ASSIGNED, -2);
     ng_set(c, NG_ACC, -1);
     ng_set(c, NG_ACCLVL, 0);
     ng_set(c, NG_ACCCARRY, vnew());
@@ -5678,6 +6619,8 @@ fn ng_function_pass(c: i64, f: i64, prelude: i64) -> i64 {
                 ng_stmt(c, vget(prelude, p));
                 p = p + 1;
             }
+            // a prelude `let mut` ran ng_ml_run before the later bindings
+            ng_set(c, NG_MUTDONE, 0);
         }
         ng_block_v(c, ne(c, f), returns != 1);
     }
@@ -5734,7 +6677,10 @@ fn ng_function(c: i64, f: i64, prelude: i64) -> i64 {
     vtrunc(ng(c, NG_USE), 0);
     vtrunc(ng(c, NG_REG), 0);
     vtrunc(ng(c, NG_PIN), 0);
-    ng_set(c, NG_BARS, ng_stack_bars(c, ne(c, f), prelude));
+    ng_set(c, NG_PRELUDE, prelude);
+    ng_set(c, NG_BARS, -1);    // ng_stack_bars, walked on the first stack site
+    ng_set(c, NG_NOSTACK, -1); // (-1: not walked yet, `ng_stack_site`)
+    ng_set(c, NG_MUTDONE, 0);       // ng_ml_run, once for both passes
     ng_function_pass(c, f, prelude);
     let uses = ng(c, NG_USE);
     let nslot = ng(c, NG_NSLOT);
@@ -6015,6 +6961,19 @@ fn generate_native(c: i64) -> i64 {
 fn generate_native_for(c: i64, target: i64) -> i64 {
     let state = vfill(vnew_cap(NG_SLOTS), NG_SLOTS, 0);
     vset(c, CX_GEN, state);
+    ng_set(c, NG_PRIMTAG, ng_tag_build(c));
+    // the lifecycle table is final before code generation starts
+    let life = ck(c, CK_LIFE);
+    let mut tempv: i64 = 0;
+    let mut placev: i64 = 0;
+    if vlen(life) > LT_TEMP {
+        tempv = vget(life, LT_TEMP);
+    }
+    if vlen(life) > LT_PLACE {
+        placev = vget(life, LT_PLACE);
+    }
+    ng_set(c, NG_TEMPV, tempv);
+    ng_set(c, NG_PLACEV, placev);
     ng_set(c, NG_CODE, vnew_cap(1048576));
     ng_set(c, NG_DATA, vnew_cap(65536));
     ng_set(c, NG_BOUND, vnew());
@@ -6037,6 +6996,8 @@ fn generate_native_for(c: i64, target: i64) -> i64 {
     ng_set(c, NG_NONE, vnew());
     ng_set(c, NG_SLEN, vnew());
     ng_set(c, NG_SMAX, vnew());
+    ng_set(c, NG_MUT, vnew());
+    ng_set(c, NG_DISCARD, 0);
     ng_set(c, NG_PIN, vnew());
     ng_set(c, NG_AUTO, vnew());
     ng_set(c, NG_AUTOBASE, vnew());
