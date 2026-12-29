@@ -1,0 +1,54 @@
+// str_char_at inside a loop that hoisted the length: indices past the end,
+// at -1 and far outside, constant, variable and computed, strings with
+// bytes >= 128, and several sites in one function.
+fn probe(s: i64, from: i64, to: i64) -> void {
+    let mut i: i64 = from;
+    let mut sum: i64 = 0;
+    while i < to {
+        print(str_char_at(s, i));
+        sum = sum + str_char_at(s, i + 1) * 3 + str_char_at(s, i - 1);
+        sum = sum + str_char_at(s, 0) + str_char_at(s, 2) + str_char_at(s, 100) + str_char_at(s, -1);
+        i = i + 1;
+    }
+    print(sum);
+}
+
+fn far(s: i64, i: i64) -> void {
+    let mut k: i64 = 0;
+    while k < 3 {
+        print(str_char_at(s, i));
+        k = k + 1;
+    }
+}
+
+fn pick(s: i64, i: i64) -> i64 {
+    return str_char_at(s, i);
+}
+
+fn two(a: i64, b: i64) -> void {
+    let mut i: i64 = -3;
+    let mut h: i64 = 0;
+    while i < 9 {
+        h = (h * 31 + str_char_at(a, i) + 7 * str_char_at(b, i) + pick(a, i + 2)) % 1000003;
+        i = i + 1;
+    }
+    print(h);
+}
+
+fn main() -> void {
+    let text: i64 = "hello";
+    let wide: i64 = "h\t é€ß!";
+    probe(text, -3, 9);
+    probe(wide, -2, 14);
+    probe("", -2, 3);
+    probe("x", -1, 2);
+    far(text, 4);
+    far(text, 5);
+    far(text, 6);
+    far(text, -1);
+    far(text, 9223372036854775807);
+    far(text, 0 - 9223372036854775807 - 1);
+    far(text, 4294967297);
+    two(text, wide);
+    two(wide, "");
+}
