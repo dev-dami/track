@@ -1,0 +1,9 @@
+// Repeating a lens cannot store aliases beyond the with block.
+fn main() -> i64 {
+    let mut a = [7, 8];
+    let mut t = [[1, 2], [3, 4]];
+    with a -> l { t = [l; 2]; }
+    t[1][0] = 19;
+    print(a[0]);
+    return 0;
+}

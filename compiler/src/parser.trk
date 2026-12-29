@@ -128,7 +128,7 @@ fn parse_type(c: i64) -> i64 {
             return node1(c, T_SLICE, elem, pos);
         }
         p_expect(c, TK_SEMI);
-        if p_at(c, TK_INT) {
+        if p_at(c, TK_INT) && p_kind_at(c, 1) == TK_RBRACKET {
             let size = p_value(c);
             p_advance(c);
             p_expect(c, TK_RBRACKET);

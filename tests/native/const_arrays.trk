@@ -56,12 +56,12 @@ fn main() -> i64 {
     let r: [i64; N] = [HEX; N];
     print(r[0]);
     print(r[N - 1]);
-    let h: [i64; 3] = [0x10 ^ 0x03; 3];
+    let h: [i64; 0x7 ^ 4] = [0x10 ^ 0x03; 3];
     print(h[0] + h[1] + h[2]);
     let hexed: [i64; M] = [HEX * 2; M];
     print(hexed[0] + hexed[M - 1]);
     print(wide(&hexed));
-    let nested: [u8; M + 1] = [N - 1; M + 1];
+    let nested: [u8; N * 2 + 1] = [N - 1; M + 1];
     print(nested[0]);
     print(nested[M]);
 
@@ -112,7 +112,7 @@ fn main() -> i64 {
     print(array_len(&never));
     let gone = [bump(); ZERO];
     print(array_len(&gone));
-    let thrice: [i64; 3] = [bump(); 3];
+    let thrice: [i64; 1 + 2] = [bump(); 3];
     print(thrice[0] + thrice[1] + thrice[2]);
     // a local declared after a size does not shadow the constant in it
     let before: [i64; ONE + 1] = [2; ONE + 1];

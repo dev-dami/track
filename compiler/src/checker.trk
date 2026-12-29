@@ -168,7 +168,7 @@ fn repeat_is_copy(c: i64, v: i64) -> bool {
     if nk(c, v) == K_VAR {
         let slot = lookup(c, na(c, v));
         if slot >= 0 {
-            return is_copy_name(c, na(c, v), slot) || vf(c, slot, V_LENS) != 0;
+            return is_copy_name(c, na(c, v), slot);
         }
     }
     // the type a `let` of this value would give its binding
@@ -1553,7 +1553,7 @@ fn find_lens(c: i64, n: i64) -> i64 {
     if k == K_BIN { return lens_in_either(c, nb(c, n), nc(c, n)); }
     if k == K_UN { return find_lens(c, nb(c, n)); }
     if k == K_ADDR { return find_lens(c, na(c, n)); }
-    if k == K_ARRAY || k == K_TUPLE { return lens_in_list(c, na(c, n)); }
+    if k == K_ARRAY || k == K_ARRAY_REP || k == K_TUPLE { return lens_in_list(c, na(c, n)); }
     if k == K_INDEX { return lens_in_either(c, na(c, n), nb(c, n)); }
     if k == K_SLICE {
         let found = lens_in_either(c, na(c, n), nb(c, n));
@@ -3241,9 +3241,6 @@ fn check_expr(c: i64, n: i64) -> i64 {
     if k == K_UN {
         return check_expr(c, nb(c, n));
     }
-    if k == K_ARRAY || k == K_TUPLE {
-        return check_list(c, na(c, n));
-    }
     if k == K_ARRAY_REP {
         let count = array_rep_count(c, n);
         if nc(c, n) >= 0 {
@@ -3252,6 +3249,8 @@ fn check_expr(c: i64, n: i64) -> i64 {
         if count > 1 && !repeat_is_copy(c, list_at(c, na(c, n), 0)) {
             return cfail(c, n, text_cat3("Cannot repeat a non-Copy value ", text_of_int(count), " times: a linear value cannot be duplicated."));
         }
+    }
+    if k == K_ARRAY || k == K_ARRAY_REP || k == K_TUPLE {
         return check_list(c, na(c, n));
     }
     if k == K_TINDEX {
