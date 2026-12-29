@@ -96,7 +96,8 @@ const NG_EXTERNS = 68; // name id -> 1 + K_EXTERN node, 0 when the name is not i
 const NG_PRIMTAG = 69; // name id -> NGT_* tag of a runtime/builtin name, 0 for any other name
 const NG_TEMPV = 70;   // life.trk LT_TEMP vector: by node, consumer of a temp-autofree call
 const NG_PLACEV = 71;  // life.trk LT_PLACE vector: by node, PL_* (0: not a site)
-const NG_SLOTS = 72;
+const NG_PRELUDE = 72; // prelude node list of the function being generated (-1: none)
+const NG_SLOTS = 73;
 
 // Tags of the runtime and builtin names the backend lowers at the call
 // site (NG_PRIMTAG). They make the name tests a table lookup on the name
@@ -385,7 +386,13 @@ fn ng_stack_site(c: i64, n: i64) -> bool {
     if ng_place_of(c, n) != PL_STACK {
         return false;
     }
-    let bars = ng(c, NG_NOSTACK);
+    let mut bars = ng(c, NG_NOSTACK);
+    if bars == -1 {
+        // first PL_STACK site of the function: walk it for its refusals once
+        bars = ng_stack_bars(c, ne(c, ng(c, NG_CURFN)), ng(c, NG_PRELUDE));
+        ng_set(c, NG_BARS, bars);
+        ng_set(c, NG_NOSTACK, bars);
+    }
     return bars == 0 || !ng_vhas(bars, n);
 }
 
@@ -1526,6 +1533,8 @@ fn ng_call_target(c: i64, n: i64) -> i64 {
 
 // Size of statement or expression `n` for whole-body inlining (over any
 // budget for kinds it does not handle); names it declares go on `names`.
+// Past NG_INLINE_BUDGET the walk stops, so such a size is only a lower
+// bound (ng_body_names only compares against the budget).
 fn ng_node_size(c: i64, n: i64, names: i64) -> i64 {
     if n < 0 {
         return 0;
@@ -1563,6 +1572,9 @@ fn ng_node_size(c: i64, n: i64, names: i64) -> i64 {
         let mut j: i64 = 1;
         while j < list_len(c, fields) {
             size = size + ng_node_size(c, list_at(c, fields, j), names);
+            if size > NG_INLINE_BUDGET {
+                return size; // past the budget: ng_body_names discards it anyway
+            }
             j = j + 2;
         }
         return size;
@@ -1584,6 +1596,9 @@ fn ng_list_size(c: i64, l: i64, names: i64) -> i64 {
     let mut i: i64 = 0;
     while i < list_len(c, l) {
         total = total + ng_node_size(c, list_at(c, l, i), names);
+        if total > NG_INLINE_BUDGET {
+            return total; // past the budget: ng_body_names discards it anyway
+        }
         i = i + 1;
     }
     return total;
@@ -2668,13 +2683,13 @@ fn ng_charat_strs_list(c: i64, l: i64, out: i64) -> i64 {
 // NG_STRLEN entries pushed.
 fn ng_hoist_strlen(c: i64, n: i64) -> i64 {
     let body = nb(c, n);
-    if !ng_pure(c, na(c, n), 2) || !ng_pure_list(c, body, 2) {
-        return 0;
-    }
     let strs = vnew();
     ng_charat_strs(c, na(c, n), strs);
     ng_charat_strs_list(c, body, strs);
     if vlen(strs) == 0 {
+        return 0; // no str_char_at: the purity walks have nothing to allow
+    }
+    if !ng_pure(c, na(c, n), 2) || !ng_pure_list(c, body, 2) {
         return 0;
     }
     let assigned = vnew();
@@ -2796,16 +2811,16 @@ fn ng_coll_handles_list(c: i64, l: i64, out: i64) -> i64 {
 // that could is rejected. Returns the number of NG_CHOIST entries pushed.
 fn ng_hoist_coll(c: i64, n: i64) -> i64 {
     let body = nb(c, n);
-    ng_set(c, NG_PUREC, 1);
-    let pure = ng_pure(c, na(c, n), 2) && ng_pure_list(c, body, 2);
-    ng_set(c, NG_PUREC, 0);
-    if !pure {
-        return 0;
-    }
     let hs = vnew();
     ng_coll_handles(c, na(c, n), hs);
     ng_coll_handles_list(c, body, hs);
     if vlen(hs) == 0 {
+        return 0; // no handle to hoist: the purity walks have nothing to allow
+    }
+    ng_set(c, NG_PUREC, 1);
+    let pure = ng_pure(c, na(c, n), 2) && ng_pure_list(c, body, 2);
+    ng_set(c, NG_PUREC, 0);
+    if !pure {
         return 0;
     }
     let assigned = vnew();
@@ -5823,7 +5838,9 @@ fn ng_function(c: i64, f: i64, prelude: i64) -> i64 {
     vtrunc(ng(c, NG_USE), 0);
     vtrunc(ng(c, NG_REG), 0);
     vtrunc(ng(c, NG_PIN), 0);
-    ng_set(c, NG_BARS, ng_stack_bars(c, ne(c, f), prelude));
+    ng_set(c, NG_PRELUDE, prelude);
+    ng_set(c, NG_BARS, -1);    // ng_stack_bars, walked on the first stack site
+    ng_set(c, NG_NOSTACK, -1); // (-1: not walked yet, `ng_stack_site`)
     ng_function_pass(c, f, prelude);
     let uses = ng(c, NG_USE);
     let nslot = ng(c, NG_NSLOT);
