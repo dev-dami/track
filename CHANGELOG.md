@@ -55,6 +55,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   caller return slot, freed where its life ends (`heap-autofree`,
   `temp-autofree`, with drop glue and owned Str fields), or left on the
   heap, in both trackc backends.
+- **`TRACK_LSP_VERIFY=1`** (`compiler/src/lsp.trk`): the server repeats
+  each incremental analysis as a full check and prints
+  `LSP_VERIFY_DIFF <uri>` on stderr when the two diagnostics differ. CI
+  runs the recorded sessions under it and fails on any such line.
+- **`tests/lsp/sweep.sh`**: opens every `.trk` under `tests/` and
+  `compiler/src/`, edits each at the end and in the middle under
+  `TRACK_LSP_VERIFY=1`, and fails on an `LSP_VERIFY_DIFF` or a session
+  that does not publish three times. CI runs it as its own step.
+- **`scripts/only_track.sh`**: fails, listing them, on any tracked file
+  outside its allowlist — Track code, shell scripts, the PowerShell
+  bootstrap, editor plugins, test data, docs and CI. It is CI's first
+  job, and `tests/run.sh` runs it before the suite.
 
 ### Changed
 - **Operator precedence follows Rust.** `&` binds tighter than `^`,
@@ -124,8 +136,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   output. A function naming a top-level `let` is now E0200: on main it
   could read 0 and lose its writes. Constants stay visible everywhere.
 - **Editor and command parity.** `trackc lsp` reports the same first
-  error as `trackc check` for generic arity errors, `trackc ir` prints
-  `^` and handles a repeat literal used as a statement, and
+  error as `trackc check` for generic arity and array-size errors. An
+  error in an import is no longer hidden after an edit, whether the root
+  uses an alias or an export list, has a plain std import
+  (`import "std/fs"`), or names a std import before a file import. A `fn`
+  or const in the buffer named like the last segment of an import's
+  qualified call (`fn dot` against `vec::dot`) no longer takes that call,
+  and a name only the buffer has gets its runtime summary, so `exit(s)`
+  no longer raises a W0303 that `check` does not. `trackc ir` prints `^`
+  and handles a repeat literal used as a statement, and
   `check --all-defined` accepts a call of a variant with a negative
   discriminant.
 - A range used as a value (`let r = 0..3;`) is E0200 in trackc; it used
@@ -161,10 +180,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `runtime_c.trk`, `runtime/track_runtime.c`, the C seed
   (`bootstrap/seed/trackc.c`, `trackc.rt.c`), `trackc emit-c`,
   `scripts/native_parity.sh`, `bench/race.sh` and the C/Rust benchmark
-  suite in `scratch/` are deleted. `trackc build` and `run` always write
-  static x86-64 Linux executables; `--native` and `--rt=track` are
-  accepted no-ops. Track now targets x86-64 Linux only and bootstraps
-  from `bootstrap/seed/trackc`, a committed native seed binary:
+  suite in `scratch/` are deleted. `trackc build` and `run` write native
+  executables themselves: a static x86-64 Linux ELF by default on Linux,
+  and `--target` still cross-builds the other five (README); `--native`
+  and `--rt=track` are accepted no-ops. Track bootstraps from
+  `bootstrap/seed/trackc`, a committed native seed binary:
   `scripts/bootstrap.sh` runs seed -> stage1 -> stage2 -> stage3 with no
   C compiler and requires stage2 = stage3. `scripts/embed_rt.sh` is now
   `scripts/embed_runtime.sh`. Tests that compared C with native or
@@ -172,12 +192,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or dropped.
 - **All Rust code.** The Rust stage 0 compiler, the Rust yard and the
   Rust LSP (`src/`), `Cargo.toml`, `Cargo.lock` and the cargo test
-  suites (`tests/*.rs`) are deleted. Track builds from the C seed with
-  `scripts/bootstrap.sh` (cc -> stage1..3 -> native) and tests with
-  `tests/run.sh`, `tests/yard/run.sh` and `tests/lsp/run.sh`; yard is
-  `tools/yard/*.trk` and the language server is `trackc lsp`.
-  `scripts/bootstrap.sh --from-rust` is gone, and `bench/` compares
-  trackc's C and native backends.
+  suites (`tests/*.rs`) are deleted. Track bootstraps from the committed
+  native seed with `scripts/bootstrap.sh` (seed -> stage1 -> stage2 =
+  stage3) and tests with `tests/run.sh`, `tests/yard/run.sh` and
+  `tests/lsp/run.sh`; yard is `tools/yard/*.trk` and the language server
+  is `trackc lsp`. `scripts/bootstrap.sh --from-rust` is gone, and
+  `bench/` holds `native.sh`, which builds the programs in
+  `bench/progs/` natively, checks their output against the goldens and
+  reports cycles, wall ms and page faults.
+- **The website and the Python test helpers.** `page/`, the TypeScript
+  site and its committed `node_modules`, is deleted.
+  `tests/tools/macho_check.py` is now `tests/tools/macho_check.trk`,
+  `tests/lsp/signals.py` is now `tests/lsp/signals.sh`, and the inline
+  Python in `tests/sh/winarm.sh` is now `awk`.
 - **Last C and Rust leftovers:** `.cargo/config.toml`,
   `tests/PORTING.md` and `docs/v080a-foundations.md` are deleted (its
   one live fact is in `docs/bootstrap.md`), and docs, scripts and
