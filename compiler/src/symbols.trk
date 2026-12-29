@@ -119,7 +119,8 @@ fn variant_name(c: i64, owner: i64, variant: i64) -> i64 {
     return intern(c, text_cat3(name_text(c, owner), "::", name_text(c, variant)));
 }
 
-// Largest array length a size may fold to: `[0; n]` emits n stores.
+// Largest count a repeat literal may fold to: `[0; n]` emits n stores.
+// A type's size `[T; n]` allocates nothing and has no such limit.
 const MAX_ARRAY_LEN = 65536;
 
 fn size_op_text(op: i64) -> i64 {
@@ -165,9 +166,9 @@ fn size_expr_text(c: i64, n: i64) -> i64 {
 
 // The length of `[T; n]` or the count of `[v; n]` from a slot the parser
 // filled: a count that is already an integer, or `-2 - expr` for a constant
-// expression. E0200 when it is not a constant, is negative, or is too large.
-fn size_fold(c: i64, v: i64, pos: i64) -> i64 {
-    if v >= 0 && v <= MAX_ARRAY_LEN {
+// expression. E0200 when it is not a constant, is negative, or is past `max`.
+fn size_fold(c: i64, v: i64, pos: i64, max: i64) -> i64 {
+    if v >= 0 && v <= max {
         return v;
     }
     let mut n = v;
@@ -184,7 +185,7 @@ fn size_fold(c: i64, v: i64, pos: i64) -> i64 {
         }
         n = folded;
     }
-    if n > MAX_ARRAY_LEN {
+    if n > max {
         return fail_at(c, pos, "E0200", text_cat3("array size '", text, "' is past the largest array, 65536 elements"));
     }
     return n;
@@ -198,9 +199,10 @@ fn sizes_fold(c: i64) -> i64 {
     while i < vlen(nodes) / N_WIDTH {
         if vget(nodes, i * N_WIDTH) == T_ARRAY {
             let v = vget(nodes, i * N_WIDTH + 2);
-            if v <= -2 || v > MAX_ARRAY_LEN {
-                let n = size_fold(c, v, npos(c, i));
+            if v <= -2 {
+                let n = size_fold(c, v, npos(c, i), 9223372036854775807);
                 vset(nodes, i * N_WIDTH + 2, n);
+                nc_set(c, i, -2 - v); // the checker looks for locals in it
             }
         }
         i = i + 1;

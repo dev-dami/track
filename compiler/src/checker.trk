@@ -72,7 +72,8 @@ const CK_REUSED = 31;    // per name: 1 when some assignment may store a handle 
 const CK_LOOP = 32;      // the innermost loop being checked (LP_*), -1 outside one
 const CK_JUMPS = 33;     // `break`/`continue` nodes standing as statements of a loop body
 const CK_LIFELOOP = 34;  // life.trk: the innermost loop being walked (LL_*), -1 outside one
-const CK_SLOTS = 35;
+const CK_CONSTSLOTS = 35; // variable slots of the top-level constants
+const CK_SLOTS = 36;
 
 fn ck(c: i64, slot: i64) -> i64 { return vget(cx(c, CX_CHK), slot); }
 fn ck_set(c: i64, slot: i64, v: i64) -> i64 { return vset(cx(c, CX_CHK), slot, v); }
@@ -96,7 +97,86 @@ fn array_rep_count(c: i64, n: i64) -> i64 {
     if v >= 0 && v <= MAX_ARRAY_LEN {
         return v;
     }
-    return nb_set(c, n, size_fold(c, v, npos(c, n)));
+    let count = size_fold(c, v, npos(c, n), MAX_ARRAY_LEN);
+    if v <= -2 {
+        nc_set(c, n, -2 - v); // the checker looks for locals in it
+    }
+    return nb_set(c, n, count);
+}
+
+// Sizes are folded from the program's constants alone, so a size expression
+// that names a local or parameter (which shadows a constant) is rejected here,
+// where the scope is known.
+fn check_size_expr(c: i64, e: i64, pos: i64) -> i64 {
+    let k = nk(c, e);
+    if k == K_VAR {
+        let name = na(c, e);
+        let slot = lookup(c, name);
+        if slot >= 0 && !is_qualified(c, name) && !is_const_slot(c, slot) {
+            return fail_at(c, pos, "E0200", text_cat3("array size must be a constant expression: ", quoted(c, name), " is a local variable"));
+        }
+    } else if k == K_UN {
+        return check_size_expr(c, nb(c, e), pos);
+    } else if k == K_BIN {
+        check_size_expr(c, nb(c, e), pos);
+        return check_size_expr(c, nc(c, e), pos);
+    }
+    return 0;
+}
+
+// check_size_expr for every array size written in the type `t`.
+fn check_type_sizes(c: i64, t: i64) -> i64 {
+    if t < 0 {
+        return 0;
+    }
+    let k = nk(c, t);
+    if k == T_ARRAY {
+        if nc(c, t) >= 0 {
+            check_size_expr(c, nc(c, t), npos(c, t));
+        }
+        return check_type_sizes(c, na(c, t));
+    }
+    if k == T_PTR || k == T_REF || k == T_SLICE {
+        return check_type_sizes(c, na(c, t));
+    }
+    if k == T_TUPLE {
+        let mut i: i64 = 0;
+        while i < list_len(c, na(c, t)) {
+            check_type_sizes(c, list_at(c, na(c, t), i));
+            i = i + 1;
+        }
+    }
+    return 0;
+}
+
+// The slots of top-level constants: every other visible name is a local.
+fn is_const_slot(c: i64, slot: i64) -> bool {
+    let slots = ck(c, CK_CONSTSLOTS);
+    let mut i: i64 = 0;
+    while i < vlen(slots) {
+        if vget(slots, i) == slot {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Whether `v` may be copied, by the rule the move checker applies to a name:
+// `[x; 2]` is accepted exactly when `[x, x]` is.
+fn repeat_is_copy(c: i64, v: i64) -> bool {
+    if nk(c, v) == K_VAR {
+        let slot = lookup(c, na(c, v));
+        if slot >= 0 {
+            return is_copy_name(c, na(c, v), slot) || vf(c, slot, V_LENS) != 0;
+        }
+    }
+    // the type a `let` of this value would give its binding
+    let t = infer_type(c, v);
+    if t >= 0 && !ty_is_copy(c, t) {
+        return false;
+    }
+    return ty_is_copy(c, value_type(c, v));
 }
 
 // ------------------------------------------------------------------ types
@@ -1710,6 +1790,15 @@ fn check_body(c: i64, body: i64) -> i64 {
         let n = list_at(c, body, i);
         if nk(c, n) == K_TYPEDEF || nk(c, n) == K_STRUCT {
             declare_local_type(c, n, last_of(c, body));
+            if nk(c, n) == K_TYPEDEF {
+                check_type_sizes(c, nb(c, n));
+            } else {
+                let mut f: i64 = 1;
+                while f < list_len(c, nb(c, n)) {
+                    check_type_sizes(c, list_at(c, nb(c, n), f));
+                    f = f + 2;
+                }
+            }
         }
         check_expr(c, n);
         update_borrow_states(c);
@@ -2387,6 +2476,12 @@ fn check_function(c: i64, n: i64, is_macro: bool) -> i64 {
         i = i + 2;
     }
     ck_set(c, CK_PARAMS, names);
+    let mut p: i64 = 1;
+    while p < list_len(c, params) {
+        check_type_sizes(c, list_at(c, params, p));
+        p = p + 2;
+    }
+    check_type_sizes(c, nd(c, n));
     update_borrow_states(c);
     let body = ne(c, n);
     check_body(c, body);
@@ -3151,7 +3246,10 @@ fn check_expr(c: i64, n: i64) -> i64 {
     }
     if k == K_ARRAY_REP {
         let count = array_rep_count(c, n);
-        if count > 1 && !ty_is_copy(c, value_type(c, list_at(c, na(c, n), 0))) {
+        if nc(c, n) >= 0 {
+            check_size_expr(c, nc(c, n), npos(c, n));
+        }
+        if count > 1 && !repeat_is_copy(c, list_at(c, na(c, n), 0)) {
             return cfail(c, n, text_cat3("Cannot repeat a non-Copy value ", text_of_int(count), " times: a linear value cannot be duplicated."));
         }
         return check_list(c, na(c, n));
@@ -3231,6 +3329,7 @@ fn check_expr(c: i64, n: i64) -> i64 {
         reject_lens_escape(c, value);
         check_expr(c, value);
         let mut ty = nc(c, n);
+        check_type_sizes(c, ty);
         if ty < 0 {
             ty = infer_type(c, value);
         }
@@ -3345,6 +3444,11 @@ fn check_expr(c: i64, n: i64) -> i64 {
         return 0;
     }
     if k == K_UNION {
+        let mut p: i64 = 1;
+        while p < list_len(c, nb(c, n)) {
+            check_type_sizes(c, list_at(c, nb(c, n), p));
+            p = p + 2;
+        }
         return declare_union(c, n);
     }
     if k == K_LETD {
@@ -3414,6 +3518,7 @@ fn checker_init(c: i64) -> i64 {
     ck_set(c, CK_PRESTATE, vnew_cap(1024));
     ck_set(c, CK_RET, -1);
     ck_set(c, CK_REUSED, -1);
+    ck_set(c, CK_CONSTSLOTS, vnew());
     ck_set(c, CK_TY_I32, prim_type(c, PRIM_I32));
     ck_set(c, CK_TY_UNK, prim_type(c, PRIM_I32));
     ck_set(c, CK_TY_BOOL, prim_type(c, PRIM_BOOL));
@@ -3575,7 +3680,7 @@ fn check_items(c: i64, from: i64, pend: i64) -> i64 {
             if ty < 0 {
                 ty = ck(c, CK_TY_VOID);
             }
-            declare(c, na(c, n), ty, 0);
+            vpush(ck(c, CK_CONSTSLOTS), declare(c, na(c, n), ty, 0));
         }
         i = i + 1;
     }
@@ -3583,6 +3688,9 @@ fn check_items(c: i64, from: i64, pend: i64) -> i64 {
     let mut j: i64 = from;
     while j < vlen(items) {
         check_expr(c, vget(items, j));
+        if nk(c, vget(items, j)) == K_CONST {
+            vpush(ck(c, CK_CONSTSLOTS), var_count(c) - 1);
+        }
         j = j + 1;
     }
     // Pass 3: generic function bodies, once per instantiation.

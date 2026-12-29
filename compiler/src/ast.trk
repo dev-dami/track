@@ -63,7 +63,7 @@ const T_PRIM = 50;      // a = primitive code (PRIM_*)
 const T_PTR = 51;       // a = inner
 const T_REF = 52;       // a = inner
 const T_SLICE = 53;     // a = inner
-const T_ARRAY = 54;     // a = inner, b = length (an expression node while parsing)
+const T_ARRAY = 54;     // a = inner, b = length (an expression node while parsing), c = that expression once folded
 const T_TUPLE = 55;     // a = element types
 const T_CUSTOM = 56;    // a = name
 
@@ -138,6 +138,7 @@ fn nc(c: i64, n: i64) -> i64 { return vget(cx(c, CX_NODES), n * N_WIDTH + 3); }
 fn nd(c: i64, n: i64) -> i64 { return vget(cx(c, CX_NODES), n * N_WIDTH + 4); }
 fn ne(c: i64, n: i64) -> i64 { return vget(cx(c, CX_NODES), n * N_WIDTH + 5); }
 fn npos(c: i64, n: i64) -> i64 { return vget(cx(c, CX_NODES), n * N_WIDTH + 6); }
+fn nc_set(c: i64, n: i64, v: i64) -> i64 { return vset(cx(c, CX_NODES), n * N_WIDTH + 3, v); }
 fn nb_set(c: i64, n: i64, v: i64) -> i64 { return vset(cx(c, CX_NODES), n * N_WIDTH + 2, v); }
 
 fn prim_type(c: i64, code: i64) -> i64 {

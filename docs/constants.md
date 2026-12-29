@@ -37,7 +37,8 @@ type ALIAS_NAME = TargetType;
 - Immutable after definition
 - No hidden evaluation
 - Type inferred from value
-- Usable in register addresses, other constant expressions, and array sizes: `[u8; BUFFER_SIZE]` and a repeat literal `[0; BUFFER_SIZE]` take any constant expression. A size must fold to an integer from 0 to 65536; E0200 names the expression when it is not constant, is negative, or is larger than that
+- Usable in register addresses, other constant expressions, and array sizes: `[u8; BUFFER_SIZE]` and a repeat literal `[0; BUFFER_SIZE]` take any constant expression. A size in a type must fold to an integer of 0 or more; a repeat count must be from 0 to 65536. A size may not name a local or parameter, even one that shadows a constant. E0200 covers each of these
+- A repeat value is evaluated exactly once, also when the count is 0: `[next(); 0]` calls `next` once. The value must be Copy when the count is above 1
 - Folded by both compilers: integer literals, other constants, unit enum variants, unary `-` and `!`, `+ - * / %`, `& ^ |`, `<< >>`, comparisons and `&& ||` (comparisons and logic give `0` or `1`)
 - A constant `/` or `%` by zero, or `INT64_MIN / -1`, is a compile error (E0200), in constants and in explicit enum discriminants
 - A parameter or local named like a constant shadows it: in `fn d(TWO: i64) -> i64 { return 7 / TWO; }` the division happens at run time and `d(0)` flushes stdout and traps (SIGFPE)

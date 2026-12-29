@@ -7179,13 +7179,11 @@ fn ng_gen(c: i64, n: i64) -> i64 {
         // `[v; count]`: the value is evaluated once and its word copied
         let count = nb(c, n);
         ng_push_imm(c, count);
-        if count > 0 {
-            ng_gen(c, list_at(c, na(c, n), 0));
-            let mut i: i64 = 0;
-            while i < count {
-                x_push_rax(b);
-                i = i + 1;
-            }
+        ng_gen(c, list_at(c, na(c, n), 0));
+        let mut i: i64 = 0;
+        while i < count {
+            x_push_rax(b);
+            i = i + 1;
         }
         return ng_site_cell(c, n, count + 1);
     }
