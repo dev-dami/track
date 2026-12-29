@@ -3746,6 +3746,9 @@ fn ng_pure(c: i64, n: i64, depth: i64) -> bool {
     if k == K_BIN {
         return ng_pure(c, nb(c, n), depth) && ng_pure(c, nc(c, n), depth);
     }
+    if k == K_LENS {
+        return ng_pure_list(c, nc(c, n), depth);
+    }
     if k == K_UN {
         return ng_pure(c, nb(c, n), depth);
     }
