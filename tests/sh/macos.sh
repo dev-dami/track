@@ -81,6 +81,28 @@ t_macos_checker_catches_a_changed_magic() {
     has "$OUT" "not MH_MAGIC_64" "message"
 }
 
+t_macos_checker_catches_a_zero_indirect_table() {
+    local n off i
+    in_repo "$TRACKC" build --target x86_64-macos examples/hello.trk -o "$T/h"
+    rc_ok "build"
+    # LC_DYSYMTAB.nindirectsyms (the 14th word of the command, +8+52): the
+    # __got slots index a table this word sizes, so an empty one is a lie.
+    n=$(u32_at "$T/h" 16)
+    off=32
+    i=0
+    while [ "$i" -lt "$n" ]; do
+        [ "$(u32_at "$T/h" "$off")" = 11 ] && break
+        off=$((off + $(u32_at "$T/h" $((off + 4)))))
+        i=$((i + 1))
+    done
+    [ "$i" -lt "$n" ] || fail "no LC_DYSYMTAB in the image"
+    printf '\0\0\0\0' | dd of="$T/h" bs=1 seek=$((off + 60)) conv=notrunc 2>/dev/null
+    eq "$(u32_at "$T/h" $((off + 60)))" 0 "nindirectsyms zeroed"
+    macho_check "$T/h"
+    rc_is 1 "an empty indirect symbol table fails"
+    has "$OUT" "outside the" "message"
+}
+
 t_macos_build_is_deterministic() {
     # the signature names the file, so both builds use the same name
     in_repo "$TRACKC" build --target aarch64-macos examples/hello.trk -o "$T/1/hello"

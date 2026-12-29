@@ -464,9 +464,20 @@ fn check_binds(f: i64, e: i64, segs: i64, sects: i64, dylibs: i64, cmds: i64, sy
     let want_ord = vnew();
     let got = sect_index(sects, "__got");
     let nslot = sect(sects, got, 3) / 8;
+    let dst = cmd_off(cmds, LC_DYSYMTAB) + 8;
+    let indirect_at = rd32(f, dst + 48);
+    let nindirect = rd32(f, dst + 52);
+    if !need(e, nindirect == 0 || indirect_at + 4 * nindirect <= flen(f), "indirect symbol table past the file") {
+        return false;
+    }
     let mut k: i64 = 0;
     while k < nslot {
-        let idx = rd32(f, rd32(f, cmd_off(cmds, LC_DYSYMTAB) + 8 + 48) + 4 * (sect(sects, got, 6) + k));
+        let slot = sect(sects, got, 6) + k;
+        if !need(e, slot < nindirect, text_cat3("__got slot ", text_of_int(k),
+            text_cat(" is outside the ", text_cat(text_of_int(nindirect), " indirect symbols")))) {
+            return false;
+        }
+        let idx = rd32(f, indirect_at + 4 * slot);
         let name = vget(syms, idx * 3);
         let ty = vget(syms, idx * 3 + 1);
         let desc = vget(syms, idx * 3 + 2);
@@ -547,6 +558,9 @@ fn check_binds(f: i64, e: i64, segs: i64, sects: i64, dylibs: i64, cmds: i64, sy
             segoff = v;
         } else if op == 0x90 {
             if !need(e, segno >= 0 && vget(sym, 0) != 0 && ordn != 0, "incomplete bind") {
+                return false;
+            }
+            if !need(e, segno < nsegs(segs), text_cat("bind segment ", text_cat(text_of_int(segno), " does not exist"))) {
                 return false;
             }
             let addr = seg(segs, segno, 1) + segoff;
