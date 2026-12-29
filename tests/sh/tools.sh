@@ -1,6 +1,6 @@
 # Editor assets: the VS Code extension, the TextMate grammar and the
-# Neovim plugin. Port of tests/editor_tests.rs and
-# tests/headless_highlight_tests.rs. JSON is read with jq; grammar regexes
+# Neovim plugin. Port of the stage0 editor and headless-highlight suites.
+# JSON is read with jq; grammar regexes
 # run under `grep -P` (PCRE, close to the Oniguruma engine TextMate uses).
 # The nvim and luac checks skip when the tool is missing, as the Rust
 # tests did.

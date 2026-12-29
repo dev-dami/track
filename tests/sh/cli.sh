@@ -1,4 +1,4 @@
-# trackc CLI behaviour, ported from tests/cli_tests.rs (which drove the
+# trackc CLI behaviour, ported from the stage0 CLI suite (which drove the
 # Rust `track` binary; trackc has the same commands and messages).
 
 t_cli_help() {

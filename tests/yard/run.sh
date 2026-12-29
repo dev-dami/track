@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/yard/run.sh — behaviour tests for the Track yard (tools/yard/*.trk).
 #
-# Needs no cargo. Each case mirrors one test in tests/yard_tests.rs (named in
+# Needs no C or Rust toolchain. Each case pins one behaviour (named in
 # its header), plus a few CLI cases docs/yard.md describes.
 #
 #   tests/yard/run.sh                 build yard with trackc, then test it

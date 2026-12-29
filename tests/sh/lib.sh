@@ -1,4 +1,4 @@
-# Shared helpers for the cargo-free test runner (tests/run.sh).
+# Shared helpers for the test runner (tests/run.sh).
 #
 # A suite is tests/sh/<suite>.sh; each `t_<name>() { ... }` in it is one
 # test. The runner sources this file and the suite, then calls the test in

@@ -1,5 +1,5 @@
 # Native x86-64 backend (`trackc build`, compiler/src/ngen.trk). Port of
-# tests/native_tests.rs: executables need no C toolchain, print their
+# executables need no C toolchain, print their
 # goldens (tests/cases/native_runs/, recorded from the retired C backend),
 # and the compiler reaches a byte-identical fixed point. Commands run from
 # the repository root.

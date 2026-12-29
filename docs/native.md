@@ -12,8 +12,8 @@ aarch64-windows, a Mach-O for macOS (see "Targets"). Two halves:
 
 `trackc build` (`ngen.trk`, `x64.trk`, `elf.trk`) writes the executable
 itself, and `scripts/selfhost.sh` rebuilds trackc that way with no program
-reachable (docs/bootstrap.md). The C backend and the C runtime
-(`runtime/track_runtime.c`) that once stood beside them are gone (card NOC).
+reachable (docs/bootstrap.md). The emitter that produced C, and the C
+runtime that once stood beside it, are gone (card NOC).
 
 ## Targets
 

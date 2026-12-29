@@ -133,6 +133,23 @@ built-in namespaces.
 | `runtime_trk.trk` | generated copy of the Track runtime, `compiler/rt/*.trk` |
 | `main.trk` | command-line driver |
 
+Every error and warning goes through one formatter: a header
+(`error[E1001]: expected expression`, `warning[W0301]: ...`), then a code
+frame built from an end-exclusive byte span plus precomputed one-based line
+and column positions:
+
+```text
+error[E1001]: expected expression
+ --> fixture.trk:2:13
+  |
+2 | let value = ;
+  |             ^ expression required after '='
+```
+
+Invalid offsets are clamped, an empty span gets a visible one-character
+marker, and a multiline highlight is limited to its primary source line.
+Golden fixtures live under `compiler/tests/fixtures/`.
+
 Every compiler table is a runtime-owned vector of 64-bit words referenced
 by an `i64` handle, so handles are copy values for the ownership checker.
 Names are interned once; per-name facts (function definition, variant

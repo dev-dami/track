@@ -40,7 +40,7 @@ tests/yard/run.sh                       # builds yard with trackc, then tests it
 YARD_BIN=./yard tests/yard/run.sh       # tests an existing binary
 ```
 
-Each case matches a test of the deleted Rust suite (`tests/yard_tests.rs`), named in its header.
+Each case is named in its header after the behaviour it pins.
 
 ## Project Structure
 

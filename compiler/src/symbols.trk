@@ -712,7 +712,7 @@ fn fresh_runtime_name(c: i64, name: i64) -> i64 {
     return id;
 }
 
-// Runtime names cgen/ngen call by name (allocation, string compare, array
+// Runtime names the backend calls by name (allocation, string compare, array
 // access, the entry point); a program defining one would capture those
 // calls, so it stays a duplicate definition.
 fn emitter_entry(n: i64) -> bool {

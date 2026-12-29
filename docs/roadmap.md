@@ -100,21 +100,21 @@ values that live on the call stack and are passed around explicitly.
 - **Generic Function Definitions** ✅:
   - `fn identity<T>(x: T) -> T` with inference at call sites.
   - Multi-param functions (`fn pair<T, U>(a: T, b: U) -> (T, U)`) and nested generic calls.
-  - Compile-time monomorphization pass (`src/mono.rs`) producing per-site mangled concrete functions (`identity__Ti32`).
+  - Compile-time monomorphization producing per-site mangled concrete functions (`identity__Ti32`).
 - **Generic Structs** ✅ — `struct Box<T>`, `Box<i64>`, `Box<Box<T>>` (added after v0.6.0; see docs/generics.md).
 
 ---
 
 ### v0.7.0 — Self-Hosted Compiler Component 1: Track Lexer in Track (`compiler/src/`) ✅
 - **Native Tokenizer** (`compiler/src/token.trk` + `compiler/src/lexer.trk`):
-  - Ported `src/lexer/mod.rs` (logos) to 100% native Track: `union Token` (50+ variants), `lex_next`/`lex_string`/`lex_number`/`lex_ident` with `str_char_at`/`str_len`/`str_substr`/`char_is_*`.
+  - 100% native Track: `union Token` (50+ variants), `lex_next`/`lex_string`/`lex_number`/`lex_ident` with `str_char_at`/`str_len`/`str_substr`/`char_is_*`.
   - `compiler` is a `yard` package (`compiler/Track.toml` → `compiler/target/trackc`); artifacts isolated from repo root.
   - Split from monolithic `compiler/lexer.trk` into `token.trk` (types) + `lexer.trk` (scanning) + `main.trk` (demo/count/dump).
 - **Checker & Runtime Fixes**:
-  - `src/checker/mod.rs:78` — `is_copy_var` treats `::` variant ctors as copy (no Spent/Active merge).
-  - `src/checker/mod.rs:1090` — local `import "lexer"` fallback loading `src/*.trk` / `compiler/src/*.trk` for split modules.
-  - `src/lib.rs:462` — missing `str_len`/`str_eq` runtime (were declared but not linked).
-  - `src/yard/*` — `yard test` (discovers `src/*_test.trk` + `tests/**/*.trk`, builds temp package per test, runs).
+  - `::` variant constructors are copy values (no Spent/Active merge).
+  - A local `import "lexer"` falls back to `compiler/src/*.trk` for split modules.
+  - `str_len`/`str_eq` are runtime functions every program links.
+  - `tools/yard/` — `yard test` (discovers `*_test.trk` + `tests/**/*.trk`, builds a temp package per test, runs).
 - **Native Unit Test Suite** (`compiler/src/lexer_test.trk` + `yard test`):
   - 10 tests via `count_tokens` (let/import/fn/if-else/ops/cmp/logic/shift/string+comment) + `lex_next` kind check; `yard test` ✓ `All 1 Track test(s) passed`.
 
@@ -129,10 +129,9 @@ values that live on the call stack and are passed around explicitly.
 - **AST, collections, and parser subset** ✅: compact source-ranged AST nodes,
   growable opaque 64-bit storage, arithmetic precedence, foundational
   statements, and structured parser errors are implemented and natively tested.
-- **Backend contract** ✅: the self-hosted compiler emits portable C as its first
-  backend and invokes the platform C compiler through the existing explicit OS
-  process API. Cranelift remains the bootstrap compiler backend, not a library
-  to reimplement in Track. (Retired after v1.0.0: the native backend is now the only one.)
+- **Backend contract** ✅: the self-hosted compiler writes its own output, with no
+  external compiler behind it. (The first contract emitted portable C; it was
+  retired after v1.0.0, when the native backend became the only one.)
 - **Bootstrap build ordering and artifacts** ✅: Yard sorts module discovery,
   dependency resolution, build failures, link inputs, and cache metadata.
   Source-relative object paths prevent duplicate module basenames from racing
@@ -143,30 +142,31 @@ values that live on the call stack and are passed around explicitly.
   line/column code frames for every lexer and parser error.
 ### v0.8.0c — Native Checker ✅
 - The ownership checker (moves, borrows, lenses, CFG merge, loop rules, escape
-  analysis) in `compiler/src/checker.trk`, verdict-for-verdict with the Rust checker.
+  analysis) in `compiler/src/checker.trk`, verdict-for-verdict with the suite in
+  `tests/cases/verdicts/`.
 ### v0.8.0d — Native Codegen ✅
-- Portable C99 emitter (`compiler/src/cgen.trk`) on the shared word-ABI runtime
-  (`runtime/track_runtime.c`).
+- Code generation on the shared word-ABI runtime: an interim emitter producing
+  portable C at this milestone, replaced by the native x86-64 backend below.
 
 ---
 
 ### v0.9.0 — Bootstrap Milestone (Stage 0 → Stage 1 → Stage 2 Verification) ✅
-- **Stage 0 (Bootstrap)**: The Rust `track` compiler compiles `compiler/*.trk` → produces `track_stage1` executable.
-- **Stage 1 (Self-Compile)**: `track_stage1` compiles `compiler/*.trk` → produces `track_stage2` executable.
-- **Stage 2 (Verification)**: `track_stage2` compiles `compiler/*.trk` → produces `track_stage3` executable.
-- **Verification Gate**: stage1 and stage2 emit byte-identical C, and `cmp track_stage2 track_stage3` passes. Run with `scripts/bootstrap.sh`.
+- **Stage 0 (Bootstrap)**: the committed seed `bootstrap/seed/trackc` compiles `compiler/src/main.trk` → `stage1`.
+- **Stage 1 (Self-Compile)**: `stage1` compiles `compiler/src/main.trk` → `stage2`.
+- **Stage 2 (Verification)**: `stage2` compiles `compiler/src/main.trk` → `stage3`.
+- **Verification Gate**: `stage2` and `stage3` are byte-identical. Run with `scripts/bootstrap.sh`.
 
 ---
 
 ### v1.0.0 — Self-Hosted Release ✅
-- `trackc` ships `build`, `run`, `check`, `emit-c`, and `tokens`.
-- One word-ABI runtime shared by both compilers; the Cranelift backend moved to
-  the same value model, fixing the miscompilations listed in the CHANGELOG.
-- CI gates on the bootstrap fixed point and on behavioural parity between the
-  two compilers.
+- `trackc` ships `build`, `run`, `check`, `life`, `ir`, `lsp`, and `tokens`.
+- One word-ABI runtime, shared with the seed; the value model fixed the
+  miscompilations listed in the CHANGELOG.
+- CI gates on the bootstrap fixed point and on the behavioural tests in
+  `tests/`.
 
 - Structs, field access/update, struct patterns, and bounds-checked arrays
-  with slicing now have runtime representations in both compilers.
+  with slicing now have runtime representations.
 
 ### After v1.0.0 (unreleased) ✅
 - Runtime written in Track (`compiler/rt/`), linked into every program; no libc.
@@ -176,9 +176,12 @@ values that live on the call stack and are passed around explicitly.
 - Inferred lifecycles (`life.trk`, [lifecycles.md](lifecycles.md)): new
   errors E0211-E0214 and warnings W0301-W0305, and a placement for every
   allocation (stack, caller return slot, or freed where its life ends).
-- C removed (card NOC): the C backend (`cgen.trk`, `emit-c`), the C runtime
-  and the C seed are gone. Track is `.trk` only, targets x86-64 Linux only,
-  and bootstraps from a committed native seed binary (`bootstrap/seed/trackc`).
+- Card NOC removed the last of the former C and Rust toolchain. Track is
+  `.trk` only, targets x86-64 Linux only, and bootstraps from a committed
+  native seed binary (`bootstrap/seed/trackc`).
 
 ### Next
-- Retiring the Rust compiler once `yard` itself is ported.
+- Emit native code from the lowered IR (`trackc ir`) instead of the AST, then add the
+  optimisation passes behind `-O` levels; see [aot.md](aot.md).
+- Use the newer language features (`break`/`continue`, generic structs) in the
+  compiler's own source once the seed is refreshed.

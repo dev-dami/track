@@ -1,4 +1,4 @@
-# Self-hosted compiler (compiler/), part 1. Port of tests/selfhost_tests.rs
+# Self-hosted compiler (compiler/), part 1. Port of the stage0 selfhost suite
 # up to trackc_programs_print_the_expected_output. The Rust suite compared
 # trackc with the Rust stage0 compiler; here trackc is checked alone, against
 # the same expectations (stage0 behaviour of examples/ is frozen in
