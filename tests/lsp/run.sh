@@ -159,6 +159,37 @@ nul='{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{
 } > "$scratch/nul.framed"
 session nul_byte "$scratch/nul.framed"
 
+# The server keeps the parsed imports between checks: an import that changes
+# on disk between two edits must be seen. The same buffer is checked three
+# times, over a good helper, one with another signature, and the good one.
+stale="$scratch/stale"
+mkdir "$stale"
+printf 'fn helper() -> i64 { return 1; }\n' > "$stale/dep.trk"
+stale_doc='import \"dep\";\nfn main() -> i64 { return helper(); }\n'
+# `edit N` sends the buffer, then waits for the Nth publishDiagnostics.
+edit() {
+    printf '{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file://%s/main.trk"},"contentChanges":[{"text":"%s"}]}}\n' "$stale" "$stale_doc" | frame
+    tries=0
+    while [ "$(grep -o publishDiagnostics "$scratch/stale.raw" | wc -l)" -lt "$1" ] && [ $tries -lt 100 ]; do
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+}
+: > "$scratch/stale.raw"
+{
+    printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}' | frame
+    edit 1
+    printf 'fn helper(a: i64) -> i64 { return a; }\n' > "$stale/dep.trk"
+    edit 2
+    printf 'fn helper() -> i64 { return 2; }\n' > "$stale/dep.trk"
+    edit 3
+    printf '%s\n' '{"jsonrpc":"2.0","id":3,"method":"shutdown"}' '{"jsonrpc":"2.0","method":"exit"}' | frame
+} | timeout 60 "$trackc" lsp > "$scratch/stale.raw" || true
+unframe < "$scratch/stale.raw" | grep publishDiagnostics > "$scratch/stale.out" || true
+check stale_import '[ "$(sed -n 1p "$scratch/stale.out" | grep -c "\"diagnostics\":\[\]")" = 1 ] &&
+    sed -n 2p "$scratch/stale.out" | grep -q "expects 1 argument" &&
+    [ "$(sed -n 3p "$scratch/stale.out" | grep -c "\"diagnostics\":\[\]")" = 1 ]'
+
 if [ "$update" = 0 ]; then
     echo "lsp sessions: $pass passed, $fail failed"
     [ "$fail" = 0 ]
