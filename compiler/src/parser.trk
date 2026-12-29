@@ -169,8 +169,10 @@ fn parse_or(c: i64) -> i64 {
 }
 
 // Binary operators by precedence climbing: levels 1 `||`, 2 `&&`, 3
-// comparisons, 4 `&` `|`, 5 shifts, 6 `+` `-`, 7 `*` `/` `%`, all left
-// associative. Builds the nodes, in the same order, that one function
+// comparisons, 4 `|`, 5 `^`, 6 `&`, 7 shifts, 8 `+` `-`, 9 `*` `/` `%`,
+// all left associative. The bitwise levels follow C (`&` tighter than `^`
+// tighter than `|`); comparisons stay loosest, as they already were for
+// `&` and `|`. Builds the nodes, in the same order, that one function
 // per level would.
 fn parse_bin(c: i64, min: i64) -> i64 {
     let mut left = parse_unary(c);
@@ -195,6 +197,7 @@ fn bin_op(c: i64) -> i64 {
     if k == TK_AMPAMP { return OP_AND; }
     if k == TK_SHL { return OP_SHL; }
     if k == TK_SHR { return OP_SHR; }
+    if k == TK_CARET { return OP_BXOR; }
     let cmp = comparison_op(k);
     if cmp != 0 {
         return cmp;
@@ -205,10 +208,12 @@ fn bin_op(c: i64) -> i64 {
 fn op_level(op: i64) -> i64 {
     if op == OP_OR { return 1; }
     if op == OP_AND { return 2; }
-    if op == OP_BAND || op == OP_BOR { return 4; }
-    if op == OP_SHL || op == OP_SHR { return 5; }
-    if op == OP_ADD || op == OP_SUB { return 6; }
-    if op == OP_MUL || op == OP_DIV || op == OP_MOD { return 7; }
+    if op == OP_BOR { return 4; }
+    if op == OP_BXOR { return 5; }
+    if op == OP_BAND { return 6; }
+    if op == OP_SHL || op == OP_SHR { return 7; }
+    if op == OP_ADD || op == OP_SUB { return 8; }
+    if op == OP_MUL || op == OP_DIV || op == OP_MOD { return 9; }
     return 3;
 }
 

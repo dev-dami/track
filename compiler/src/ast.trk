@@ -91,6 +91,7 @@ const OP_BAND = 14;
 const OP_BOR = 15;
 const OP_SHL = 16;
 const OP_SHR = 17;
+const OP_BXOR = 18;
 
 // Unary operators
 const OP_NEG = 1;

@@ -203,6 +203,7 @@ fn x_binop(b: i64, op: i64) -> i64 {
     }
     if op == 14 { return x_bytes3(b, 72, 33, 200); }  // and rax, rcx
     if op == 15 { return x_bytes3(b, 72, 9, 200); }   // or rax, rcx
+    if op == 18 { return x_bytes3(b, 72, 49, 200); }  // xor rax, rcx
     if op == 16 { return x_bytes3(b, 72, 211, 224); } // shl rax, cl
     if op == 17 { return x_bytes3(b, 72, 211, 232); } // shr rax, cl
     // comparisons: cmp rax, rcx; setcc al; movzx rax, al

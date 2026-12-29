@@ -1,0 +1,87 @@
+// Native backend: hex and binary integer literals, char literals, and `^`.
+// The expected output is the C semantics of the same expressions.
+
+const M = 0x10 ^ 0x03;
+const FLAGS = 0b1010 ^ 0b0110;
+const MASK = 0xFF_00;
+const LIMIT = 0b1_0000;
+const CH_A = 'a';
+
+enum Reg { A = 0x04, B = 0x08, C, D = 0b1_0000 }
+
+fn main() -> i64 {
+    // hex and binary, with `_` separators
+    print(0x10);
+    print(0X1f);
+    print(0xFF);
+    print(0xDEAD_BEEF);
+    print(0b1010);
+    print(0B1_0000);
+    print(0x7FFFFFFFFFFFFFFF);
+    print(MASK);
+    print(LIMIT);
+    print(1 << 0x4);
+
+    // char literals are the integer value of the byte
+    print('a');
+    print('Z');
+    print(' ');
+    print('0');
+    print('\n');
+    print('\r');
+    print('\t');
+    print('\0');
+    print('\\');
+    print('\'');
+    print(CH_A + 1);
+    print('a' ^ 'b');
+
+    // xor
+    print(5 ^ 3);
+    print(0 ^ 0);
+    print(255 ^ 15);
+    print(-1 ^ 5);
+    print(-1 ^ -1);
+    print(-8 ^ 3);
+    print(0x7FFFFFFF ^ 0x0F0F0F0F);
+
+    // precedence: `&` tighter than `^`, `^` tighter than `|`, shifts and
+    // arithmetic tighter than `^`; comparisons stay loosest, as they are
+    // for `&` and `|`.
+    print(1 ^ 3 & 2);
+    print(1 | 2 ^ 3);
+    print(2 ^ 3 * 2);
+    print(1 + 2 ^ 3);
+    print(1 ^ 2 + 3);
+    print(1 << 2 ^ 6);
+    print((1 ^ 3) & 2);
+    print((1 | 2) ^ 3);
+    print(6 ^ 3 == 5);
+    print((6 ^ 3) == 5);
+
+    // constant folding and enum discriminants
+    print(M);
+    print(FLAGS);
+    print(Reg::A);
+    print(Reg::B);
+    print(Reg::C);
+    print(Reg::D);
+    print(Reg::A ^ Reg::D);
+
+    // run-time xor: a variable against a small and a 64-bit constant
+    let mut big: i64 = 0x7FFFFFFFFFFFFFFF;
+    print(big ^ 5);
+    print(big ^ 0x7FFFFFFFFFFFFFFF);
+    print(big ^ big);
+    let mut h: i64 = 0;
+    let mut i: i64 = 0;
+    while i < 5 {
+        h = h ^ (i * 0x10);
+        i = i + 1;
+    }
+    print(h);
+    let mut b: i64 = h;
+    b = b ^ h;
+    print(b);
+    return 0;
+}

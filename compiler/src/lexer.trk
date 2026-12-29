@@ -2,9 +2,10 @@
 //
 // Mirrors the former Rust bootstrap lexer (`src/lexer/mod.rs`, deleted): whitespace is
 // [ \t\r\n], `//` comments run to the end of the line, identifiers are
-// ASCII [A-Za-z_][A-Za-z0-9_]*, integers are decimal i64, and strings are
-// unescaped at lex time. Each token is a TK_WIDTH-word record
-// (kind, value, start, end) with positions in the global position space.
+// ASCII [A-Za-z_][A-Za-z0-9_]*, integers are decimal, `0x`/`0b` with `_`
+// separators, or a one-byte char literal, and strings are unescaped at lex
+// time. Each token is a TK_WIDTH-word record (kind, value, start, end) with
+// positions in the global position space.
 
 import "base";
 
@@ -85,6 +86,7 @@ const TK_AMPAMP = 90;
 const TK_PIPEPIPE = 91;
 const TK_SHL = 92;
 const TK_SHR = 93;
+const TK_CARET = 94;
 
 fn keyword_spelling(i: i64) -> i64 {
     if i == 0 { return "import"; }
@@ -231,6 +233,7 @@ fn punct(b: i64, b2: i64) -> i64 {
     if b == 43 { return (1 << 8) | TK_PLUS; }
     if b == 47 { return (1 << 8) | TK_SLASH; }
     if b == 37 { return (1 << 8) | TK_PERCENT; }
+    if b == 94 { return (1 << 8) | TK_CARET; }
     return 0;
 }
 
@@ -265,7 +268,108 @@ fn lex_ident(c: i64, src: i64, n: i64, start: i64, base: i64) -> i64 {
     return i;
 }
 
+// Value of byte `b` as a digit of `radix`, or -1 when it is not one.
+fn radix_digit(b: i64, radix: i64) -> i64 {
+    if b >= 48 && b <= 57 {
+        let d = b - 48;
+        if d < radix {
+            return d;
+        }
+        return -1;
+    }
+    if radix == 16 {
+        if b >= 97 && b <= 102 { return b - 87; }
+        if b >= 65 && b <= 70 { return b - 55; }
+    }
+    return -1;
+}
+
+// Digits of a `0x`/`0b` literal, `i` just past the prefix at `start`:
+// `_` separators are skipped anywhere, at least one digit is required, a
+// decimal digit the radix cannot take ends the scan as an error at that
+// byte, and a value past i64 range fails like a too-large decimal.
+fn lex_radix(c: i64, src: i64, start: i64, i0: i64, base: i64, radix: i64) -> i64 {
+    let mut i = i0;
+    let mut value: i64 = 0;
+    let mut digits: i64 = 0;
+    let mut open = true;
+    while open {
+        let b = load8(src + i);
+        if b == 95 {
+            i = i + 1;
+        } else {
+            let d = radix_digit(b, radix);
+            if d < 0 {
+                // `0b2`, `0x19g`: a digit this base has no room for is a
+                // typo, not the end of the literal
+                if b >= 48 && b <= 57 {
+                    fail_at(c, base + i, "E0002", "digit is not valid for this integer literal base");
+                }
+                open = false;
+            } else {
+                if value > (9223372036854775807 - d) / radix {
+                    fail_at(c, base + start, "E0002", "integer literal is out of range for i64");
+                }
+                value = value * radix + d;
+                digits = digits + 1;
+                i = i + 1;
+            }
+        }
+    }
+    if digits == 0 {
+        fail_at(c, base + start, "E0002", "integer literal has no digits");
+    }
+    push_token(c, TK_INT, value, base + start, base + i);
+    return i;
+}
+
+// `'a'` and the escapes `'\n' '\r' '\t' '\0' '\\' '\''` are one byte each
+// and lex as an integer token of that byte's value.
+fn lex_char(c: i64, src: i64, n: i64, start: i64, base: i64) -> i64 {
+    let b = src_at(src, start + 1, n);
+    if b < 0 {
+        fail_at(c, base + start, "E0003", "unterminated character literal");
+    }
+    if b == 39 {
+        fail_at(c, base + start, "E0002", "empty character literal");
+    }
+    let mut value = b;
+    let mut i = start + 2;
+    if b == 92 {
+        let e = src_at(src, start + 2, n);
+        if e < 0 {
+            fail_at(c, base + start, "E0003", "unterminated character literal");
+        }
+        if e == 110 {
+            value = 10;
+        } else if e == 114 {
+            value = 13;
+        } else if e == 116 {
+            value = 9;
+        } else if e == 48 {
+            value = 0;
+        } else if e == 92 || e == 39 || e == 34 {
+            value = e;
+        } else {
+            fail_at(c, base + start, "E0003", "unknown escape in a character literal");
+        }
+        i = start + 3;
+    }
+    if src_at(src, i, n) != 39 {
+        fail_at(c, base + start, "E0002", "character literal must be a single byte");
+    }
+    push_token(c, TK_INT, value, base + start, base + i + 1);
+    return i + 1;
+}
+
 fn lex_int(c: i64, src: i64, n: i64, start: i64, base: i64) -> i64 {
+    let b1 = load8(src + start + 1);
+    if load8(src + start) == 48 && (b1 == 120 || b1 == 88) {
+        return lex_radix(c, src, start, start + 2, base, 16);
+    }
+    if load8(src + start) == 48 && (b1 == 98 || b1 == 66) {
+        return lex_radix(c, src, start, start + 2, base, 2);
+    }
     let mut i = start;
     let mut value: i64 = 0;
     while is_digit_byte(load8(src + i)) {
@@ -367,6 +471,8 @@ fn lex_file(c: i64, f: i64) -> i64 {
             i = lex_int(c, src, n, i, base);
         } else if b == 34 {
             i = lex_string(c, src, n, i, base);
+        } else if b == 39 {
+            i = lex_char(c, src, n, i, base);
         } else if b == 64 {
             i = lex_at(c, src, n, i, base);
         } else {
@@ -420,6 +526,7 @@ fn token_kind_text(kind: i64) -> i64 {
     if kind == TK_MINUS { return "'-'"; }
     if kind == TK_SLASH { return "'/'"; }
     if kind == TK_PERCENT { return "'%'"; }
+    if kind == TK_CARET { return "'^'"; }
     if kind == TK_LT { return "'<'"; }
     if kind == TK_GT { return "'>'"; }
     if kind == TK_LTE { return "'<='"; }

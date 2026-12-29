@@ -267,7 +267,7 @@ fn ng_gen_into(c: i64, n: i64, k: i64) -> i64 {
         let lv = ng(c, NG_OPV);
         let rk = ng_opnd(c, rr);
         let rv = ng(c, NG_OPV);
-        let okop = op == OP_ADD || op == OP_SUB || op == OP_BAND || op == OP_BOR || op == OP_MUL || op == OP_SHL || op == OP_SHR;
+        let okop = op == OP_ADD || op == OP_SUB || op == OP_BAND || op == OP_BOR || op == OP_BXOR || op == OP_MUL || op == OP_SHL || op == OP_SHR;
         if lk > 0 && rk > 0 && okop && ng_op_direct(op, rk, rv) && !(rk == 2 && rv == k) {
             ng_opnd_to(c, lk, lv, r);
             return ng_op_apply(c, op, r, rk, rv);
@@ -3785,6 +3785,7 @@ fn ng_op_rm(op: i64) -> i64 {
     if op == OP_SUB { return 43; }
     if op == OP_BAND { return 35; }
     if op == OP_BOR { return 11; }
+    if op == OP_BXOR { return 51; }
     return 59; // cmp
 }
 
@@ -3793,6 +3794,7 @@ fn ng_op_ext(op: i64) -> i64 {
     if op == OP_SUB { return 5; }
     if op == OP_BAND { return 4; }
     if op == OP_BOR { return 1; }
+    if op == OP_BXOR { return 6; }
     return 7; // cmp
 }
 
@@ -3812,7 +3814,7 @@ fn ng_log2(v: i64) -> i64 {
 
 // Can `dst = dst op operand` be done without rcx/rdx? (comparisons: flags)
 fn ng_op_direct(op: i64, kind: i64, v: i64) -> bool {
-    if op == OP_ADD || op == OP_SUB || op == OP_BAND || op == OP_BOR || op == OP_MUL || x_is_cmp(op) {
+    if op == OP_ADD || op == OP_SUB || op == OP_BAND || op == OP_BOR || op == OP_BXOR || op == OP_MUL || x_is_cmp(op) {
         return true;
     }
     if (op == OP_SHL || op == OP_SHR) && kind == 1 {
@@ -4026,7 +4028,7 @@ fn ng_fold(c: i64, n: i64) -> bool {
         }
         let y = ng(c, NG_OPV);
         let mut r: i64 = 0;
-        if op == OP_ADD { r = x + y; } else if op == OP_SUB { r = x - y; } else if op == OP_MUL { r = x * y; } else if op == OP_BAND { r = x & y; } else if op == OP_BOR { r = x | y; } else if op == OP_SHL && y >= 0 && y < 64 { r = x << y; } else if op == OP_SHR && x >= 0 && y >= 0 && y < 64 { r = x >> y; } else { return false; }
+        if op == OP_ADD { r = x + y; } else if op == OP_SUB { r = x - y; } else if op == OP_MUL { r = x * y; } else if op == OP_BAND { r = x & y; } else if op == OP_BOR { r = x | y; } else if op == OP_BXOR { r = (x | y) - (x & y); } else if op == OP_SHL && y >= 0 && y < 64 { r = x << y; } else if op == OP_SHR && x >= 0 && y >= 0 && y < 64 { r = x >> y; } else { return false; }
         ng_set(c, NG_OPV, r);
         return true;
     }
