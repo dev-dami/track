@@ -62,7 +62,12 @@ const CK_PENDING = 22;   // queued instantiations: (fn node, bindings vector) pa
 const CK_TY_OPAQUE = 23; // stand-in for a generic argument whose type is linear or unknown
 const CK_LIFE = 24;      // life.trk: lifecycle summary table
 const CK_NOSUGGEST = 25; // (name, function count) pairs whose scan found no near name
-const CK_SLOTS = 26;
+const CK_ID_FREE = 26;       // interned names compared on every call:
+const CK_ID_STR_FREE = 27;   // ids are unique per text, so no string compare
+const CK_ID_VEC_FREE = 28;
+const CK_ID_FILE_CLOSE = 29;
+const CK_ID_ABORT = 30;
+const CK_SLOTS = 31;
 
 fn ck(c: i64, slot: i64) -> i64 { return vget(cx(c, CX_CHK), slot); }
 fn ck_set(c: i64, slot: i64, v: i64) -> i64 { return vset(cx(c, CX_CHK), slot, v); }
@@ -1245,8 +1250,7 @@ fn levenshtein_capped(x: i64, b: i64, cap: i64) -> i64 {
 }
 
 fn check_call_target(c: i64, n: i64, name: i64) -> i64 {
-    let text = name_text(c, name);
-    if text_eq(text, "free") || text_eq(text, "str_free") || text_eq(text, "vec_free") || text_eq(text, "file_close") {
+    if name == ck(c, CK_ID_FREE) || name == ck(c, CK_ID_STR_FREE) || name == ck(c, CK_ID_VEC_FREE) || name == ck(c, CK_ID_FILE_CLOSE) {
         return cfail(c, n, text_cat3(quoted(c, name), " is managed automatically by the compiler.", " Linear types are freed at their spend points — do not call this directly."));
     }
     let target = last_segment(c, name);
@@ -2062,7 +2066,7 @@ fn check_call_args(c: i64, n: i64) -> i64 {
         return 0;
     }
     let mut sym = target;
-    if text_eq(name_text(c, target), "abort") {
+    if target == ck(c, CK_ID_ABORT) {
         sym = intern(c, "track_abort");
     }
     let want = ni(c, sym, NI_EXTERN);
@@ -2385,6 +2389,11 @@ fn checker_init(c: i64) -> i64 {
     ck_set(c, CK_PARAMS, vnew());
     ck_set(c, CK_FNNAMES, vnew_cap(1024));
     ck_set(c, CK_NOSUGGEST, vnew());
+    ck_set(c, CK_ID_FREE, intern(c, "free"));
+    ck_set(c, CK_ID_STR_FREE, intern(c, "str_free"));
+    ck_set(c, CK_ID_VEC_FREE, intern(c, "vec_free"));
+    ck_set(c, CK_ID_FILE_CLOSE, intern(c, "file_close"));
+    ck_set(c, CK_ID_ABORT, intern(c, "abort"));
     ck_set(c, CK_UNDO, vnew_cap(1024));
     ck_set(c, CK_SEEN, vnew_cap(1024));
     ck_set(c, CK_PRESTATE, vnew_cap(1024));
