@@ -3,7 +3,7 @@
 #
 #   tests/lsp/sweep.sh [path/to/trackc]
 #
-# Every tracked .trk file under tests/ and compiler/src/ is opened, then
+# Every .trk file under tests/ and compiler/src/ is opened, then
 # edited twice: a function appended at the end, and a comment added in the
 # middle. TRACK_LSP_VERIFY=1 makes the server repeat each warm check from
 # scratch; a difference is an LSP_VERIFY_DIFF line on stderr and fails the
@@ -74,7 +74,7 @@ TMPDIR=$scratch
 export TMPDIR
 
 cd "$root"
-git ls-files 'tests/*.trk' 'compiler/src/*.trk' > "$scratch/files"
+find tests compiler/src -type f -name '*.trk' | sort > "$scratch/files"
 xargs -n 1 -P 2 sh "$here/sweep.sh" --one "$trackc" "$scratch" < "$scratch/files" > "$scratch/report"
 cat "$scratch/report"
 diffs=$(grep -c LSP_VERIFY_DIFF "$scratch/report" || true)
