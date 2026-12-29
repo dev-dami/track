@@ -908,6 +908,17 @@ fn ir_expr(c: i64, s: i64, n: i64) -> i64 {
         let vals = ir_operands(c, s, ir_nodes(c, na(c, n), 0, 1));
         return ir_temps(c, s, n, ir_alloc(c, s, n, vals));
     }
+    if k == K_ARRAY_REP {
+        let val = ir_expr(c, s, list_at(c, na(c, n), 0));
+        let words = vnew();
+        vpush(words, ir_const(s, nb(c, n)));
+        let mut i: i64 = 0;
+        while i < nb(c, n) {
+            vpush(words, val);
+            i = i + 1;
+        }
+        return ir_temps(c, s, n, ir_alloc(c, s, n, words));
+    }
     if k == K_ARRAY {
         let vals = ir_operands(c, s, ir_nodes(c, na(c, n), 0, 1));
         let words = vnew();

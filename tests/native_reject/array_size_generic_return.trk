@@ -1,0 +1,12 @@
+struct Box<T> { v: T }
+const N = 1;
+
+fn f(N: i64) -> Box<[i64; N]> {
+    return Box<[i64; 1]> { v: [N] };
+}
+
+fn main() -> i64 {
+    let b = f(3);
+    print(b.v[0]);
+    return 0;
+}

@@ -1,0 +1,10 @@
+// A repeat literal may not duplicate a resource the move checker would not
+// let `[m, m]` duplicate, whatever the binding was first initialised with.
+
+fn main() -> i64 {
+    let mut m = 0;
+    m = alloc(64);
+    let t = [m; 2];
+    print(t[0] == t[1]);
+    return 0;
+}

@@ -1,0 +1,13 @@
+struct Box<T> { v: T }
+const N = 1;
+
+fn first(b: &Box<[i64; N]>) -> i64 {
+    return b.v[0];
+}
+
+fn main() -> i64 {
+    let b: Box<[i64; N]> = Box<[i64; N]> { v: [3] };
+    let N = 9;
+    print(first(&b) * 10 + N);
+    return 0;
+}

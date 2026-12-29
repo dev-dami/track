@@ -1,0 +1,7 @@
+// A repeat literal copies its value, so the value must be Copy.
+
+fn main() -> i64 {
+    let names: [Str; 2] = ["ab"; 2];
+    print(names[0]);
+    return 0;
+}

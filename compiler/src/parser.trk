@@ -84,6 +84,15 @@ fn p_qualified(c: i64) -> i64 {
 
 // ------------------------------------------------------------------ types
 
+// The count slot of `[T; n]` and `[v; n]`: the value of an integer literal,
+// else `-2 - expr` for symbols.size_fold to fold once constants are known.
+fn p_count(c: i64, n: i64) -> i64 {
+    if nk(c, n) == K_INT {
+        return na(c, n);
+    }
+    return -2 - n;
+}
+
 // The `>` closing a type argument list. `>>` and `>=` lex as one token, so
 // their first half is taken here and the token keeps the second.
 fn p_close_type(c: i64) -> i64 {
@@ -120,16 +129,25 @@ fn parse_type_args(c: i64, name: i64, pos: i64) -> i64 {
 // struct literal `Box<i64> { .. }`, not a comparison.
 fn p_type_args_brace(c: i64) -> bool {
     let mut depth: i64 = 0;
+    let mut brackets: i64 = 0;
     let mut k: i64 = 0;
     while k < 64 {
         let t = p_kind_at(c, k);
-        if t == TK_LT {
+        // Leave bracketed types to parse_type. In a size, `>>` is a shift.
+        if t == TK_LBRACKET {
+            brackets = brackets + 1;
+        } else if t == TK_RBRACKET {
+            if brackets == 0 { return false; }
+            brackets = brackets - 1;
+        } else if brackets > 0 {
+            if t == TK_EOF || t == TK_LBRACE || t == TK_RBRACE { return false; }
+        } else if t == TK_LT {
             depth = depth + 1;
         } else if t == TK_GT {
             depth = depth - 1;
         } else if t == TK_SHR {
             depth = depth - 2;
-        } else if !(t == TK_IDENT || t == TK_COMMA || t == TK_AMP || t == TK_LBRACKET || t == TK_RBRACKET || t == TK_LPAREN || t == TK_RPAREN || t == TK_SEMI || t == TK_INT || t == TK_TY_U8 || t == TK_TY_I8 || t == TK_TY_I32 || t == TK_TY_U32 || t == TK_TY_I64 || t == TK_TY_U64 || t == TK_TY_BOOL || t == TK_TY_PTR) {
+        } else if !(t == TK_IDENT || t == TK_COMMA || t == TK_AMP || t == TK_LPAREN || t == TK_RPAREN || t == TK_TY_U8 || t == TK_TY_I8 || t == TK_TY_I32 || t == TK_TY_U32 || t == TK_TY_I64 || t == TK_TY_U64 || t == TK_TY_BOOL || t == TK_TY_PTR) {
             return false;
         }
         if depth <= 0 {
@@ -179,11 +197,15 @@ fn parse_type(c: i64) -> i64 {
             return node1(c, T_SLICE, elem, pos);
         }
         p_expect(c, TK_SEMI);
-        if !p_at(c, TK_INT) {
-            p_error(c, "array size");
+        if p_at(c, TK_INT) && p_kind_at(c, 1) == TK_RBRACKET {
+            let size = p_value(c);
+            p_advance(c);
+            p_expect(c, TK_RBRACKET);
+            return node2(c, T_ARRAY, elem, size, pos);
         }
-        let size = p_value(c);
-        p_advance(c);
+        // any constant expression; symbols.size_fold gives its value once
+        // every constant is known
+        let size = p_count(c, parse_expr(c));
         p_expect(c, TK_RBRACKET);
         return node2(c, T_ARRAY, elem, size, pos);
     }
@@ -471,6 +493,11 @@ fn parse_primary(c: i64) -> i64 {
         let mark = list_begin(c);
         if !p_at(c, TK_RBRACKET) {
             list_item(c, parse_expr(c));
+            if p_accept(c, TK_SEMI) {
+                let count = p_count(c, parse_expr(c));
+                p_expect(c, TK_RBRACKET);
+                return node2(c, K_ARRAY_REP, list_end(c, mark), count, pos);
+            }
             while p_accept(c, TK_COMMA) {
                 list_item(c, parse_expr(c));
             }

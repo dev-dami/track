@@ -119,6 +119,97 @@ fn variant_name(c: i64, owner: i64, variant: i64) -> i64 {
     return intern(c, text_cat3(name_text(c, owner), "::", name_text(c, variant)));
 }
 
+// Largest count a repeat literal may fold to: `[0; n]` emits n stores.
+// A type's size `[T; n]` allocates nothing and has no such limit.
+const MAX_ARRAY_LEN = 65536;
+
+fn size_op_text(op: i64) -> i64 {
+    if op == OP_ADD { return " + "; }
+    if op == OP_SUB { return " - "; }
+    if op == OP_MUL { return " * "; }
+    if op == OP_DIV { return " / "; }
+    if op == OP_MOD { return " % "; }
+    if op == OP_BAND { return " & "; }
+    if op == OP_BOR { return " | "; }
+    if op == OP_BXOR { return " ^ "; }
+    if op == OP_SHL { return " << "; }
+    if op == OP_SHR { return " >> "; }
+    if op == OP_EQ { return " == "; }
+    if op == OP_NEQ { return " != "; }
+    if op == OP_LT { return " < "; }
+    if op == OP_GT { return " > "; }
+    if op == OP_LTE { return " <= "; }
+    if op == OP_GTE { return " >= "; }
+    if op == OP_AND { return " && "; }
+    if op == OP_OR { return " || "; }
+    return " ? ";
+}
+
+// `n` as an error message writes it: the shape of the source expression, not
+// a re-parse.
+fn size_expr_text(c: i64, n: i64) -> i64 {
+    let k = nk(c, n);
+    if k == K_INT { return text_of_int(na(c, n)); }
+    if k == K_BOOL { if na(c, n) == 1 { return "true"; } return "false"; }
+    if k == K_VAR { return source_name(c, na(c, n)); }
+    if k == K_UN {
+        if na(c, n) == OP_NEG { return text_cat("-", size_expr_text(c, nb(c, n))); }
+        if na(c, n) == OP_NOT { return text_cat("!", size_expr_text(c, nb(c, n))); }
+        return "...";
+    }
+    if k == K_BIN {
+        let text = text_cat3(size_expr_text(c, nb(c, n)), size_op_text(na(c, n)), size_expr_text(c, nc(c, n)));
+        return text_cat3("(", text, ")");
+    }
+    return "...";
+}
+
+// The length of `[T; n]` or the count of `[v; n]` from a slot the parser
+// filled: a count that is already an integer, or `-2 - expr` for a constant
+// expression. E0200 when it is not a constant, is negative, or is past `max`.
+fn size_fold(c: i64, v: i64, pos: i64, max: i64) -> i64 {
+    if v >= 0 && v <= max {
+        return v;
+    }
+    let mut n = v;
+    let mut text = text_of_int(v);
+    if v <= -2 {
+        let expr = -2 - v;
+        let (ok, folded) = const_eval(c, expr);
+        text = size_expr_text(c, expr);
+        if ok == 0 {
+            return fail_at(c, pos, "E0200", text_cat3("array size '", text, "' is not a compile-time integer expression"));
+        }
+        if folded < 0 {
+            return fail_at(c, pos, "E0200", text_cat3("array size '", text, "' is negative"));
+        }
+        n = folded;
+    }
+    if n > max {
+        return fail_at(c, pos, "E0200", text_cat3("array size '", text, "' is past the largest array, 65536 elements"));
+    }
+    return n;
+}
+
+// Fold the size of every `[T; expr]` type still holding an expression. Runs
+// after the constants of all loaded items are evaluated.
+fn sizes_fold(c: i64) -> i64 {
+    let nodes = cx(c, CX_NODES);
+    let mut i: i64 = 0;
+    while i < vlen(nodes) / N_WIDTH {
+        if vget(nodes, i * N_WIDTH) == T_ARRAY {
+            let v = vget(nodes, i * N_WIDTH + 2);
+            if v <= -2 {
+                let n = size_fold(c, v, npos(c, i), 9223372036854775807);
+                vset(nodes, i * N_WIDTH + 2, n);
+                nc_set(c, i, -2 - v); // the checker looks for locals in it
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
 // Record enum/union/alias/struct/function/constant declarations of every
 // item. Later definitions of the same type name replace earlier ones.
 fn collect_symbols(c: i64) -> i64 {
@@ -203,6 +294,8 @@ fn collect_symbols_from(c: i64, from: i64) -> i64 {
         }
         j = j + 1;
     }
+    // Generic instance keys include array lengths, so fold them first.
+    sizes_fold(c);
     if vget(c, CX_GINST) != 0 {
         resolve_generics(c);
     }
