@@ -116,6 +116,15 @@ fn main() { println("hello"); }'
     trackc check "$T/bare.trk"
     rc_is 1 "bare export"
     has "$ERR" "Undefined function 'println'" "bare export"
+
+    # The managed guard judges the export the alias reaches, on the walk that
+    # rewrites it.
+    write "$T/managed.trk" 'import "std/fs" as qx :: { file_close };
+fn f<T>(x: T) { qx(0); }
+fn main() { f(1); f("x"); }'
+    trackc check "$T/managed.trk"
+    rc_is 1 "managed alias in a generic body"
+    has "$ERR" "'file_close' is managed automatically by the compiler" "managed alias in a generic body"
 }
 
 # A loop that carries a borrow is walked again while its borrows grow, so a
