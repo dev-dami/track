@@ -1,0 +1,13 @@
+// An enum variant named like a builtin: `E::array_len` is the variant's
+// value, not a call to array_len, so it bounds nothing. The read one past
+// the end must still be checked.
+enum E { array_len = 5 }
+
+fn main() -> void {
+    let a = [1, 2];
+    let mut s: i64 = 0;
+    for i in 0..E::array_len(&a) {
+        s = s + a[i];
+    }
+    print(s);
+}

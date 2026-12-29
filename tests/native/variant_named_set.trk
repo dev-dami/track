@@ -1,0 +1,12 @@
+// An enum variant named like the collection set primitive, used as a
+// statement, around a real set whose result is read: the outer call is the
+// variant's value and nothing else, so it must not mark the inner set as
+// one whose result nobody reads.
+enum E { track_i64_collection_set = 0 }
+
+fn main() -> void {
+    let v: i64 = track_i64_collection_new(4);
+    track_i64_collection_push(v, 10);
+    E::track_i64_collection_set(0, 0, print(track_i64_collection_set(v, 0, 99)));
+    print(track_i64_collection_get(v, 0));
+}
