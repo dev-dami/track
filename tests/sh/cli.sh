@@ -195,3 +195,11 @@ t_cli_ir_prints_xor() {
     has "$OUT" " = xor v" "xor has its name"
     lacks "$OUT" "?" "no unknown operator"
 }
+
+t_cli_all_defined_accepts_a_negative_variant_call() {
+    write "$T/neg.trk" 'enum E { Neg = -1 }
+fn main() -> i64 { let x = E::Neg(); return x; }
+'
+    trackc_in "$T" check --all-defined neg.trk
+    rc_ok "check --all-defined"
+}

@@ -4125,7 +4125,7 @@ fn call_symbol(c: i64, n: i64) -> i64 {
     if name < 0 {
         return -1;
     }
-    if is_qualified(c, name) && variant_disc(c, name) >= 0 {
+    if is_qualified(c, name) && is_variant(c, name) {
         return -1;
     }
     if ni(c, name, NI_FN) < 0 {
