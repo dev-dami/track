@@ -3233,7 +3233,7 @@ fn ng_mem_builtin(c: i64, name: i64, args: i64) -> bool {
     }
     // a value that assigns may change the address's locals: take the path
     // that computes the address first
-    if nargs >= 1 && !(nargs == 2 && ng_writes(c, list_at(c, args, 1), false)) && ng_pure_addr(c, list_at(c, args, 0)) {
+    if nargs >= 1 && !(nargs == 2 && ng_writes(c, list_at(c, args, 1))) && ng_pure_addr(c, list_at(c, args, 0)) {
         if nargs == 1 && tag == NGT_LOAD64 {
             ng_amode_op(c, 0, 139, 0);
             return true;
@@ -4494,25 +4494,25 @@ fn ng_op_rcx(c: i64, op: i64) -> i64 {
 // Operands and arguments evaluate left to right (SPEC, "Evaluation order").
 // Plain operands are read where they are used, so an earlier one may be
 // read after a later expression only if that expression cannot write its
-// slot. Only an assignment writes a local; a scalar struct's field (`x` is
-// K_FIELD) can also be written by a call given `&s`.
+// slot. Only an assignment writes a local or a scalar struct's field (`x` is
+// K_FIELD): a callee cannot write a scalar struct (ng_sr_walk).
 fn ng_clobbers(c: i64, x: i64, y: i64) -> bool {
     let k = nk(c, x);
     if k != K_VAR && k != K_FIELD {
         return false;
     }
     if k == K_FIELD {
-        return ng_writes(c, y, true);
+        return ng_writes(c, y);
     }
     // Parameters are immutable (slots 0..NG_NPARAM-1). An owned heap local
     // is not copied either: the assignment frees its cell, so it is read late.
     let slot = ni(c, na(c, x), NI_CVAR);
-    return slot >= ng(c, NG_NPARAM) && ng_writes(c, y, false) && ng_auto_entry(c, slot) < 0;
+    return slot >= ng(c, NG_NPARAM) && ng_writes(c, y) && ng_auto_entry(c, slot) < 0;
 }
 
-// Expression `n` holds an assignment (or, with `addr`, a `&`). Every
+// Expression `n` holds an assignment. Every
 // expression child is walked, as rets_walk does.
-fn ng_writes(c: i64, n: i64, addr: bool) -> bool {
+fn ng_writes(c: i64, n: i64) -> bool {
     if n < 0 {
         return false;
     }
@@ -4521,7 +4521,7 @@ fn ng_writes(c: i64, n: i64, addr: bool) -> bool {
     if k == K_VAR || k == K_INT || k == K_STR || k == K_BOOL {
         return false;
     }
-    if k == K_BIN { return ng_writes(c, nb(c, n), addr) || ng_writes(c, nc(c, n), addr); }
+    if k == K_BIN { return ng_writes(c, nb(c, n)) || ng_writes(c, nc(c, n)); }
     if k == K_CALL {
         // the walk's hot case: read the list here, not through a helper
         let args = nb(c, n);
@@ -4529,7 +4529,7 @@ fn ng_writes(c: i64, n: i64, addr: bool) -> bool {
         while i >= 0 {
             let a = list_at(c, args, i);
             let ak = nk(c, a);
-            if ak != K_VAR && ak != K_INT && ng_writes(c, a, addr) {
+            if ak != K_VAR && ak != K_INT && ng_writes(c, a) {
                 return true;
             }
             i = i - 1;
@@ -4537,26 +4537,25 @@ fn ng_writes(c: i64, n: i64, addr: bool) -> bool {
         return false;
     }
     if k == K_ASSIGN { return true; }
-    if k == K_ADDR { return addr || ng_writes(c, na(c, n), addr); }
-    if k == K_UN { return ng_writes(c, nb(c, n), addr); }
-    if k == K_TINDEX || k == K_FIELD || k == K_RETURN { return ng_writes(c, na(c, n), addr); }
-    if k == K_MACROCALL { return ng_writes_list(c, nb(c, n), 0, 1, addr) || (nc(c, n) >= 0 && ng_writes_list(c, nc(c, n), 0, 1, addr)); }
-    if k == K_TUPLE || k == K_ARRAY { return ng_writes_list(c, na(c, n), 0, 1, addr); }
-    if k == K_SINIT { return ng_writes_list(c, nb(c, n), 1, 2, addr); }
-    if k == K_INDEX || k == K_RANGE { return ng_writes(c, na(c, n), addr) || ng_writes(c, nb(c, n), addr); }
-    if k == K_SLICE { return ng_writes(c, na(c, n), addr) || ng_writes(c, nb(c, n), addr) || ng_writes(c, nc(c, n), addr); }
-    if k == K_LET { return ng_writes(c, nd(c, n), addr); }
-    if k == K_LETD { return ng_writes(c, nc(c, n), addr); }
-    if k == K_IF { return ng_writes(c, na(c, n), addr) || ng_writes_list(c, nb(c, n), 0, 1, addr) || ng_writes_list(c, nc(c, n), 0, 1, addr); }
-    if k == K_WHILE { return ng_writes(c, na(c, n), addr) || ng_writes_list(c, nb(c, n), 0, 1, addr); }
-    if k == K_FOR { return ng_writes(c, nb(c, n), addr) || ng_writes_list(c, nc(c, n), 0, 1, addr); }
-    if k == K_LENS { return ng_writes_list(c, nc(c, n), 0, 1, addr); }
+    if k == K_UN { return ng_writes(c, nb(c, n)); }
+    if k == K_ADDR || k == K_TINDEX || k == K_FIELD || k == K_RETURN { return ng_writes(c, na(c, n)); }
+    if k == K_MACROCALL { return ng_writes_list(c, nb(c, n), 0, 1) || (nc(c, n) >= 0 && ng_writes_list(c, nc(c, n), 0, 1)); }
+    if k == K_TUPLE || k == K_ARRAY { return ng_writes_list(c, na(c, n), 0, 1); }
+    if k == K_SINIT { return ng_writes_list(c, nb(c, n), 1, 2); }
+    if k == K_INDEX || k == K_RANGE { return ng_writes(c, na(c, n)) || ng_writes(c, nb(c, n)); }
+    if k == K_SLICE { return ng_writes(c, na(c, n)) || ng_writes(c, nb(c, n)) || ng_writes(c, nc(c, n)); }
+    if k == K_LET { return ng_writes(c, nd(c, n)); }
+    if k == K_LETD { return ng_writes(c, nc(c, n)); }
+    if k == K_IF { return ng_writes(c, na(c, n)) || ng_writes_list(c, nb(c, n), 0, 1) || ng_writes_list(c, nc(c, n), 0, 1); }
+    if k == K_WHILE { return ng_writes(c, na(c, n)) || ng_writes_list(c, nb(c, n), 0, 1); }
+    if k == K_FOR { return ng_writes(c, nb(c, n)) || ng_writes_list(c, nc(c, n), 0, 1); }
+    if k == K_LENS { return ng_writes_list(c, nc(c, n), 0, 1); }
     if k == K_MATCH {
-        if ng_writes(c, na(c, n), addr) { return true; }
+        if ng_writes(c, na(c, n)) { return true; }
         let arms = nb(c, n);
         let mut i: i64 = 0;
         while i < list_len(c, arms) {
-            if ng_writes(c, list_at(c, arms, i + 1), addr) || ng_writes(c, list_at(c, arms, i + 2), addr) {
+            if ng_writes(c, list_at(c, arms, i + 1)) || ng_writes(c, list_at(c, arms, i + 2)) {
                 return true;
             }
             i = i + 3;
@@ -4565,10 +4564,10 @@ fn ng_writes(c: i64, n: i64, addr: bool) -> bool {
     return false;
 }
 
-fn ng_writes_list(c: i64, l: i64, from: i64, step: i64, addr: bool) -> bool {
+fn ng_writes_list(c: i64, l: i64, from: i64, step: i64) -> bool {
     let mut i = from;
     while i < list_len(c, l) {
-        if ng_writes(c, list_at(c, l, i), addr) {
+        if ng_writes(c, list_at(c, l, i)) {
             return true;
         }
         i = i + step;
@@ -4583,7 +4582,7 @@ fn ng_last_writer(c: i64, args: i64) -> i64 {
     while j > 0 {
         let a = list_at(c, args, j);
         let k = nk(c, a);
-        if k != K_VAR && k != K_INT && ng_writes(c, a, false) {
+        if k != K_VAR && k != K_INT && ng_writes(c, a) {
             return j;
         }
         j = j - 1;
