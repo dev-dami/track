@@ -193,10 +193,48 @@ fn collect_symbols_from(c: i64, from: i64) -> i64 {
     let mut j: i64 = 0;
     while j < vlen(items) {
         let n = vget(items, j);
+        if nk(c, n) == K_FN && list_len(c, nb(c, n)) > 0 {
+            isolate_type_params(c, n);
+        }
         if nk(c, n) == K_CONST && ni(c, na(c, n), NI_CONST) == n {
             eval_const_item(c, n);
         }
         j = j + 1;
+    }
+    return 0;
+}
+
+// Type names are interned globally. Give a shadowing declaration a distinct
+// id once, so calls, life analysis and native emission all see the same scope
+// even when the checker has no active generic instantiation. The parser
+// appends a statement's children contiguously before their parent.
+fn scope_type(c: i64, name: i64, first: i64, last: i64) -> i64 {
+    let fresh = intern(c, text_cat3(name_text(c, name), "#", text_of_int(first)));
+    let mut i = first;
+    while i <= last {
+        let k = nk(c, i);
+        if (k == T_CUSTOM || k == K_SINIT || k == P_STRUCT || k == P_VARIANT || k == K_TYPEDEF || k == K_STRUCT) && na(c, i) == name {
+            node_set_a(c, i, fresh);
+        }
+        i = i + 1;
+    }
+    return fresh;
+}
+
+fn isolate_type_params(c: i64, f: i64) -> i64 {
+    let params = nb(c, f);
+    let mut i: i64 = 0;
+    while i < list_len(c, params) {
+        let name = list_at(c, params, i);
+        if ni(c, name, NI_TYPEKIND) == 4 {
+            let mut first = f;
+            while first > 0 && npos(c, first - 1) >= npos(c, f) {
+                first = first - 1;
+            }
+            let fresh = scope_type(c, name, first, f);
+            vset(cx(c, CX_LISTS), params + 1 + i, fresh);
+        }
+        i = i + 1;
     }
     return 0;
 }
@@ -377,19 +415,35 @@ fn struct_def(c: i64, name: i64) -> i64 {
     return ni(c, s, NI_TYPENODE);
 }
 
-// The type name `name` stands for, through `type A = B;` aliases.
-fn type_canon(c: i64, name: i64) -> i64 {
-    let mut s = name;
+// References have the same representation as their referents. Bound
+// traversal by the node count so cyclic aliases stay unresolved.
+fn ty_unwrap(c: i64, t: i64) -> i64 {
+    let mut u = t;
     let mut depth: i64 = 0;
-    while depth < 16 && ni(c, s, NI_TYPEKIND) == 4 {
-        let t = ni(c, s, NI_TYPENODE);
-        if nk(c, t) != T_CUSTOM {
-            return s;
+    while u >= 0 {
+        if nk(c, u) == T_REF {
+            u = na(c, u);
+        } else if nk(c, u) == T_CUSTOM && ni(c, na(c, u), NI_TYPEKIND) == 4 {
+            u = ni(c, na(c, u), NI_TYPENODE);
+        } else {
+            return u;
         }
-        s = na(c, t);
         depth = depth + 1;
+        if depth > node_count(c) {
+            return -1;
+        }
     }
-    return s;
+    return -1;
+}
+
+fn type_canon(c: i64, name: i64) -> i64 {
+    if ni(c, name, NI_TYPEKIND) == 4 {
+        let t = ty_unwrap(c, ni(c, name, NI_TYPENODE));
+        if t >= 0 && nk(c, t) == T_CUSTOM {
+            return na(c, t);
+        }
+    }
+    return name;
 }
 
 // Index of `field` among the fields of struct node `s`, or -1.
