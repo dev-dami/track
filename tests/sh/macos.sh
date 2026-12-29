@@ -1,21 +1,21 @@
 # macOS targets (`--target x86_64-macos` / `aarch64-macos`, compiler/src/
 # macho.trk, rt/os/macos.trk; docs/native.md "Mach-O layout"): structural
 # checks only, nothing here runs Mac code (CI's macos jobs do).
-# tests/tools/macho_check.py (independent of macho.trk) re-parses every
-# image and recomputes its code signature hashes; llvm-objdump, when
-# present, must parse headers, binds and code without a complaint.
-# Commands run from the repository root.
+# tests/tools/macho_check.trk (a Track program, independent of macho.trk,
+# built with the trackc under test) re-parses every image and recomputes its
+# code signature hashes; llvm-objdump, when present, must parse headers,
+# binds and code without a complaint. Commands run from the repository root.
 
-need_py() {
-    have python3 || skip "python3 not found"
-}
-
+# The independent checker, built once per test into the scratch directory.
 macho_check() {
-    cap python3 "$ROOT/tests/tools/macho_check.py" "$@"
+    if [ ! -x "$T/macho_check" ]; then
+        in_repo "$TRACKC" build "$ROOT/tests/tools/macho_check.trk" -o "$T/macho_check"
+        rc_ok "tests/tools/macho_check.trk builds"
+    fi
+    cap "$T/macho_check" "$@"
 }
 
 t_macos_hello_is_a_signed_macho() {
-    need_py
     local a want
     for a in x86_64 aarch64; do
         in_repo "$TRACKC" build --target $a-macos examples/hello.trk -o "$T/hello_$a"
@@ -31,7 +31,6 @@ t_macos_hello_is_a_signed_macho() {
 }
 
 t_macos_examples_and_trackc_pass_the_checker() {
-    need_py
     local a e s n=0
     for a in x86_64 aarch64; do
         for e in $(trk_files "$ROOT/examples") "$ROOT/compiler/src/main.trk"; do
@@ -65,13 +64,21 @@ t_macos_objdump_parses_headers_binds_and_code() {
 }
 
 t_macos_checker_catches_a_changed_page() {
-    need_py
     in_repo "$TRACKC" build --target x86_64-macos examples/hello.trk -o "$T/h"
     rc_ok "build"
     printf '\220' | dd of="$T/h" bs=1 seek=20000 conv=notrunc 2>/dev/null
     macho_check "$T/h"
     rc_is 1 "a changed page fails"
     has "$OUT" "hash mismatch" "message"
+}
+
+t_macos_checker_catches_a_changed_magic() {
+    in_repo "$TRACKC" build --target x86_64-macos examples/hello.trk -o "$T/h"
+    rc_ok "build"
+    printf '\221' | dd of="$T/h" bs=1 seek=0 conv=notrunc 2>/dev/null
+    macho_check "$T/h"
+    rc_is 1 "a changed magic fails"
+    has "$OUT" "not MH_MAGIC_64" "message"
 }
 
 t_macos_build_is_deterministic() {
@@ -84,7 +91,6 @@ t_macos_build_is_deterministic() {
 }
 
 t_macos_extern_binds_the_as_symbol() {
-    need_py
     cat >"$T/ext.trk" <<'EOF2'
 extern "libSystem.B.dylib" fn my_pid() -> i32 as "getpid";
 fn main() -> i64 { print(my_pid() > 0); return 0; }

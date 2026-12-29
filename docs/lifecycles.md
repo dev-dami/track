@@ -604,9 +604,9 @@ frees none, which is about 400 MB of fresh pages. `perf report` of
 native structs shows the top kernel symbols are `clear_page_rep`,
 `sync_regs` and `__alloc_pages`.
 
-**Prototype: hand-placed `structs`.** Kept out of the tree; reproduce
-with `build/l0proto/mk.py` and `run.sh`, which hand-edited the output of
-the backend that existed then. All 4 variants print identical output.
+**Prototype: hand-placed `structs`.** Kept out of the tree; it hand-edited
+the output of the backend that existed then, under a scratch directory that
+is gone. All 4 variants print identical output.
 
 | variant | what changed | wall ms | faults | user Mcyc |
 |---|---|---|---|---|

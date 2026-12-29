@@ -149,9 +149,11 @@ SuperBlob (0xfade0cc0) with one CodeDirectory (0xfade0c02, version
 0x20400, flags `adhoc | linker-signed`, no special slots, identifier =
 the output file name), SHA-256 (computed in Track) of every 4 KiB page of
 the file up to the signature, `codeLimit` = the signature offset, exec
-segment = `__TEXT` (main binary). `tests/tools/macho_check.py` re-parses
+segment = `__TEXT` (main binary). `tests/tools/macho_check.trk`, a Track
+program written from the same headers and not from `macho.trk`, re-parses
 an image independently and recomputes every hash; `tests/sh/macos.sh`
-runs it over hello, the examples and trackc for both macOS targets.
+builds it with the trackc under test and runs it over hello, the examples
+and trackc for both macOS targets.
 
 Not checked off a Mac: running. CI's `macos` job runs the cross-built
 binaries on an Intel runner (x86_64-macos) and an Apple-silicon one

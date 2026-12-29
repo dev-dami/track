@@ -1,0 +1,870 @@
+// tests/tools/macho_check.trk — independent structural checker for the Mach-O
+// executables trackc writes (docs/native.md, "Mach-O layout").
+//
+//   build/bootstrap/stage3/trackc build tests/tools/macho_check.trk -o macho_check
+//   macho_check FILE...
+//
+// Written from Apple's <mach-o/loader.h>, <mach-o/nlist.h> and the
+// code-signing blob formats, not from compiler/src/macho.trk, so a bug in the
+// writer has to be made twice to pass. It checks the header, the segments and
+// sections (in the file, page-aligned, not overlapping), LC_MAIN inside
+// __text, the dyld bind opcodes (every __got slot bound exactly once, to the
+// symbol the indirect symbol table names, from a loaded dylib), and the ad-hoc
+// code signature: SuperBlob, CodeDirectory fields, and every SHA-256 page hash
+// recomputed. Prints one "ok FILE: ..." line per good file; on the first
+// problem in a file it prints "FAIL FILE: ..." and exits 1.
+
+// ------------------------------------------------------------ word vectors
+
+fn vnew() -> i64 { return track_i64_collection_new(16); }
+fn vlen(v: i64) -> i64 { return track_i64_collection_len(v); }
+fn vpush(v: i64, x: i64) -> i64 { return track_i64_collection_push(v, x); }
+fn vget(v: i64, i: i64) -> i64 { return track_i64_collection_get(v, i); }
+fn vset(v: i64, i: i64, x: i64) -> i64 { return track_i64_collection_set(v, i, x); }
+
+fn sb_new() -> i64 { return track_sb_new(); }
+fn sb_add(b: i64, s: i64) -> i64 { return track_sb_push(b, s); }
+fn sb_byte(b: i64, x: i64) -> i64 { return track_sb_push_byte(b, x); }
+fn sb_int(b: i64, n: i64) -> i64 { return track_sb_push_int(b, n); }
+fn sb_text(b: i64) -> i64 { return track_sb_str(b); }
+
+fn text_eq(a: i64, b: i64) -> bool { return str_eq(a, b); }
+fn text_cat(a: i64, b: i64) -> i64 { return str_concat(a, b); }
+fn text_cat3(a: i64, b: i64, c: i64) -> i64 { return text_cat(text_cat(a, b), c); }
+fn text_of_int(n: i64) -> i64 { return int_to_str(n); }
+
+fn hex_digit(d: i64) -> i64 { return str_char_at("0123456789abcdef", d); }
+
+// "0x1b": the C `%#x` of a non-negative word.
+fn hex0x(n: i64) -> i64 {
+    if n == 0 {
+        return "0x0";
+    }
+    let b = sb_new();
+    sb_add(b, "0x");
+    let mut shift: i64 = 60;
+    let mut started = false;
+    while shift >= 0 {
+        let d = (n >> shift) & 15;
+        if d != 0 || started {
+            sb_byte(b, hex_digit(d));
+            started = true;
+        }
+        shift = shift - 4;
+    }
+    return sb_text(b);
+}
+
+// ---------------------------------------------------------------- failures
+//
+// `e` is a one-word vector holding the current failure message; `need` sets
+// it and answers false instead of throwing.
+
+fn need(e: i64, cond: bool, msg: i64) -> bool {
+    if cond {
+        return true;
+    }
+    vset(e, 0, msg);
+    return false;
+}
+
+fn fail_text(e: i64) -> i64 { return vget(e, 0); }
+
+// --------------------------------------------------------- the file image
+//
+// `f` is [address of the bytes, length]: the whole file, read once. Bytes are
+// loaded through `b8`, so a NUL inside the image is not the end of anything.
+
+fn load_file(path: i64, f: i64) -> bool {
+    let n = file_size(path);
+    if n < 0 {
+        return false;
+    }
+    vpush(f, track_file_read(path));
+    vpush(f, n);
+    return true;
+}
+
+fn flen(f: i64) -> i64 { return vget(f, 1); }
+
+fn b8(f: i64, at: i64) -> i64 {
+    if at < 0 || at >= vget(f, 1) {
+        return 0;
+    }
+    return load8(vget(f, 0) + at);
+}
+
+fn rd16(f: i64, at: i64) -> i64 { return b8(f, at) | (b8(f, at + 1) << 8); }
+fn rd32(f: i64, at: i64) -> i64 {
+    return b8(f, at) | (b8(f, at + 1) << 8) | (b8(f, at + 2) << 16) | (b8(f, at + 3) << 24);
+}
+fn rd64(f: i64, at: i64) -> i64 { return rd32(f, at) | (rd32(f, at + 4) << 32); }
+fn be32(f: i64, at: i64) -> i64 {
+    return (b8(f, at) << 24) | (b8(f, at + 1) << 16) | (b8(f, at + 2) << 8) | b8(f, at + 3);
+}
+fn be64(f: i64, at: i64) -> i64 { return (be32(f, at) << 32) | be32(f, at + 4); }
+
+// A fixed-width name field: up to `limit` bytes, up to the first NUL.
+fn field_name(f: i64, at: i64, limit: i64) -> i64 {
+    let b = sb_new();
+    let mut i: i64 = 0;
+    while i < limit {
+        let c = b8(f, at + i);
+        if c == 0 {
+            break;
+        }
+        sb_byte(b, c);
+        i = i + 1;
+    }
+    return sb_text(b);
+}
+
+// A NUL-terminated string at `at` (strtab entries and dylib names).
+fn cstr(f: i64, at: i64) -> i64 {
+    let b = sb_new();
+    let mut i: i64 = at;
+    while i < vget(f, 1) {
+        let c = b8(f, i);
+        if c == 0 {
+            break;
+        }
+        sb_byte(b, c);
+        i = i + 1;
+    }
+    return sb_text(b);
+}
+
+// ---------------------------------------------------------------- SHA-256
+//
+// FIPS 180-4, over a byte range of the image: `sha256` answers a 32-word
+// vector of digest bytes.
+
+const M32 = 0xFFFFFFFF;
+
+fn rotr(x: i64, n: i64) -> i64 {
+    let v = x & M32;
+    return ((v >> n) | (v << (32 - n))) & M32;
+}
+
+// The 64 round constants.
+fn sha_k() -> i64 {
+    let k = vnew();
+    let mut i: i64 = 0;
+    while i < 64 {
+        vpush(k, 0);
+        i = i + 1;
+    }
+    vset(k, 0, 0x428a2f98); vset(k, 1, 0x71374491); vset(k, 2, 0xb5c0fbcf); vset(k, 3, 0xe9b5dba5);
+    vset(k, 4, 0x3956c25b); vset(k, 5, 0x59f111f1); vset(k, 6, 0x923f82a4); vset(k, 7, 0xab1c5ed5);
+    vset(k, 8, 0xd807aa98); vset(k, 9, 0x12835b01); vset(k, 10, 0x243185be); vset(k, 11, 0x550c7dc3);
+    vset(k, 12, 0x72be5d74); vset(k, 13, 0x80deb1fe); vset(k, 14, 0x9bdc06a7); vset(k, 15, 0xc19bf174);
+    vset(k, 16, 0xe49b69c1); vset(k, 17, 0xefbe4786); vset(k, 18, 0x0fc19dc6); vset(k, 19, 0x240ca1cc);
+    vset(k, 20, 0x2de92c6f); vset(k, 21, 0x4a7484aa); vset(k, 22, 0x5cb0a9dc); vset(k, 23, 0x76f988da);
+    vset(k, 24, 0x983e5152); vset(k, 25, 0xa831c66d); vset(k, 26, 0xb00327c8); vset(k, 27, 0xbf597fc7);
+    vset(k, 28, 0xc6e00bf3); vset(k, 29, 0xd5a79147); vset(k, 30, 0x06ca6351); vset(k, 31, 0x14292967);
+    vset(k, 32, 0x27b70a85); vset(k, 33, 0x2e1b2138); vset(k, 34, 0x4d2c6dfc); vset(k, 35, 0x53380d13);
+    vset(k, 36, 0x650a7354); vset(k, 37, 0x766a0abb); vset(k, 38, 0x81c2c92e); vset(k, 39, 0x92722c85);
+    vset(k, 40, 0xa2bfe8a1); vset(k, 41, 0xa81a664b); vset(k, 42, 0xc24b8b70); vset(k, 43, 0xc76c51a3);
+    vset(k, 44, 0xd192e819); vset(k, 45, 0xd6990624); vset(k, 46, 0xf40e3585); vset(k, 47, 0x106aa070);
+    vset(k, 48, 0x19a4c116); vset(k, 49, 0x1e376c08); vset(k, 50, 0x2748774c); vset(k, 51, 0x34b0bcb5);
+    vset(k, 52, 0x391c0cb3); vset(k, 53, 0x4ed8aa4a); vset(k, 54, 0x5b9cca4f); vset(k, 55, 0x682e6ff3);
+    vset(k, 56, 0x748f82ee); vset(k, 57, 0x78a5636f); vset(k, 58, 0x84c87814); vset(k, 59, 0x8cc70208);
+    vset(k, 60, 0x90befffa); vset(k, 61, 0xa4506ceb); vset(k, 62, 0xbef9a3f7); vset(k, 63, 0xc67178f2);
+    return k;
+}
+
+// One block: `w` holds the block's first 16 big-endian words on entry and the
+// expanded 64-word schedule on return; `h` is the 8-word chaining state.
+fn sha_compress(h: i64, k: i64, w: i64) -> i64 {
+    let mut i: i64 = 16;
+    while i < 64 {
+        let x = vget(w, i - 15);
+        let y = vget(w, i - 2);
+        let s0 = rotr(x, 7) ^ rotr(x, 18) ^ (x >> 3);
+        let s1 = rotr(y, 17) ^ rotr(y, 19) ^ (y >> 10);
+        vset(w, i, (vget(w, i - 16) + s0 + vget(w, i - 7) + s1) & M32);
+        i = i + 1;
+    }
+    let mut a = vget(h, 0);
+    let mut b = vget(h, 1);
+    let mut c = vget(h, 2);
+    let mut d = vget(h, 3);
+    let mut e = vget(h, 4);
+    let mut f = vget(h, 5);
+    let mut g = vget(h, 6);
+    let mut hh = vget(h, 7);
+    let mut r: i64 = 0;
+    while r < 64 {
+        let s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+        let ch = (e & f) ^ ((e ^ M32) & g);
+        let t1 = (hh + s1 + ch + vget(k, r) + vget(w, r)) & M32;
+        let s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = (s0 + maj) & M32;
+        hh = g;
+        g = f;
+        f = e;
+        e = (d + t1) & M32;
+        d = c;
+        c = b;
+        b = a;
+        a = (t1 + t2) & M32;
+        r = r + 1;
+    }
+    vset(h, 0, (vget(h, 0) + a) & M32);
+    vset(h, 1, (vget(h, 1) + b) & M32);
+    vset(h, 2, (vget(h, 2) + c) & M32);
+    vset(h, 3, (vget(h, 3) + d) & M32);
+    vset(h, 4, (vget(h, 4) + e) & M32);
+    vset(h, 5, (vget(h, 5) + f) & M32);
+    vset(h, 6, (vget(h, 6) + g) & M32);
+    vset(h, 7, (vget(h, 7) + hh) & M32);
+    return 0;
+}
+
+// SHA-256 of bytes [from, to) of the image: 32 digest bytes.
+fn sha256(f: i64, k: i64, from: i64, to: i64) -> i64 {
+    let h = vnew();
+    vpush(h, 0x6a09e667); vpush(h, 0xbb67ae85); vpush(h, 0x3c6ef372); vpush(h, 0xa54ff53a);
+    vpush(h, 0x510e527f); vpush(h, 0x9b05688c); vpush(h, 0x1f83d9ab); vpush(h, 0x5be0cd19);
+    let w = vnew();
+    let mut i: i64 = 0;
+    while i < 64 {
+        vpush(w, 0);
+        i = i + 1;
+    }
+    let mut at = from;
+    while at + 64 <= to {
+        i = 0;
+        while i < 16 {
+            vset(w, i, be32(f, at + 4 * i));
+            i = i + 1;
+        }
+        sha_compress(h, k, w);
+        at = at + 64;
+    }
+    // The tail: the remaining bytes, 0x80, zeros, then the length in bits.
+    let tail = vnew();
+    while at < to {
+        vpush(tail, b8(f, at));
+        at = at + 1;
+    }
+    vpush(tail, 128);
+    while vlen(tail) % 64 != 56 {
+        vpush(tail, 0);
+    }
+    let bits = (to - from) * 8;
+    i = 56;
+    while i >= 0 {
+        vpush(tail, (bits >> i) & 255);
+        i = i - 8;
+    }
+    let mut q: i64 = 0;
+    while q < vlen(tail) {
+        i = 0;
+        while i < 16 {
+            let o = q + 4 * i;
+            vset(w, i, (vget(tail, o) << 24) | (vget(tail, o + 1) << 16) | (vget(tail, o + 2) << 8) | vget(tail, o + 3));
+            i = i + 1;
+        }
+        sha_compress(h, k, w);
+        q = q + 64;
+    }
+    let out = vnew();
+    i = 0;
+    while i < 8 {
+        vpush(out, (vget(h, i) >> 24) & 255);
+        vpush(out, (vget(h, i) >> 16) & 255);
+        vpush(out, (vget(h, i) >> 8) & 255);
+        vpush(out, vget(h, i) & 255);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ------------------------------------------------------------------ layout
+
+const LC_SEGMENT_64 = 0x19;
+const LC_SYMTAB = 0x2;
+const LC_DYSYMTAB = 0xB;
+const LC_LOAD_DYLIB = 0xC;
+const LC_LOAD_DYLINKER = 0xE;
+const LC_UUID = 0x1B;
+const LC_CODE_SIGNATURE = 0x1D;
+const LC_BUILD_VERSION = 0x32;
+const LC_DYLD_INFO_ONLY = 0x80000022;
+const LC_MAIN = 0x80000028;
+
+const MH_MAGIC_64 = 0xFEEDFACF;
+const CPU_X86_64 = 0x01000007;
+const CPU_ARM64 = 0x0100000C;
+const PAGE = 0x4000;
+
+const SEGS = 6;   // name, vmaddr, vmsize, fileoff, filesize, initprot
+const SECTS = 7;  // sectname, segname, addr, size, offset, flags, reserved1
+
+fn nsegs(segs: i64) -> i64 { return vlen(segs) / SEGS; }
+fn nsects(sects: i64) -> i64 { return vlen(sects) / SECTS; }
+
+fn seg(segs: i64, i: i64, k: i64) -> i64 { return vget(segs, i * SEGS + k); }
+fn sect(sects: i64, i: i64, k: i64) -> i64 { return vget(sects, i * SECTS + k); }
+
+// How many load commands of type `cmd`, and the offset of the first.
+fn cmd_count(cmds: i64, cmd: i64) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: i64 = 0;
+    while i < vlen(cmds) {
+        if vget(cmds, i) == cmd {
+            n = n + 1;
+        }
+        i = i + 2;
+    }
+    return n;
+}
+
+fn cmd_off(cmds: i64, cmd: i64) -> i64 {
+    let mut i: i64 = 0;
+    while i < vlen(cmds) {
+        if vget(cmds, i) == cmd {
+            return vget(cmds, i + 1);
+        }
+        i = i + 2;
+    }
+    return -1;
+}
+
+// Index of the first segment or section named `name`, or -1.
+fn seg_index(segs: i64, name: i64) -> i64 {
+    let mut i: i64 = 0;
+    while i < nsegs(segs) {
+        if text_eq(seg(segs, i, 0), name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn sect_index(sects: i64, name: i64) -> i64 {
+    let mut i: i64 = 0;
+    while i < nsects(sects) {
+        if text_eq(sect(sects, i, 0), name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn sect_count(sects: i64, name: i64) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: i64 = 0;
+    while i < nsects(sects) {
+        if text_eq(sect(sects, i, 0), name) {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn dylib_index(dylibs: i64, name: i64) -> i64 {
+    let mut i: i64 = 0;
+    while i < vlen(dylibs) {
+        if text_eq(vget(dylibs, i), name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// The load commands, the segments, the sections and the dylibs of the image.
+fn parse_commands(f: i64, e: i64, segs: i64, sects: i64, dylibs: i64, cmds: i64) -> bool {
+    let ncmds = rd32(f, 16);
+    let sizeofcmds = rd32(f, 20);
+    let mut off: i64 = 32;
+    let mut c: i64 = 0;
+    while c < ncmds {
+        let cmd = rd32(f, off);
+        let size = rd32(f, off + 4);
+        if !need(e, size % 8 == 0 && size >= 8, text_cat("load command size ", text_of_int(size))) {
+            return false;
+        }
+        vpush(cmds, cmd);
+        vpush(cmds, off);
+        if cmd == LC_SEGMENT_64 {
+            let name = field_name(f, off + 8, 16);
+            let va = rd64(f, off + 24);
+            let vs = rd64(f, off + 32);
+            let fo = rd64(f, off + 40);
+            let fs = rd64(f, off + 48);
+            let initp = rd32(f, off + 60);
+            let ns = rd32(f, off + 64);
+            if !need(e, size == 72 + 80 * ns, text_cat("segment ", text_cat(name, " size"))) {
+                return false;
+            }
+            vpush(segs, name);
+            vpush(segs, va);
+            vpush(segs, vs);
+            vpush(segs, fo);
+            vpush(segs, fs);
+            vpush(segs, initp);
+            let mut k: i64 = 0;
+            while k < ns {
+                let s = off + 72 + 80 * k;
+                let sn = field_name(f, s, 16);
+                let sg = field_name(f, s + 16, 16);
+                let a = rd64(f, s + 32);
+                let sz = rd64(f, s + 40);
+                let so = rd32(f, s + 48);
+                let al = rd32(f, s + 52);
+                let fl = rd32(f, s + 64);
+                let r1 = rd32(f, s + 68);
+                if !need(e, text_eq(sg, name), text_cat3("section ", sn, text_cat(" in ", name))) {
+                    return false;
+                }
+                if !need(e, va <= a && a + sz <= va + vs, text_cat("section ", text_cat(sn, " outside its segment"))) {
+                    return false;
+                }
+                if !need(e, so - fo == a - va, text_cat("section ", text_cat(sn, " file/address mismatch"))) {
+                    return false;
+                }
+                if !need(e, a % (1 << al) == 0, text_cat("section ", text_cat(sn, " misaligned"))) {
+                    return false;
+                }
+                vpush(sects, sn);
+                vpush(sects, sg);
+                vpush(sects, a);
+                vpush(sects, sz);
+                vpush(sects, so);
+                vpush(sects, fl);
+                vpush(sects, r1);
+                k = k + 1;
+            }
+        } else if cmd == LC_LOAD_DYLIB {
+            vpush(dylibs, cstr(f, off + rd32(f, off + 8)));
+        }
+        off = off + size;
+        c = c + 1;
+    }
+    return need(e, off == 32 + sizeofcmds, "sizeofcmds");
+}
+
+// The dyld bind opcodes: every bind names a __got slot, once.
+fn check_binds(f: i64, e: i64, segs: i64, sects: i64, dylibs: i64, cmds: i64, syms: i64) -> bool {
+    let le = nsegs(segs) - 1;
+    let di = cmd_off(cmds, LC_DYLD_INFO_ONLY) + 8;
+    let bind_off = rd32(f, di + 8);
+    let bind_size = rd32(f, di + 12);
+    if !need(e, rd32(f, di + 4) == 0 || rd32(f, di) >= seg(segs, le, 3), "rebase info outside __LINKEDIT") {
+        return false;
+    }
+    let want_addr = vnew();
+    let want_name = vnew();
+    let want_ord = vnew();
+    let got = sect_index(sects, "__got");
+    let nslot = sect(sects, got, 3) / 8;
+    let mut k: i64 = 0;
+    while k < nslot {
+        let idx = rd32(f, rd32(f, cmd_off(cmds, LC_DYSYMTAB) + 8 + 48) + 4 * (sect(sects, got, 6) + k));
+        let name = vget(syms, idx * 3);
+        let ty = vget(syms, idx * 3 + 1);
+        let desc = vget(syms, idx * 3 + 2);
+        if !need(e, ty == 1, text_cat3("__got slot ", text_of_int(k), text_cat(" symbol ", text_cat(name, " not undefined-external")))) {
+            return false;
+        }
+        if !need(e, 1 <= desc >> 8 && desc >> 8 <= vlen(dylibs), text_cat("symbol ", text_cat(name, " library ordinal"))) {
+            return false;
+        }
+        vpush(want_addr, sect(sects, got, 2) + 8 * k);
+        vpush(want_name, name);
+        vpush(want_ord, desc >> 8);
+        k = k + 1;
+    }
+    let bound_addr = vnew();
+    let bound_name = vnew();
+    let bound_ord = vnew();
+    let mut ordn: i64 = 0;
+    let sym = vnew();
+    vpush(sym, 0);
+    let mut segno: i64 = -1;
+    let mut segoff: i64 = 0;
+    let stop = bind_off + bind_size;
+    let mut i = bind_off;
+    while i < stop {
+        let op = b8(f, i) & 0xF0;
+        let imm = b8(f, i) & 0x0F;
+        i = i + 1;
+        if op == 0x00 {
+            i = stop;
+        } else if op == 0x10 {
+            ordn = imm;
+        } else if op == 0x20 {
+            let mut v: i64 = 0;
+            let mut s: i64 = 0;
+            let mut more = true;
+            while more {
+                let x = b8(f, i);
+                i = i + 1;
+                v = v | ((x & 0x7F) << s);
+                s = s + 7;
+                if x < 0x80 {
+                    more = false;
+                }
+            }
+            ordn = v;
+        } else if op == 0x40 {
+            let b = sb_new();
+            let mut going = true;
+            while going {
+                let x = b8(f, i);
+                i = i + 1;
+                if x == 0 {
+                    going = false;
+                } else {
+                    sb_byte(b, x);
+                }
+            }
+            vset(sym, 0, sb_text(b));
+        } else if op == 0x50 {
+            if !need(e, imm == 1, text_cat("bind type ", text_of_int(imm))) {
+                return false;
+            }
+        } else if op == 0x70 {
+            segno = imm;
+            let mut v: i64 = 0;
+            let mut s: i64 = 0;
+            let mut more = true;
+            while more {
+                let x = b8(f, i);
+                i = i + 1;
+                v = v | ((x & 0x7F) << s);
+                s = s + 7;
+                if x < 0x80 {
+                    more = false;
+                }
+            }
+            segoff = v;
+        } else if op == 0x90 {
+            if !need(e, segno >= 0 && vget(sym, 0) != 0 && ordn != 0, "incomplete bind") {
+                return false;
+            }
+            let addr = seg(segs, segno, 1) + segoff;
+            let mut seen = false;
+            let mut j: i64 = 0;
+            while j < vlen(bound_addr) {
+                if vget(bound_addr, j) == addr {
+                    seen = true;
+                }
+                j = j + 1;
+            }
+            if !need(e, !seen, text_cat("slot ", text_cat(hex0x(addr), " bound twice"))) {
+                return false;
+            }
+            vpush(bound_addr, addr);
+            vpush(bound_name, vget(sym, 0));
+            vpush(bound_ord, ordn);
+            segoff = segoff + 8;
+        } else {
+            return need(e, false, text_cat("unexpected bind opcode ", hex0x(b8(f, i - 1))));
+        }
+    }
+    if !need(e, vlen(bound_addr) == vlen(want_addr), "binds do not match the __got / indirect symbols") {
+        return false;
+    }
+    let mut k2: i64 = 0;
+    while k2 < vlen(want_addr) {
+        let mut j: i64 = 0;
+        let mut found = false;
+        while j < vlen(bound_addr) {
+            if vget(bound_addr, j) == vget(want_addr, k2) &&
+                text_eq(vget(bound_name, j), vget(want_name, k2)) &&
+                vget(bound_ord, j) == vget(want_ord, k2) {
+                found = true;
+            }
+            j = j + 1;
+        }
+        if !need(e, found, "binds do not match the __got / indirect symbols") {
+            return false;
+        }
+        k2 = k2 + 1;
+    }
+    return true;
+}
+
+// The ad-hoc signature: SuperBlob, CodeDirectory, every page hash. Both
+// blobs are big-endian, unlike the load commands that point at them.
+fn check_signature(f: i64, e: i64, segs: i64, k: i64, cmds: i64, nslot: i64, result: i64) -> bool {
+    let text = seg_index(segs, "__TEXT");
+    let le = nsegs(segs) - 1;
+    let at = cmd_off(cmds, LC_CODE_SIGNATURE) + 8;
+    let cs = rd32(f, at);
+    let cssize = rd32(f, at + 4);
+    if !need(e, cs % 16 == 0 && cs >= seg(segs, le, 3) && cs + cssize == flen(f), "signature placement") {
+        return false;
+    }
+    let blob_len = be32(f, cs + 4);
+    if !need(e, be32(f, cs) == 0xFADE0CC0 && blob_len <= cssize, "SuperBlob") {
+        return false;
+    }
+    let cnt = be32(f, cs + 8);
+    let mut cd: i64 = -1;
+    let mut i: i64 = 0;
+    while i < cnt {
+        let ty = be32(f, cs + 12 + 8 * i);
+        let o = be32(f, cs + 16 + 8 * i);
+        if ty == 0 {
+            cd = cs + o;
+        }
+        i = i + 1;
+    }
+    if !need(e, cd >= 0, "no CodeDirectory slot") {
+        return false;
+    }
+    let cln = be32(f, cd + 4);
+    let ver = be32(f, cd + 8);
+    let cflags = be32(f, cd + 12);
+    let hoff = be32(f, cd + 16);
+    let ioff = be32(f, cd + 20);
+    let ncode = be32(f, cd + 28);
+    let limit = be32(f, cd + 32);
+    if !need(e, be32(f, cd) == 0xFADE0C02, "CodeDirectory magic") {
+        return false;
+    }
+    if !need(e, cflags & 0x20002 == 0x20002, text_cat("flags ", text_cat(hex0x(cflags), " lack adhoc|linker-signed"))) {
+        return false;
+    }
+    if !need(e, b8(f, cd + 36) == 32 && b8(f, cd + 37) == 2 && b8(f, cd + 39) == 12, "not SHA-256 over 4 KiB pages") {
+        return false;
+    }
+    if !need(e, limit == cs, text_cat3("codeLimit ", text_of_int(limit), text_cat(" != signature offset ", text_of_int(cs)))) {
+        return false;
+    }
+    if !need(e, ncode == (limit + 4095) / 4096, "nCodeSlots") {
+        return false;
+    }
+    if !need(e, cd + cln <= cs + blob_len, "CodeDirectory past the SuperBlob") {
+        return false;
+    }
+    if ver >= 0x20400 {
+        let base = be64(f, cd + 64);
+        let lim = be64(f, cd + 72);
+        let segflags = be64(f, cd + 80);
+        if !need(e, base == seg(segs, text, 3) && lim == seg(segs, text, 4) && segflags & 1 != 0,
+            "exec segment != __TEXT") {
+            return false;
+        }
+    }
+    let mut p: i64 = 0;
+    while p < ncode {
+        let from = 4096 * p;
+        let mut to = 4096 * (p + 1);
+        if to > limit {
+            to = limit;
+        }
+        let h = sha256(f, k, from, to);
+        let mut d: i64 = 0;
+        while d < 32 {
+            if !need(e, vget(h, d) == b8(f, cd + hoff + 32 * p + d), text_cat("page ", text_cat(text_of_int(p), " hash mismatch"))) {
+                return false;
+            }
+            d = d + 1;
+        }
+        p = p + 1;
+    }
+    let mut which = "x86_64";
+    if rd32(f, 4) == CPU_ARM64 {
+        which = "arm64";
+    }
+    vset(result, 0, text_cat3(text_cat(which, " "), cstr(f, cd + ioff),
+        text_cat3(", ", text_of_int(nslot), text_cat(" imports, ", text_cat(text_of_int(ncode), " pages hashed")))));
+    return true;
+}
+
+// ---------------------------------------------------------------- one file
+
+fn check(f: i64, e: i64, result: i64) -> bool {
+    let n = flen(f);
+    if !need(e, n >= 32, "short file") {
+        return false;
+    }
+    let magic = rd32(f, 0);
+    let cpu = rd32(f, 4);
+    let ftype = rd32(f, 12);
+    let flags = rd32(f, 24);
+    if !need(e, magic == MH_MAGIC_64, "not MH_MAGIC_64") {
+        return false;
+    }
+    if !need(e, cpu == CPU_X86_64 || cpu == CPU_ARM64, text_cat("cputype ", hex0x(cpu))) {
+        return false;
+    }
+    if !need(e, ftype == 2, "not MH_EXECUTE") {
+        return false;
+    }
+    if !need(e, flags & 0x200085 == 0x200085, text_cat("flags ", text_cat(hex0x(flags), " lack NOUNDEFS|DYLDLINK|TWOLEVEL|PIE"))) {
+        return false;
+    }
+    let segs = vnew();
+    let sects = vnew();
+    let dylibs = vnew();
+    let cmds = vnew();
+    if !parse_commands(f, e, segs, sects, dylibs, cmds) {
+        return false;
+    }
+    let required = vnew();
+    vpush(required, LC_SYMTAB);
+    vpush(required, LC_DYSYMTAB);
+    vpush(required, LC_LOAD_DYLINKER);
+    vpush(required, LC_UUID);
+    vpush(required, LC_BUILD_VERSION);
+    vpush(required, LC_DYLD_INFO_ONLY);
+    vpush(required, LC_MAIN);
+    vpush(required, LC_CODE_SIGNATURE);
+    let mut i: i64 = 0;
+    while i < vlen(required) {
+        let c = vget(required, i);
+        if !need(e, cmd_count(cmds, c) == 1, text_cat("need exactly one load command ", hex0x(c))) {
+            return false;
+        }
+        i = i + 1;
+    }
+    if !need(e, vlen(dylibs) > 0, "no LC_LOAD_DYLIB") {
+        return false;
+    }
+    if !need(e, dylib_index(dylibs, "/usr/lib/libSystem.B.dylib") >= 0, "libSystem not loaded") {
+        return false;
+    }
+    let dl = cmd_off(cmds, LC_LOAD_DYLINKER);
+    if !need(e, text_eq(cstr(f, dl + rd32(f, dl + 8)), "/usr/lib/dyld"), "dylinker") {
+        return false;
+    }
+    let bv = cmd_off(cmds, LC_BUILD_VERSION);
+    let plat = rd32(f, bv + 8);
+    let minos = rd32(f, bv + 12);
+    if !need(e, plat == 1 && minos >= 0xB0000,
+        text_cat3("build version platform ", text_of_int(plat), text_cat(" minos ", hex0x(minos)))) {
+        return false;
+    }
+    // segments
+    let nseg = nsegs(segs);
+    let text = seg_index(segs, "__TEXT");
+    if !need(e, text_eq(seg(segs, 0, 0), "__PAGEZERO") && seg(segs, 0, 3) == 0 && seg(segs, 0, 4) == 0 && seg(segs, 0, 5) == 0, "__PAGEZERO") {
+        return false;
+    }
+    if !need(e, text_eq(seg(segs, nseg - 1, 0), "__LINKEDIT"), "__LINKEDIT last") {
+        return false;
+    }
+    if !need(e, text >= 0, "no __TEXT") {
+        return false;
+    }
+    if !need(e, seg(segs, text, 3) == 0, "__TEXT must map the header") {
+        return false;
+    }
+    let text_va = seg(segs, text, 1);
+    let mut end: i64 = 0;
+    i = 1;
+    while i < nseg {
+        let name = seg(segs, i, 0);
+        let va = seg(segs, i, 1);
+        let vs = seg(segs, i, 2);
+        let fo = seg(segs, i, 3);
+        let fs = seg(segs, i, 4);
+        let prot = seg(segs, i, 5);
+        if !need(e, va % PAGE == 0 && fo % PAGE == 0 && vs % PAGE == 0, text_cat("segment ", text_cat(name, " not page-aligned"))) {
+            return false;
+        }
+        if !need(e, fs <= vs && fo + fs <= n, text_cat("segment ", text_cat(name, " past the file"))) {
+            return false;
+        }
+        if !need(e, fo >= end, text_cat("segment ", text_cat(name, " overlaps"))) {
+            return false;
+        }
+        if !need(e, va - text_va == fo, text_cat("segment ", text_cat(name, " address != file offset + base"))) {
+            return false;
+        }
+        if !need(e, !(prot & 2 != 0 && prot & 4 != 0), text_cat("segment ", text_cat(name, " writable and executable"))) {
+            return false;
+        }
+        end = fo + fs;
+        i = i + 1;
+    }
+    let le = nseg - 1;
+    if !need(e, seg(segs, le, 3) + seg(segs, le, 4) == n, "__LINKEDIT does not end the file") {
+        return false;
+    }
+    let textsec = sect_index(sects, "__text");
+    if !need(e, sect_count(sects, "__text") == 1, "one __text") {
+        return false;
+    }
+    let entry = rd64(f, cmd_off(cmds, LC_MAIN) + 8);
+    if !need(e, sect(sects, textsec, 4) <= entry && entry < sect(sects, textsec, 4) + sect(sects, textsec, 3),
+        "LC_MAIN entry outside __text") {
+        return false;
+    }
+    // symbols and binds
+    let st = cmd_off(cmds, LC_SYMTAB) + 8;
+    let symoff = rd32(f, st);
+    let nsyms = rd32(f, st + 4);
+    let stroff = rd32(f, st + 8);
+    let strsize = rd32(f, st + 12);
+    let syms = vnew();
+    i = 0;
+    while i < nsyms {
+        let strx = rd32(f, symoff + 16 * i);
+        let ty = b8(f, symoff + 16 * i + 4);
+        let desc = rd16(f, symoff + 16 * i + 6);
+        if !need(e, strx < strsize, "symbol name offset") {
+            return false;
+        }
+        vpush(syms, cstr(f, stroff + strx));
+        vpush(syms, ty);
+        vpush(syms, desc);
+        i = i + 1;
+    }
+    let dst = cmd_off(cmds, LC_DYSYMTAB) + 8;
+    if !need(e, rd32(f, dst + 16) + rd32(f, dst + 20) == nsyms, "undefined symbols not last") {
+        return false;
+    }
+    let got = sect_index(sects, "__got");
+    if !need(e, sect_count(sects, "__got") == 1 && sect(sects, got, 5) & 0xFF == 6, "one __got of non-lazy pointers") {
+        return false;
+    }
+    if !check_binds(f, e, segs, sects, dylibs, cmds, syms) {
+        return false;
+    }
+    let k = sha_k();
+    let nslot = sect(sects, got, 3) / 8;
+    if !check_signature(f, e, segs, k, cmds, nslot, result) {
+        return false;
+    }
+    return true;
+}
+
+// -------------------------------------------------------------------- main
+
+fn main() -> i64 {
+    let args = vnew();
+    let mut rc: i64 = 0;
+    let mut i: i64 = 1;
+    while i < os_args_count() {
+        vpush(args, os_arg(i));
+        let path = vget(args, i - 1);
+        let f = vnew();
+        let e = vnew();
+        vpush(e, 0);
+        let result = vnew();
+        vpush(result, 0);
+        if !load_file(path, f) {
+            print(text_cat("FAIL ", text_cat(path, ": cannot read the file")));
+            rc = 1;
+        } else if !check(f, e, result) {
+            print(text_cat("FAIL ", text_cat(path, text_cat(": ", fail_text(e)))));
+            rc = 1;
+        } else {
+            print(text_cat("ok ", text_cat(path, text_cat(": ", vget(result, 0)))));
+        }
+        i = i + 1;
+    }
+    return rc;
+}
