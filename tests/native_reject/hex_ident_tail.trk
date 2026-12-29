@@ -1,0 +1,9 @@
+// `g` is not a hex digit, and must not start a new token.
+
+fn main() -> i64 {
+    let mut g = 0;
+    let x = 0xFFg = 1;
+    print(x);
+    print(g);
+    return 0;
+}

@@ -1,0 +1,6 @@
+// A char literal is one byte.
+
+fn main() -> i64 {
+    print('ab');
+    return 0;
+}

@@ -1,0 +1,6 @@
+// `0x` with no digit after it is a lexer error.
+
+fn main() -> i64 {
+    print(0x);
+    return 0;
+}

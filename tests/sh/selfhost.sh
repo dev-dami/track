@@ -119,7 +119,7 @@ $(ctx)"
 t_checkers_agree_on_accepted_and_rejected_programs() {
     local n
     n=$(verdict_dir "$CASES/verdicts") || exit 1
-    eq "$n" 34 "verdict count"
+    eq "$n" 35 "verdict count"
 }
 
 # A constant `/` or `%` that would trap is E0200; trackc must not fold it.

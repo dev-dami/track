@@ -72,6 +72,13 @@ with u -> user {
 2. **Non-Escaping Guarantee**: A lens reference (`user`) is valid **only** within the lexical boundaries of the `with` block. It cannot be assigned to an outer variable, returned, or stored in a heap structure.
 3. **Zero Lifetime Annotations**: Lens exclusivity is enforced purely by block scope boundaries without lifetime parameter syntax (`'a`).
 
+What the checker enforces: while the lens is active the target cannot be
+moved, borrowed, read or assigned. The `with` body is a block: bindings made in
+it end with it, borrow states update after each statement, and leaving an inner
+lens releases only that lens's target. A lens writes (`user.age = 1`) only if
+its target is a `let mut` binding, a reference (`&T`) or a writable lens;
+otherwise it is read-only. A lens alias itself is never reassigned (§10).
+
 ---
 
 ## 5. Control-Flow Merge Rules & Loop Back-Edge Propagation
@@ -180,6 +187,29 @@ shift amounts are taken modulo 64, `>>` is logical, and `/` or `%` by zero, or o
 `INT64_MIN` by `-1` (the one quotient that does not fit), traps: stdout is flushed,
 then `SIGFPE` (shell status 136; on Windows exit code `0xC0000094`, STATUS_INTEGER_DIVIDE_BY_ZERO). trackc lowers to static x86-64 Linux executables and links
 the runtime written in Track (`compiler/rt/`); see [docs/bootstrap.md](docs/bootstrap.md).
+
+### Operator Precedence
+
+From tightest to loosest. Binary operators on one row are left associative.
+
+| Level | Operators |
+|---|---|
+| 1 | postfix: `.0`, `.method(..)`, `[..]`, call |
+| 2 | unary `-` `!` `*` `&` `&mut` |
+| 3 | `*` `/` `%` |
+| 4 | `+` `-` |
+| 5 | `<<` `>>` |
+| 6 | `&` |
+| 7 | `^` |
+| 8 | `\|` |
+| 9 | `==` `!=` `<` `>` `<=` `>=` |
+| 10 | `&&` |
+| 11 | `\|\|` |
+| 12 | `..` (does not chain) |
+
+The bitwise levels follow Rust, C and Go: `1 | 2 & 4` is `1 | (2 & 4)`.
+Comparisons are looser than all of them, as in Rust and unlike C, so
+`x & 1 == 1` is `(x & 1) == 1`.
 
 ## 12. Diagnostics & Error Reporting
 

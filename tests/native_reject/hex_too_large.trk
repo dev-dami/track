@@ -1,0 +1,6 @@
+// 0xFFFFFFFFFFFFFFFF does not fit in an i64, like a too-large decimal.
+
+fn main() -> i64 {
+    print(0xFFFFFFFFFFFFFFFF);
+    return 0;
+}

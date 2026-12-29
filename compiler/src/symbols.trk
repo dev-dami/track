@@ -65,6 +65,8 @@ fn const_eval(c: i64, n: i64) -> (i64, i64) {
         if op == OP_MOD { return (1, l % r); }
         if op == OP_BAND { return (1, l & r); }
         if op == OP_BOR { return (1, l | r); }
+        // xor as `(l | r) - (l & r)`: the seed compiler has no `^` yet
+        if op == OP_BXOR { return (1, (l | r) - (l & r)); }
         if op == OP_SHL { return (1, l << (r & 63)); }
         if op == OP_SHR { return (1, l >> (r & 63)); }
         if op == OP_EQ { return (1, bool_word(l == r)); }
