@@ -1,0 +1,10 @@
+// A lens of a read-only lens is read-only too.
+fn main() -> void {
+    let xs = [1, 2];
+    with xs -> a {
+        with a -> b {
+            b[0] = 9;
+        }
+    }
+    print(xs[0]);
+}
