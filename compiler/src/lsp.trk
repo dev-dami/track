@@ -714,7 +714,7 @@ fn lsp_warm_check(c: i64, z: i64, tag: i64) -> i64 {
     }
     let path = read_text(lsp_dir(tag, "/path"));
     vset(cx(c, CX_SRCS), 0, text);
-    vset(cx(c, CX_BYTES), 0, text_bytes(text));
+    vset(cx(c, CX_BYTES), 0, text_len(text));
     let first = lex_file(c, 0);
     let root = parse_file(c, first);
     vtrunc(cx(c, CX_TOKS), first * TK_WIDTH);
