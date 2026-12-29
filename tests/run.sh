@@ -90,6 +90,12 @@ while getopts 'j:t:kKlh' opt; do
 done
 shift $((OPTIND - 1))
 
+# The repository keeps Track code only. One `git ls-files` before the first
+# test, so a stray .py/.rs/.ts fails the run instead of sneaking in.
+if [ "$list" = 0 ]; then
+    "$ROOT/scripts/only_track.sh" || exit 1
+fi
+
 ids=$(
     for f in "$here"/sh/*.sh; do
         suite=$(basename "$f" .sh)
