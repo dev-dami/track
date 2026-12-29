@@ -204,12 +204,13 @@ fn collect_symbols_from(c: i64, from: i64) -> i64 {
     return 0;
 }
 
-// Type names are interned globally. Give a shadowing declaration a distinct
-// id once, so calls, life analysis and native emission all see the same scope
-// even when the checker has no active generic instantiation. The parser
-// appends a statement's children contiguously before their parent.
-fn scope_type(c: i64, name: i64, first: i64, last: i64) -> i64 {
-    let fresh = intern(c, text_cat3(name_text(c, name), "#", text_of_int(first)));
+// Type names are interned globally. A declaration that shadows an alias gets
+// an id of its own, `name#node`, written into every type position of nodes
+// `first`..`last` (the parser appends a construct's nodes contiguously), so
+// the checker, life analysis and ngen all see the same scope. No source name
+// contains `#`; messages cut it off (`source_name`).
+fn scope_type(c: i64, name: i64, decl: i64, first: i64, last: i64) -> i64 {
+    let fresh = intern(c, text_cat3(name_text(c, name), "#", text_of_int(decl)));
     let mut i = first;
     while i <= last {
         let k = nk(c, i);
@@ -221,18 +222,38 @@ fn scope_type(c: i64, name: i64, first: i64, last: i64) -> i64 {
     return fresh;
 }
 
-fn isolate_type_params(c: i64, f: i64) -> i64 {
-    let params = nb(c, f);
+// `name` without the suffix scope_type gives a shadowing type name.
+fn source_name(c: i64, name: i64) -> i64 {
+    let text = name_text(c, name);
+    let bytes = text_bytes(text);
     let mut i: i64 = 0;
-    while i < list_len(c, params) {
-        let name = list_at(c, params, i);
+    while i < vlen(bytes) {
+        if vget(bytes, i) == 35 {
+            return str_substr(text, 0, i);
+        }
+        i = i + 1;
+    }
+    return text;
+}
+
+// A type parameter of `f` shadows a type alias of the same name.
+fn isolate_type_params(c: i64, f: i64) -> i64 {
+    let generics = nb(c, f);
+    let mut i: i64 = 0;
+    while i < list_len(c, generics) {
+        let name = list_at(c, generics, i);
         if ni(c, name, NI_TYPEKIND) == 4 {
-            let mut first = f;
-            while first > 0 && npos(c, first - 1) >= npos(c, f) {
-                first = first - 1;
+            // f's nodes follow those of the item parsed before it
+            let items = cx(c, CX_ITEMS);
+            let mut first: i64 = 0;
+            let mut j: i64 = 0;
+            while j < vlen(items) {
+                if vget(items, j) < f && vget(items, j) >= first {
+                    first = vget(items, j) + 1;
+                }
+                j = j + 1;
             }
-            let fresh = scope_type(c, name, first, f);
-            vset(cx(c, CX_LISTS), params + 1 + i, fresh);
+            vset(cx(c, CX_LISTS), generics + 1 + i, scope_type(c, name, f, first, f));
         }
         i = i + 1;
     }
@@ -415,12 +436,26 @@ fn struct_def(c: i64, name: i64) -> i64 {
     return ni(c, s, NI_TYPENODE);
 }
 
-// References have the same representation as their referents. Bound
-// traversal by the node count so cyclic aliases stay unresolved.
+// The type name `name` stands for, through `type A = B;` aliases.
+fn type_canon(c: i64, name: i64) -> i64 {
+    let mut s = name;
+    let mut depth: i64 = 0;
+    while depth < 16 && ni(c, s, NI_TYPEKIND) == 4 {
+        let t = ni(c, s, NI_TYPENODE);
+        if nk(c, t) != T_CUSTOM {
+            return s;
+        }
+        s = na(c, t);
+        depth = depth + 1;
+    }
+    return s;
+}
+
+// `t` with references and type aliases removed, or -1 for an alias cycle.
 fn ty_unwrap(c: i64, t: i64) -> i64 {
     let mut u = t;
     let mut depth: i64 = 0;
-    while u >= 0 {
+    while u >= 0 && depth < 32 {
         if nk(c, u) == T_REF {
             u = na(c, u);
         } else if nk(c, u) == T_CUSTOM && ni(c, na(c, u), NI_TYPEKIND) == 4 {
@@ -429,14 +464,14 @@ fn ty_unwrap(c: i64, t: i64) -> i64 {
             return u;
         }
         depth = depth + 1;
-        if depth > node_count(c) {
-            return -1;
-        }
     }
     return -1;
 }
 
-fn type_canon(c: i64, name: i64) -> i64 {
+// The type name a pattern written with `name` tests for. References are
+// transparent to patterns, so an alias of `&P` names P here (not in
+// type_canon: a value of that alias is a borrow, not a P).
+fn pattern_canon(c: i64, name: i64) -> i64 {
     if ni(c, name, NI_TYPEKIND) == 4 {
         let t = ty_unwrap(c, ni(c, name, NI_TYPENODE));
         if t >= 0 && nk(c, t) == T_CUSTOM {
@@ -444,6 +479,24 @@ fn type_canon(c: i64, name: i64) -> i64 {
         }
     }
     return name;
+}
+
+// Operand e of a pattern node is 1 when the checker proved that every value
+// reaching it has the type the pattern names (`mark_proven`). Only then may
+// ngen emit reads the pattern's own name does not already ask for.
+fn pattern_proven(c: i64, p: i64) -> bool { return ne(c, p) == 1; }
+
+// The K_STRUCT node struct pattern `p` reads its fields by, or -1 (it then
+// tests and binds nothing). An alias is followed only on a proven subject.
+fn pattern_struct_def(c: i64, p: i64) -> i64 {
+    let mut name = na(c, p);
+    if pattern_proven(c, p) {
+        name = pattern_canon(c, name);
+    }
+    if ni(c, name, NI_TYPEKIND) != 3 {
+        return -1;
+    }
+    return ni(c, name, NI_TYPENODE);
 }
 
 // Index of `field` among the fields of struct node `s`, or -1.
