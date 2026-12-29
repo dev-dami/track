@@ -76,7 +76,7 @@ const CK_CONSTSLOTS = 35; // variable slots of the top-level constants
 const CK_TOPLETS = 36;    // names of script locals, for diagnostics after their scope closes
 const CK_SCRIPT = 37;     // checking top-level statements, including their nested blocks
 const CK_IMPORTS = 38;    // single-item std imports: alias name -> exported name
-const CK_CARRIED = 39;     // names borrowed only by way of an earlier iteration of a loop
+const CK_CARRIED = 39;     // names only a merge of paths added to a borrow (see `merge_borrows`)
 const CK_SLOTS = 40;
 
 fn ck(c: i64, slot: i64) -> i64 { return vget(cx(c, CX_CHK), slot); }
@@ -2482,7 +2482,7 @@ fn check_if(c: i64, n: i64) -> i64 {
             then_state = vget(then_vals, ti * 2);
         }
         let else_state = vget(uelse, m * 2);
-        // (a lock an earlier iteration holds may sit on one branch only)
+        // (a lock only a merge added may sit on one branch only)
         let carried = then_state != ST_SPENT && else_state != ST_SPENT && prov_has(ck(c, CK_CARRIED), vf(c, slot, V_NAME));
         if slot_visible(c, slot) && then_state != else_state && !carried && !then_div && !else_div {
             let name = vf(c, slot, V_NAME);
@@ -2532,7 +2532,6 @@ fn check_loop_body(c: i64, n: i64, cond: i64, body: i64, pre: i64, long_message:
     vset(loop_, LP_PRE, pre);
     let outer = ck(c, CK_LOOP);
     mark_jump_list(c, body);
-    let carried = vlen(ck(c, CK_CARRIED));
     let mut walks: i64 = 0;
     let mut again = true;
     while again {
@@ -2560,7 +2559,6 @@ fn check_loop_body(c: i64, n: i64, cond: i64, body: i64, pre: i64, long_message:
             return cfail(c, n, "References are passed along too many times in this loop to check.");
         }
     }
-    vtrunc(ck(c, CK_CARRIED), carried);
     restore(c, pre);
     let exits = vget(loop_, LP_EXITS);
     let mut k: i64 = 0;
@@ -2597,7 +2595,6 @@ fn carry_borrows(c: i64, loop_: i64) -> bool {
                     let one = vnew();
                     vpush(one, vget(prov, j));
                     merge_borrows(c, slot, one);
-                    vpush(ck(c, CK_CARRIED), vget(prov, j));
                     grew = true;
                 }
                 j = j + 1;
@@ -2626,12 +2623,21 @@ fn prov_has(prov: i64, name: i64) -> bool {
 }
 
 // Adds the names in `prov` (-1: none) to what `slot` may borrow. A new
-// vector: the old one may still be in the undo log.
+// vector: the old one may still be in the undo log. A name added here is
+// borrowed on some path only: it cannot be moved, but `&name` stays legal.
 fn merge_borrows(c: i64, slot: i64, prov: i64) -> i64 {
     if prov < 0 {
         return 0;
     }
     let cur = vf(c, slot, V_BORROWS);
+    let carried = ck(c, CK_CARRIED);
+    let mut i: i64 = 0;
+    while i < vlen(prov) {
+        if !prov_has(cur, vget(prov, i)) {
+            prov_add(carried, vget(prov, i));
+        }
+        i = i + 1;
+    }
     if cur < 0 {
         return set_borrows(c, slot, prov);
     }
@@ -2846,6 +2852,7 @@ fn check_function(c: i64, n: i64, is_macro: bool) -> i64 {
     let saved_lens = ck(c, CK_LENSCOUNT);
     let saved_loop = ck(c, CK_LOOP);
     ck_set(c, CK_LOOP, -1);
+    let saved_carried = vlen(ck(c, CK_CARRIED));
     if is_macro {
         // Macro bodies start from an empty scope (no globals).
         ck_set(c, CK_FLOOR, var_count(c));
@@ -2878,6 +2885,7 @@ fn check_function(c: i64, n: i64, is_macro: bool) -> i64 {
     restore(c, pre);
     ck_set(c, CK_LENSCOUNT, saved_lens);
     ck_set(c, CK_LOOP, saved_loop);
+    vtrunc(ck(c, CK_CARRIED), saved_carried);
     return 0;
 }
 

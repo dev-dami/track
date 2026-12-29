@@ -312,7 +312,7 @@ t_lifecycle_lookalikes_check_clean() {
         trackc_in "$T" check "$f"
         rc_ok "$(stem "$f") rejected"
     done
-    eq "$n" 15 "case count"
+    eq "$n" 16 "case count"
 }
 
 # A tuple literal that never escapes lives in a stack slot: 20M of them in a
