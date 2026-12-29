@@ -3063,10 +3063,8 @@ fn ng_charat_len(c: i64, ks: i64, len: i64, ix: i64) -> bool {
         }
         x_rmx(b, 15, 182, 0, rs, ri, 0, 0);     // movzx rax, byte [s + i]
     }
-    let done = x_jmp(b);
-    ng_patch_all(c, zero);
-    x_mov_ri(b, 0, 0);
-    x_patch_here(b, done);
+    // out of range: rax = 0 from a cold stub, so the hit falls through
+    ng_cold_back(c, zero, 0, -1, x_here(b));
     return true;
 }
 
