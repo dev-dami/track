@@ -1,0 +1,128 @@
+// Constant array sizes `[T; expr]` and repeat literals `[v; expr]`. A size is
+// any constant expression (folded by const_eval, so it may nest, use hex or
+// xor, and name a constant declared later), and `[v; n]` builds an n-element
+// array of a Copy value, evaluated once. N = 0 and N = 1 hold too, and an
+// array whose size is constant stays a stack cell.
+
+const N = 4 + 4;
+const M = N * 2;
+const HEX = 0x10 ^ 0x03;
+const ZERO = N - N;
+const ONE = 8 / N;
+
+struct Box<T> { value: T }
+
+fn total(a: &[i64; N]) -> i64 {
+    let mut s: i64 = 0;
+    let mut i: i64 = 0;
+    while i < array_len(a) {
+        s = s + a[i];
+        i = i + 1;
+    }
+    return s;
+}
+
+fn wide(a: &[i64; M]) -> i64 {
+    let mut s: i64 = 0;
+    for x in a { s = s + x; }
+    return s;
+}
+
+fn sumval(a: [i64; 3]) -> i64 {
+    return a[0] + a[1] + a[2];
+}
+
+// a type's size allocates nothing, so it may be past the largest repeat
+const HUGE = 100000;
+
+fn big(p: &[u8; 100000]) -> i64 { return p[0]; }
+fn bigger(p: &[u8; HUGE * 2]) -> i64 { return p[0]; }
+
+// a repeat value is evaluated exactly once, also when the count is 0
+fn bump() -> i64 {
+    print(111);
+    return 5;
+}
+
+fn main() -> i64 {
+    let a: [i64; N] = [0, 1, 2, 3, 4, 5, 6, 7];
+    let mut i: i64 = 0;
+    while i < N {
+        print(a[i] * 10 + i);
+        i = i + 1;
+    }
+    print(array_len(&a));
+    print(total(&a));
+
+    // repeat literals of a constant expression, of hex, and of hex ^ xor
+    let r: [i64; N] = [HEX; N];
+    print(r[0]);
+    print(r[N - 1]);
+    let h: [i64; 0x7 ^ 4] = [0x10 ^ 0x03; 3];
+    print(h[0] + h[1] + h[2]);
+    let hexed: [i64; M] = [HEX * 2; M];
+    print(hexed[0] + hexed[M - 1]);
+    print(wide(&hexed));
+    let nested: [u8; N * 2 + 1] = [N - 1; M + 1];
+    print(nested[0]);
+    print(nested[M]);
+
+    // Both sizes give 3, and the shift stays inside the type argument.
+    let boxed: Box<[i64; 1 + 2]> = Box<[i64; 6 >> 1]> { value: [6; 3] };
+    if boxed.value[2] != 6 { return 1; }
+
+    // N = 0 and N = 1
+    let empty: [i64; ZERO] = [];
+    print(array_len(&empty));
+    let none: [i64; ZERO] = [9; ZERO];
+    print(array_len(&none));
+    let one: [i64; ONE] = [4; 1];
+    print(one[0]);
+    let single: [i64; 1] = [7; ONE];
+    print(single[0]);
+
+    // bool values repeat, and every element indexes
+    let flags: [bool; 2] = [true; ONE + 1];
+    if flags[0] { print(1); }
+    if flags[1] { print(2); }
+    let off: [bool; 3] = [false; 3];
+    if off[2] { print(999); } else { print(3); }
+
+    // a repeat literal in a loop: the value is evaluated once per entry
+    let mut k: i64 = 0;
+    while k < 3 {
+        let row: [i64; 3] = [k * 10; 3];
+        print(row[0] + row[1] + row[2]);
+        let mut j: i64 = 0;
+        while j < array_len(&row) {
+            print(row[j] + k);
+            j = j + 1;
+        }
+        k = k + 1;
+    }
+
+    // an array of a const size fills element by element
+    let mut buf: [i64; M] = [0; M];
+    let mut n: i64 = 0;
+    while n < M {
+        buf[n] = n * n;
+        n = n + 1;
+    }
+    let mut s: i64 = 0;
+    for x in &buf { s = s + x; }
+    print(s);
+    print(buf[M - 1]);
+    print(sumval([3; 3]));
+
+    let never: [i64; 0] = [bump(); 0];
+    print(array_len(&never));
+    let gone = [bump(); ZERO];
+    print(array_len(&gone));
+    let thrice: [i64; 1 + 2] = [bump(); 3];
+    print(thrice[0] + thrice[1] + thrice[2]);
+    // a local declared after a size does not shadow the constant in it
+    let before: [i64; ONE + 1] = [2; ONE + 1];
+    let ONE = 40;
+    print(before[1] + ONE);
+    return 0;
+}

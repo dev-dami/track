@@ -2,7 +2,7 @@
 // realloc growth across the small/large boundary and through page-moving
 // growth, shrinking, collections and builders that outgrow 64 KiB, and
 // number formatting edges. The output must be the same with
-// runtime/track_runtime.c, with `--rt=track` and with `--native`.
+// `--rt=track` and with `--native`.
 
 import "std" :: { dealloc };
 

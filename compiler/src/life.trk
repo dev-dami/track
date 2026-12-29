@@ -804,7 +804,7 @@ fn ev(c: i64, s: i64, n: i64) -> i64 {
         }
         return 0;
     }
-    if k == K_ARRAY || k == K_TUPLE {
+    if k == K_ARRAY || k == K_TUPLE || k == K_ARRAY_REP {
         return O_FRESH | ev_list(c, s, na(c, n), 0, 1);
     }
     if k == K_SINIT {
@@ -1052,7 +1052,7 @@ fn scan_calls(c: i64, n: i64, out: i64) -> i64 {
     if k == K_UN {
         return scan_calls(c, nb(c, n), out);
     }
-    if k == K_ARRAY || k == K_TUPLE {
+    if k == K_ARRAY || k == K_TUPLE || k == K_ARRAY_REP {
         return scan_list(c, na(c, n), 0, 1, out);
     }
     if k == K_SINIT {
@@ -1540,7 +1540,7 @@ fn frame_local(c: i64, s: i64, slot: i64) -> bool {
 // union payload literal.
 fn is_literal(c: i64, v: i64) -> bool {
     let k = nk(c, v);
-    if k == K_TUPLE || k == K_ARRAY || k == K_SINIT {
+    if k == K_TUPLE || k == K_ARRAY || k == K_ARRAY_REP || k == K_SINIT {
         return true;
     }
     return k == K_CALL && ni(c, na(c, v), NI_OWNER) >= 0;
@@ -1717,7 +1717,7 @@ fn check_return_escape(c: i64, s: i64, v: i64) -> i64 {
                     place = text_cat3(place, name_text(c, list_at(c, l, i - 1)), "'");
                 } else if k == K_TUPLE {
                     place = text_cat3(" inside the returned tuple (element ", text_of_int(i), ")");
-                } else if k == K_ARRAY {
+                } else if k == K_ARRAY || k == K_ARRAY_REP {
                     place = text_cat3(" inside the returned array (element ", text_of_int(i), ")");
                 } else {
                     place = text_cat3(" inside the returned payload of '", name_text(c, na(c, v)), "'");
@@ -2141,8 +2141,8 @@ fn name_find(c: i64, s: i64) -> i64 {
     return -1;
 }
 
-// Summaries of the runtime functions (checker builtins, runtime/
-// track_runtime.c, compiler/rt). Raw machine builtins (syscall6, load64,
+// Summaries of the runtime functions (checker builtins,
+// compiler/rt). Raw machine builtins (syscall6, load64,
 // store64, load8, store8) are deliberately absent: an argument to them
 // escapes (docs/lifecycles.md §1.1).
 fn rt_summaries(c: i64) -> i64 {
@@ -2854,7 +2854,7 @@ fn pure_node(c: i64, w: i64, n: i64, depth: i64) -> bool {
     if k == K_UN {
         return pure_node(c, w, nb(c, n), depth);
     }
-    if k == K_ARRAY || k == K_TUPLE {
+    if k == K_ARRAY || k == K_TUPLE || k == K_ARRAY_REP {
         return pure_list(c, w, na(c, n), 0, 1, depth);
     }
     if k == K_SINIT {
@@ -2935,7 +2935,7 @@ fn wk(c: i64, w: i64, n: i64, used: bool) -> i64 {
     if k == K_UN {
         return wk(c, w, nb(c, n), true);
     }
-    if k == K_ARRAY || k == K_TUPLE {
+    if k == K_ARRAY || k == K_TUPLE || k == K_ARRAY_REP {
         return wlist(c, w, na(c, n), 0, 1);
     }
     if k == K_SINIT {
@@ -3114,9 +3114,9 @@ fn life_warnings_from(c: i64, first: i64) -> i64 {
 //
 // The placement plan (docs/lifecycles.md §1.5, §3.1): for every
 // allocation site (tuple, struct, array or payload-union literal, and a
-// call whose result is exactly `fresh`) a PLACE and an ENDS point. Both
-// backends read it; neither re-derives it. cgen reads the stack decisions
-// (L8); the other places change no code yet.
+// call whose result is exactly `fresh`) a PLACE and an ENDS point. The
+// backend reads it and does not re-derive it. ngen reads the stack
+// decisions (L8); the other places change no code yet.
 //   stack          life ends in this frame. Literals only, in a `let x =
 //                  lit` block statement with a statement after it. Tuples
 //                  by K2's rule: `x` is afterwards only indexed,
@@ -3128,7 +3128,7 @@ fn life_warnings_from(c: i64, first: i64) -> i64 {
 //                  (PL_CELL_MAX words, PL_FRAME_MAX words per function),
 //                  and `x` is never reassigned a fresh cell (L9: such an
 //                  `x` is heap-autofree, so every cell it held is freed),
-//                  or is only reassigned cells cgen writes in place (L10,
+//                  or is only reassigned cells ngen writes in place (L10,
 //                  mode 4: a flat struct literal or a ret-slot call; the
 //                  site is dumped `stack` with `x`'s ENDS). A `let x =
 //                  f(..)` of a ret-slot function `f` is stack by the same
@@ -3139,14 +3139,14 @@ fn life_warnings_from(c: i64, first: i64) -> i64 {
 //   ret-slot       the literal (or ret-slot call) is returned directly from
 //                  a ret-slot function (`life_ret_slot_fn`): result origin
 //                  exactly `fresh`, a flat struct or tuple type, and every
-//                  `return` such a site. cgen (L10) writes it into the
+//                  `return` such a site. ngen (L10) writes it into the
 //                  caller's cell, passed as a hidden last argument.
 //                  `x = f(..)` of a heap-autofree `x` is dumped
 //                  `heap-autofree`: the result is written into `x`'s cell.
 //   heap-autofree  `let x = site` (a struct, tuple, array or union cell) where
 //                  `x` may also be read through its fields or lent to
 //                  calls whose parameter neither escapes nor flows into the
-//                  result, and every `x = v` builds a fresh cell. cgen
+//                  result, and every `x = v` builds a fresh cell. ngen
 //                  (L9) frees the old cell at each `x = v` and the last one
 //                  when the block is left (end, or `return`). `deep` (dump)
 //                  marks sites whose free also runs drop glue.
@@ -3160,8 +3160,8 @@ fn life_warnings_from(c: i64, first: i64) -> i64 {
 //   heap           everything else, including anything uncertain.
 // ENDS is the position of the last mention of `x` (stack and autofree),
 // the `return` (ret-slot), or -1 (heap: no end is planned).
-// Names resolve as cgen's scopes do (`bind`/`scope_end`), so the
-// reassignment rule matches the local cgen binds.
+// Names resolve as ngen's scopes do (`bind`/`scope_end`), so the
+// reassignment rule matches the local ngen binds.
 
 const PL_NONE = 0;
 const PL_STACK = 1;
@@ -3654,7 +3654,7 @@ fn pl_site_kind(c: i64, n: i64) -> i64 {
     let k = nk(c, n);
     if k == K_TUPLE { return 1; }
     if k == K_SINIT { return 2; }
-    if k == K_ARRAY { return 3; }
+    if k == K_ARRAY || k == K_ARRAY_REP { return 3; }
     if k != K_CALL {
         return 0;
     }
@@ -3717,7 +3717,7 @@ fn rets_walk(c: i64, n: i64, out: i64) -> i64 {
     if k == K_ADDR || k == K_TINDEX || k == K_FIELD { return rets_walk(c, na(c, n), out); }
     if k == K_CALL { return rets_list(c, nb(c, n), 0, 1, out); }
     if k == K_MACROCALL { rets_list(c, nb(c, n), 0, 1, out); return rets_list(c, nc(c, n), 0, 1, out); }
-    if k == K_TUPLE || k == K_ARRAY { return rets_list(c, na(c, n), 0, 1, out); }
+    if k == K_TUPLE || k == K_ARRAY || k == K_ARRAY_REP { return rets_list(c, na(c, n), 0, 1, out); }
     if k == K_SINIT { return rets_list(c, nb(c, n), 1, 2, out); }
     if k == K_INDEX || k == K_RANGE { rets_walk(c, na(c, n), out); return rets_walk(c, nb(c, n), out); }
     if k == K_SLICE { rets_walk(c, na(c, n), out); rets_walk(c, nb(c, n), out); return rets_walk(c, nc(c, n), out); }
@@ -3967,7 +3967,7 @@ fn pl_rs_call(c: i64, v: i64) -> bool {
     return life_ret_slot_fn(c, callee_fn(c, na(c, v)));
 }
 
-// True when cgen can write `v` into the cell a local already has: a flat
+// True when ngen can write `v` into the cell a local already has: a flat
 // struct literal (every cell of the type has its size) or a ret-slot call.
 fn pl_in_place(c: i64, v: i64) -> bool {
     if pl_rs_call(c, v) {
@@ -4089,7 +4089,7 @@ fn hd_kind(c: i64, kinds: i64, name: i64, kind: i64) -> i64 {
 }
 
 // The runtime functions whose result is a new object the caller owns,
-// checked against runtime/track_runtime.c and compiler/rt: every Str one
+// checked against compiler/rt: every Str one
 // returns a malloc'd (C) or rt_malloc'd (Track runtime) copy, never a
 // literal, and every handle a new record with its own storage.
 fn hd_kinds(c: i64) -> i64 {
@@ -4324,7 +4324,7 @@ fn hd_scan_fns(c: i64, n: i64, out: i64) -> i64 {
     if k == K_UN {
         return hd_scan_fns(c, nb(c, n), out);
     }
-    if k == K_ARRAY || k == K_TUPLE {
+    if k == K_ARRAY || k == K_TUPLE || k == K_ARRAY_REP {
         return hd_scan_list(c, na(c, n), 0, 1, out);
     }
     if k == K_SINIT {
@@ -4590,7 +4590,7 @@ fn sf_mask(c: i64, n: i64, name: i64, decl: i64, m: i64, inret: bool) -> i64 {
     }
     if k == K_UN { return sf_mask(c, nb(c, n), name, decl, m, false); }
     if k == K_ADDR || k == K_TINDEX { return sf_mask(c, na(c, n), name, decl, m, false); }
-    if k == K_ARRAY || k == K_TUPLE { return sf_list(c, na(c, n), name, decl, m, false, 0, 1); }
+    if k == K_ARRAY || k == K_TUPLE || k == K_ARRAY_REP { return sf_list(c, na(c, n), name, decl, m, false, 0, 1); }
     if k == K_INDEX || k == K_RANGE { return sf_mask(c, nb(c, n), name, decl, sf_mask(c, na(c, n), name, decl, m, false), false); }
     if k == K_SLICE {
         let r = sf_mask(c, nb(c, n), name, decl, sf_mask(c, na(c, n), name, decl, m, false), false);
@@ -4775,7 +4775,7 @@ fn sm_count(c: i64, n: i64, name: i64, w: i64, acc: i64) -> i64 {
         sm_count(c, nb(c, n), name, w, acc);
         return sm_count(c, nc(c, n), name, w, acc);
     }
-    if k == K_ARRAY || k == K_TUPLE { return sm_list(c, na(c, n), name, w, acc, 0, 1); }
+    if k == K_ARRAY || k == K_TUPLE || k == K_ARRAY_REP { return sm_list(c, na(c, n), name, w, acc, 0, 1); }
     if k == K_INDEX || k == K_RANGE {
         sm_count(c, na(c, n), name, w, acc);
         return sm_count(c, nb(c, n), name, w, acc);
@@ -5085,7 +5085,7 @@ fn pl_temp_cell(c: i64, p: i64, v: i64, n: i64, i: i64, is_addr: bool) -> i64 {
     return pl_record(c, p, v, PL_TEMP, npos(c, n));
 }
 
-// The arguments of call `n`, in cgen's order: fresh temporaries are
+// The arguments of call `n`, in ngen's order: fresh temporaries are
 // planned temp-autofree, the rest walked.
 fn pl_call_args(c: i64, p: i64, n: i64) -> i64 {
     let args = nb(c, n);
@@ -5172,7 +5172,7 @@ fn pl_is_name(c: i64, n: i64, name: i64) -> bool {
 // destructuring, matching, and lending to a parameter that mutates. Mode
 // 4 (stack, rewritten in place, card L10) is mode 1 except that every
 // `name = v` must build a flat struct literal or call a ret-slot function,
-// which cgen writes into the cell `name` already has. In every mode but 0
+// which ngen writes into the cell `name` already has. In every mode but 0
 // and 6, `return f(.., name)` and `return f(.., &name)` escape, as ngen
 // refuses them (card L11). Mode 5 (a fresh Str or handle, card L13) only
 // lends `name` to calls `hd_arg_ok` allows, and every `name = v` makes a
@@ -5187,7 +5187,7 @@ fn pl_use_ok(c: i64, n: i64, name: i64, mode: i64) -> bool {
     if k == K_BIN { return pl_use_ok(c, nb(c, n), name, mode) && pl_use_ok(c, nc(c, n), name, mode); }
     if k == K_UN { return pl_use_ok(c, nb(c, n), name, mode); }
     if k == K_ADDR { return pl_use_ok(c, na(c, n), name, mode); }
-    if k == K_ARRAY || k == K_TUPLE { return pl_uses_ok(c, na(c, n), name, mode); }
+    if k == K_ARRAY || k == K_TUPLE || k == K_ARRAY_REP { return pl_uses_ok(c, na(c, n), name, mode); }
     if mode == 3 && (k == K_FIELD || k == K_TINDEX) && pl_chain_of(c, n, name) {
         return pl_member_kept(c, n);
     }
@@ -5374,7 +5374,7 @@ fn pl_last(c: i64, n: i64, name: i64) -> i64 {
     if k == K_FOR { return pl_max(pl_last(c, nb(c, n), name), pl_last_list(c, nc(c, n), name, 0, 1)); }
     if k == K_LET { return pl_last(c, nd(c, n), name); }
     if k == K_LETD { return pl_last(c, nc(c, n), name); }
-    if k == K_ARRAY || k == K_TUPLE { return pl_last_list(c, na(c, n), name, 0, 1); }
+    if k == K_ARRAY || k == K_TUPLE || k == K_ARRAY_REP { return pl_last_list(c, na(c, n), name, 0, 1); }
     if k == K_SINIT { return pl_last_list(c, nb(c, n), name, 1, 2); }
     if k == K_LENS { return pl_max(best, pl_last_list(c, nc(c, n), name, 0, 1)); }
     if k == K_CALL { return pl_last_list(c, nb(c, n), name, 0, 1); }
@@ -5407,7 +5407,7 @@ fn pl_walk_list(c: i64, p: i64, l: i64, from: i64, step: i64) -> i64 {
 }
 
 // Words of the cell a struct, array or payload-union literal builds, or
-// -1 when cgen cannot size it statically.
+// -1 when ngen cannot size it statically.
 fn pl_cell_words(c: i64, v: i64) -> i64 {
     let k = nk(c, v);
     if k == K_SINIT {
@@ -5416,6 +5416,9 @@ fn pl_cell_words(c: i64, v: i64) -> i64 {
             return -1;
         }
         return 1 + list_len(c, nb(c, decl)) / 2;
+    }
+    if k == K_ARRAY_REP {
+        return 1 + nb(c, v);
     }
     if k == K_ARRAY || k == K_TUPLE {
         return 1 + list_len(c, na(c, v));
@@ -5437,7 +5440,8 @@ fn pl_cell_fits(c: i64, p: i64, v: i64) -> bool {
 }
 
 // Plan for `let name = v`, statement `i` of `body` (body < 0: not a block
-// statement cgen's `gen_block` emits, so never stack). Returns the flag
+// statement the backend's block emitter handles, so never stack). Returns
+// the flag
 // `name` is bound with.
 fn pl_let(c: i64, p: i64, body: i64, i: i64, name: i64, v: i64) -> i64 {
     let kind = pl_site_kind(c, v);
@@ -5515,7 +5519,7 @@ fn pl_let(c: i64, p: i64, body: i64, i: i64, name: i64, v: i64) -> i64 {
     return 0;
 }
 
-// Bind a pattern's names as cgen's `bind_pattern_value` does.
+// Bind a pattern's names the way the backend binds them.
 fn pl_bind_pattern(c: i64, p: i64, pat: i64) -> i64 {
     let k = nk(c, pat);
     if k == P_IDENT {
@@ -5556,7 +5560,7 @@ fn pl_bind_pattern(c: i64, p: i64, pat: i64) -> i64 {
     return 0;
 }
 
-// A block cgen emits with `gen_block`: its own scope, and its `let`
+// A block the backend emits: its own scope, and its `let`
 // statements may be stack.
 fn pl_block(c: i64, p: i64, body: i64) -> i64 {
     let mark = vlen(vget(p, PS_BOUND));
@@ -5594,7 +5598,7 @@ fn pl_stmt(c: i64, p: i64, body: i64, i: i64, n: i64) -> i64 {
     return pl_walk(c, p, n);
 }
 
-// The children of `n`, in cgen's order, with cgen's scopes.
+// The children of `n`, in backend order, with the backend's scopes.
 fn pl_parts(c: i64, p: i64, n: i64) -> i64 {
     let k = nk(c, n);
     if k == K_BIN { pl_walk(c, p, nb(c, n)); return pl_walk(c, p, nc(c, n)); }
@@ -5602,7 +5606,7 @@ fn pl_parts(c: i64, p: i64, n: i64) -> i64 {
     if k == K_ADDR || k == K_TINDEX || k == K_FIELD { return pl_walk(c, p, na(c, n)); }
     if k == K_CALL { return pl_call_args(c, p, n); }
     if k == K_MACROCALL { return pl_walk_list(c, p, nb(c, n), 0, 1); }
-    if k == K_TUPLE || k == K_ARRAY { return pl_walk_list(c, p, na(c, n), 0, 1); }
+    if k == K_TUPLE || k == K_ARRAY || k == K_ARRAY_REP { return pl_walk_list(c, p, na(c, n), 0, 1); }
     if k == K_SINIT { return pl_walk_list(c, p, nb(c, n), 1, 2); }
     if k == K_INDEX || k == K_RANGE { pl_walk(c, p, na(c, n)); return pl_walk(c, p, nb(c, n)); }
     if k == K_SLICE { pl_walk(c, p, na(c, n)); pl_walk(c, p, nb(c, n)); return pl_walk(c, p, nc(c, n)); }
@@ -5670,7 +5674,7 @@ fn pl_parts(c: i64, p: i64, n: i64) -> i64 {
         let pat = na(c, n);
         let v = nc(c, n);
         if nk(c, v) == K_TUPLE && nk(c, pat) == P_TUPLE && list_len(c, na(c, v)) == list_len(c, na(c, pat)) {
-            // Destructured on the spot: cgen never builds the cell.
+            // Destructured on the spot: the backend never builds the cell.
             pl_parts(c, p, v);
         } else {
             pl_walk(c, p, v);
@@ -5700,8 +5704,8 @@ fn pl_parts(c: i64, p: i64, n: i64) -> i64 {
     return 0;
 }
 
-// Plan one function (or macro) cgen emits; `prelude` (or -1) holds the
-// top-level statements cgen runs at the start of `main`.
+// Plan one function (or macro) the backend emits; `prelude` (or -1) holds
+// the top-level statements the backend runs at the start of `main`.
 fn pl_function(c: i64, p: i64, f: i64, prelude: i64) -> i64 {
     vset(p, PS_FN, f);
     vset(p, PS_RET, 0);

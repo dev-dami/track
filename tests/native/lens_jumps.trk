@@ -1,0 +1,79 @@
+// Lens field promotion around `break` / `continue` of loops inside the block
+// (card b3). Expected output is derived by hand: the oracle predates them.
+struct P { x: i64, y: i64 }
+
+// break and continue of a loop inside the block
+fn inner() -> void {
+    let mut a = P { x: 0, y: 0 };
+    let mut i: i64 = 0;
+    with a -> l {
+        while i < 100 {
+            i = i + 1;
+            if i == 3 {
+                continue;
+            }
+            if i > 6 {
+                break;
+            }
+            l.x = l.x + i;
+            l.y = l.y + 1;
+        }
+        l.y = l.y * 10;
+    }
+    print(a.x);
+    print(a.y);
+}
+
+// a block per iteration, left by `return` from inside an inner loop
+fn outer() -> i64 {
+    let mut a = P { x: 0, y: 0 };
+    let mut i: i64 = 0;
+    while i < 100 {
+        i = i + 1;
+        with a -> l {
+            let mut j: i64 = 0;
+            while j < 10 {
+                j = j + 1;
+                if j == 2 {
+                    continue;
+                }
+                if j > 4 {
+                    break;
+                }
+                l.x = l.x + i;
+                if l.x > 20 {
+                    l.y = l.y + 1000;
+                    return l.x + l.y;
+                }
+            }
+            l.y = l.y + 1;
+        }
+        a.y = a.y + 100;
+    }
+    return 0;
+}
+
+fn forloop() -> void {
+    let mut a = P { x: 0, y: 0 };
+    for i in 0..4 {
+        with a -> l {
+            for j in 0..10 {
+                if j == i {
+                    break;
+                }
+                l.x = l.x + 1;
+            }
+            if i != 1 {
+                l.y = l.y + l.x;
+            }
+        }
+    }
+    print(a.x);
+    print(a.y);
+}
+
+fn main() -> void {
+    inner();
+    print(outer());
+    forloop();
+}

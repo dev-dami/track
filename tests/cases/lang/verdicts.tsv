@@ -1,6 +1,6 @@
 # name	rc	first stderr line prefix ("-" = no error line)	source (one line)
-# Ported from regression_tests.rs, soundness_tests.rs,
-# logic_and_soundness_strict_tests.rs, checker_tests.rs and cli_tests.rs:
+# Ported from the old stage0 suites (regression, soundness,
+# logic-and-soundness-strict, checker and cli):
 # the Rust stage0 verdict each test asserted, now asserted on `trackc check`
 # with trackc's exact first diagnostic line.
 regression_nested_expressions	0	-	fn main() -> void { let x: i64 = ((10 + 20) * (30 - 5)) / (2 % 1 + 5); print(x); }
@@ -32,7 +32,7 @@ checker_borrow_and_escape	0	-	fn main() -> void { let mut v: Vec = vec_init(10);
 checker_escape_error	1	error[E0200]: Cannot return reference to local variable 'v' (escapes function scope).	fn escape() -> &Vec { let v: Vec = vec_init(10); return &v; }
 checker_enum_and_union_matching	0	-	enum Color { Red, Green, Blue } union Result { Ok(i32), Err } fn main() -> void { let c = Color::Red; match c { Color::Red => print(1), Color::Green => print(2), Color::Blue => print(3), } let r = Result::Ok(42); match r { Result::Ok(val) => print(val), Result::Err => print(0), } }
 checker_type_alias_and_os_api	0	-	type Buffer = []u8; fn main() -> void { let count = os_args_count(); print(count); let exists = dir_exists("src"); }
-checker_extended_char_str_path_api	0	-	fn main() -> void { let is_d = char_is_digit(53); let is_a = char_is_alpha(65); let u = char_to_upper(97); let starts = str_starts_with("compiler", "comp"); let sub = str_substr("hello world", 0, 5); let base = path_basename("/bin/track"); let ext = path_ext("main.trk"); let joined = path_join("src", "lib.rs"); }
+checker_extended_char_str_path_api	0	-	fn main() -> void { let is_d = char_is_digit(53); let is_a = char_is_alpha(65); let u = char_to_upper(97); let starts = str_starts_with("compiler", "comp"); let sub = str_substr("hello world", 0, 5); let base = path_basename("/bin/track"); let ext = path_ext("main.trk"); let joined = path_join("src", "lib.trk"); }
 checker_typo_suggestion	1	error[E0200]: Undefined function 'prnt'. Did you mean 'print'?	fn main() -> void { prnt("Hello"); }
 checker_for_over_scalar_is_rejected	1	error[E0200]: `for` iterates over a range or an array; use `for i in 0..n` to count.	fn main()->i64{ let n=5; for x in n { print(x); } return 0; }
 checker_for_over_range_and_array_ok	0	-	fn main()->i64{ let a=[1,2]; for x in a { print(x); } for i in 0..3 { print(i); } return 0; }

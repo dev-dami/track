@@ -1,0 +1,11 @@
+struct Box<T> { v: T }
+struct Pair<T, U> { a: T, b: U }
+const N = 1;
+
+fn main() -> i64 {
+    let N = 9;
+    let p = Pair<[i64; 1], i64> { a: [3], b: N };
+    let b: Box<Pair<[i64; N], i64>> = Box { v: p };
+    print(b.v.b);
+    return 0;
+}
