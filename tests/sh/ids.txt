@@ -9,6 +9,7 @@ cli/cli_version_reports_1_0_0
 cli/cli_duplicate_function_is_a_diagnostic
 cli/cli_duplicate_function_through_import_is_a_diagnostic
 cli/cli_build_and_run_generics
+cli/cli_ir_dump_lowers_and_verifies
 lang/checker_verdicts
 lang/parser_sources_parse
 lang/bitwise_vs_logical_or_precedence

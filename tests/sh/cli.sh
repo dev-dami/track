@@ -64,3 +64,30 @@ t_cli_build_and_run_generics() {
     observe "$T/gen"
     stdout_is '7\n' "run"
 }
+
+# `trackc ir`: every construct lowers and verifies; the dump is stable text.
+t_cli_ir_dump_lowers_and_verifies() {
+    write "$T/ir.trk" 'struct P { x: i64 }
+union S { Num(i64), None }
+fn pick(n: i64) -> S { if n > 0 && n < 9 { return S::Num(n); } return S::None; }
+fn main() -> i64 {
+    let a = [1, 2];
+    let mut p = P { x: 0 };
+    for i in 0..2 { p.x = p.x + a[i]; }
+    for v in a { p.x = p.x + v; }
+    let x = 1;
+    let x = if x > 0 { let x = 5; x } else { 0 };
+    match pick(p.x) { S::Num(k) if k > x => print(k), _ => print(x) }
+    return 0;
+}
+'
+    trackc_in "$T" ir ir.trk
+    rc_ok "ir"
+    has "$OUT" "fn pick(v0)" "parameters"
+    has "$OUT" "= alloc heap [" "alloc"
+    has "$OUT" "setfield " "field store"
+    lacks "$OUT$ERR" "unlowered" "unlowered"
+    local first=$OUT
+    trackc_in "$T" ir ir.trk
+    eq "$OUT" "$first" "stable"
+}
