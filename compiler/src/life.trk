@@ -2940,39 +2940,6 @@ fn wk(c: i64, w: i64, n: i64, used: bool) -> i64 {
     return 0;
 }
 
-fn type_text(c: i64, t: i64) -> i64 {
-    let k = nk(c, t);
-    if t == ck(c, CK_TY_STRLIT) {
-        return "Str";
-    }
-    if k == T_CUSTOM {
-        return source_name(c, na(c, t));
-    }
-    if k == T_REF {
-        return text_cat("&", type_text(c, na(c, t)));
-    }
-    if k == T_SLICE {
-        return text_cat("[]", type_text(c, na(c, t)));
-    }
-    if k == T_ARRAY {
-        return text_cat3(text_cat("[", type_text(c, na(c, t))), "; ", text_cat(text_of_int(nb(c, t)), "]"));
-    }
-    if k == T_PTR {
-        return text_cat3("ptr<", type_text(c, na(c, t)), ">");
-    }
-    if k == T_PRIM {
-        let p = na(c, t);
-        if p == PRIM_U8 { return "u8"; }
-        if p == PRIM_I8 { return "i8"; }
-        if p == PRIM_I32 { return "i32"; }
-        if p == PRIM_U32 { return "u32"; }
-        if p == PRIM_U64 { return "u64"; }
-        if p == PRIM_BOOL { return "bool"; }
-        return "i64";
-    }
-    return "_";
-}
-
 // W0305: a by-value, non-copy parameter the function only reads and lets
 // die. Generic templates are skipped: taking a `T` by value is the point.
 fn warn_consume_only_reads(c: i64, at: i64) -> i64 {
