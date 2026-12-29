@@ -3526,7 +3526,9 @@ fn ng_prim(c: i64, name: i64, args: i64, count: i64) -> bool {
                 ng_gen(c, handle);
                 base = 0;
             }
-        } else if base >= 0 {
+        } else if base >= 0 && (ik > 0 || !ng_clobbers(c, handle, list_at(c, args, 1))) {
+            // Reading the resident handle after the index is safe only
+            // when the index cannot replace it. Otherwise ng_gen2 saves it.
             ng_gen(c, list_at(c, args, 1));
             index = 0;
         } else {
