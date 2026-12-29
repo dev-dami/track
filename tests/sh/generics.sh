@@ -77,3 +77,24 @@ fn read<U>(b: Box<(&U, []U)>) {}'
     trackc check "$T/known.trk"
     rc_ok "owner type parameters"
 }
+
+t_parameter_shadow() {
+    write "$T/shadow.trk" 'struct T<X> { val: X }
+struct Box<T> { val: T }
+fn identity<T>(x: T) -> T { return x; }
+fn main() {
+    let a = T<i64> { val: 7 };
+    let b = Box<i64> { val: identity(a.val) };
+    print(b.val);
+}'
+    trackc_in "$T" run shadow.trk
+    rc_ok "local type parameters shadow a template"
+    stdout_is '7\n' "global template outside the declarations"
+
+    write "$T/bare.trk" 'struct T<X> { val: X }
+fn identity<T>(x: T) -> T { return x; }
+fn bad(x: T) {}'
+    trackc check "$T/bare.trk"
+    rc_is 1 "bare template"
+    has "$ERR" "Type 'T' expects 1 type argument(s) but got 0." "bare template"
+}
