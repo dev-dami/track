@@ -61,7 +61,8 @@ const CK_INSTS = 21;     // instantiation keys already queued (see `note_instant
 const CK_PENDING = 22;   // queued instantiations: (fn node, bindings vector) pairs
 const CK_TY_OPAQUE = 23; // stand-in for a generic argument whose type is linear or unknown
 const CK_LIFE = 24;      // life.trk: lifecycle summary table
-const CK_SLOTS = 25;
+const CK_NOSUGGEST = 25; // (name, function count) pairs whose scan found no near name
+const CK_SLOTS = 26;
 
 fn ck(c: i64, slot: i64) -> i64 { return vget(cx(c, CX_CHK), slot); }
 fn ck_set(c: i64, slot: i64, v: i64) -> i64 { return vset(cx(c, CX_CHK), slot, v); }
@@ -1245,10 +1246,20 @@ fn check_call_target(c: i64, n: i64, name: i64) -> i64 {
     if fn_known(c, name) || fn_known(c, target) {
         return 0;
     }
+    // An unknown name with no near match passes (a runtime symbol), and may
+    // be called often: scan once per name while the table is unchanged.
+    let names = ck(c, CK_FNNAMES);
+    let seen = ck(c, CK_NOSUGGEST);
+    let mut q: i64 = 0;
+    while q < vlen(seen) {
+        if vget(seen, q) == name && vget(seen, q + 1) == vlen(names) {
+            return 0;
+        }
+        q = q + 2;
+    }
     let target_text = name_text(c, target);
     let target_len = text_len(target_text);
     let target_bytes = text_bytes(target_text);
-    let names = ck(c, CK_FNNAMES);
     let mut best: i64 = -1;
     let mut best_dist: i64 = 3;
     let mut i: i64 = 0;
@@ -1267,6 +1278,8 @@ fn check_call_target(c: i64, n: i64, name: i64) -> i64 {
     if best >= 0 {
         cfail(c, n, text_cat3("Undefined function ", quoted(c, name), text_cat3(". Did you mean ", quoted(c, best), "?")));
     }
+    vpush(seen, name);
+    vpush(seen, vlen(names));
     return 0;
 }
 
@@ -2356,6 +2369,7 @@ fn checker_init(c: i64) -> i64 {
     ck_set(c, CK_LENSLOCK, vnew());
     ck_set(c, CK_PARAMS, vnew());
     ck_set(c, CK_FNNAMES, vnew_cap(1024));
+    ck_set(c, CK_NOSUGGEST, vnew());
     ck_set(c, CK_UNDO, vnew_cap(1024));
     ck_set(c, CK_SEEN, vnew_cap(1024));
     ck_set(c, CK_PRESTATE, vnew_cap(1024));
