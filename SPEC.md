@@ -163,7 +163,7 @@ Generic functions are **templates** monomorphized at call sites.
 - **Inference**: Type parameters are inferred from argument types (variable bindings, literals). Annotate `let x: i64 = ...` when inference is ambiguous.
 - **Monomorphization**: Each distinct instantiation (`identity<i32>`, `identity<i64>`) produces a mangled concrete function (`identity__Ti32`). Call sites are rewritten; only instances are checked and emitted. No boxing, no runtime cost.
 - **Self-hosted backend**: because every value is a machine word (§11), `trackc` emits one C function per generic template; it behaves exactly like the per-instance functions the former Rust compiler emitted.
-- **Limitations (v0.6.0)**: Generic functions are fully supported. Generic structs (`struct Stack<T>`) header-parsing is reserved for a follow-on; `Stack<T>` as a type argument is not yet monomorphized.
+- **Generic structs**: `struct Box<T> { val: T }`, `struct Pair<T, U> { a: T, b: U }`. A type takes all its arguments: `Box<i64>`, `Box<Box<Str>>`; `Box` alone or a wrong count is an error. A literal infers them from its fields (`Box { val: 5 }`) or states them (`Box<i64> { val: 5 }`). Each `Box<X>` is an ordinary struct with `X` for `T`, so moves and drop glue follow `X`: the `Str` in a `Box<Str>` is freed with it. Patterns name the struct without arguments (`Box { val: v }`). Generic functions may take and return `Box<T>`.
 
 ---
 
