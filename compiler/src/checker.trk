@@ -1451,6 +1451,7 @@ fn check_if(c: i64, n: i64) -> i64 {
     let else_div = body_diverges(c, nc(c, n));
     let pre = snapshot(c);
     let count = vget(pre, 0);
+    let mark = vget(pre, 1);
     check_body(c, nb(c, n));
     // Only slots written in a branch can differ between the branches.
     let t1 = touched_slots(c, pre, count);
@@ -1461,8 +1462,15 @@ fn check_if(c: i64, n: i64) -> i64 {
         vpush(then_vals, vf(c, vget(t1, a), V_BORROWS));
         a = a + 1;
     }
+    // Neither branch wrote a slot: there is nothing to compare or merge.
+    let then_wrote = vlen(ck(c, CK_UNDO)) != mark;
     restore(c, pre);
     check_body(c, nc(c, n));
+    if !then_wrote && vlen(ck(c, CK_UNDO)) == mark {
+        restore(c, pre);
+        update_borrow_states(c);
+        return 0;
+    }
     let t2 = touched_slots(c, pre, count);
     // u: ascending union of t1 and t2, with then values where t1 has them
     // (-1 = then left the slot at its pre-branch value).
