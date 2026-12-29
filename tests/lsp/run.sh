@@ -320,6 +320,43 @@ printf 'struct Box<T, U> { val: T, other: U }\nfn wrap<T>(x: T) -> Box<T> { retu
 unframe < "$scratch/arity.raw" | grep publishDiagnostics > "$scratch/arity.out" || true
 check import_error_first 'grep -q "expects 2 type argument" "$scratch/arity.out" && grep -q "lib.trk" "$scratch/arity.out"'
 
+# `parity NAME DIR BUFFER`: the diagnostic the LSP publishes for BUFFER (a
+# JSON string body) is the one `trackc check` prints: the same message at the
+# same position, written into the message when it is in an import.
+parity() {
+    printf '%b' "$(printf %s "$3" | sed 's/\\"/"/g')" > "$2/main.trk"
+    { hello; doc didOpen "file://$2/main.trk" "$3"; bye; } |
+        timeout 60 "$trackc" lsp > "$scratch/$1.raw" || true
+    unframe < "$scratch/$1.raw" | grep publishDiagnostics > "$scratch/$1.out" || true
+    (cd "$2" && "$trackc" check main.trk) > "$scratch/$1.cli" 2>&1 || true
+    message=$(sed -n 's/^error\[[A-Z0-9]*\]: //p' "$scratch/$1.cli" | head -1)
+    at=$(sed -n 's/^ *--> //p' "$scratch/$1.cli" | head -1)
+    published="$scratch/$1.out"
+    case $at in
+        main.trk:*)
+            line=${at#*:}
+            want="$message"
+            start="\"start\":{\"line\":$((${line%:*} - 1)),\"character\":$((${line#*:} - 1))}" ;;
+        *)
+            want="$at: $message"
+            start='"start":{"line":0,"character":0}' ;;
+    esac
+    check "$1" '[ -n "$message" ] && grep -qF -- "$want" "$published" &&
+        grep -qF -- "$start" "$published"'
+}
+
+# Array sizes are folded in the order `trackc check` meets them.
+sizes="$scratch/sizes"
+mkdir "$sizes"
+printf 'const N = -1; fn dep_f(a: [i64; N]) -> i64 { return 0; }\n' > "$sizes/dep.trk"
+parity size_order "$sizes" 'import \"dep\";\nconst M = -2;\nfn main() -> i64 { let a: [i64; M] = [1]; return 0; }\n'
+
+# An aliased std import changes what an import's call means.
+aliased="$scratch/aliased"
+mkdir "$aliased"
+printf 'fn dep_f(x: i64) -> i64 { return qxqxz(x); }\n' > "$aliased/dep.trk"
+parity alias_import "$aliased" 'import \"dep\";\nimport \"std/fs\" as qxqxz :: { file_close };\nfn main() -> i64 { return dep_f(0); }\n'
+
 if [ "$update" = 0 ]; then
     echo "lsp sessions: $pass passed, $fail failed"
     [ "$fail" = 0 ]

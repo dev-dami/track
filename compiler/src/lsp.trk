@@ -697,7 +697,9 @@ fn lsp_warm_check(c: i64, z: i64, tag: i64, pre: i64) -> i64 {
     vset(cx(c, CX_SRCS), 0, text);
     vset(cx(c, CX_BYTES), 0, size);
     let first = lex_file(c, 0);
+    vset(c, CX_ROOTLO, node_count(c));
     let root = parse_file(c, first);
+    vset(c, CX_ROOTHI, node_count(c));
     vtrunc(cx(c, CX_TOKS), first * TK_WIDTH);
     let want = lsp_imports(c, root);
     let have = vget(z, 0);
@@ -799,7 +801,8 @@ fn lsp_prefix(c: i64) -> i64 {
 // Whether checking `root` after the imports equals checking it all at once.
 // The buffer must only add functions and constants, after its last file
 // import, under names the imports neither declare nor call: the pass over
-// the imports saw every use they make of any other name.
+// the imports saw every use they make of any other name. No import of it may
+// have an alias or export list, which change what such a use means.
 fn lsp_reusable(c: i64, root: i64) -> bool {
     let table = ck(c, CK_LIFE);
     let callee = vget(table, LT_CALLEE);
@@ -812,6 +815,10 @@ fn lsp_reusable(c: i64, root: i64) -> bool {
         let k = nk(c, item);
         i = i + 1;
         if k == K_USE {
+            // an alias or export list renames what the imports' calls mean
+            if nb(c, item) >= 0 || nc(c, item) >= 0 {
+                return false;
+            }
             if declared && !is_builtin_module(normalize_module_path(na(c, item))) {
                 return false;
             }
