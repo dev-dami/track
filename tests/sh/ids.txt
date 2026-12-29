@@ -24,6 +24,7 @@ generics/composite_members
 generics/instance_result
 generics/long_type_argument
 generics/void_argument
+generics/composite_names
 lang/checker_verdicts
 lang/parser_sources_parse
 lang/bitwise_vs_logical_or_precedence

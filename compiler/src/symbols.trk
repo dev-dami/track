@@ -498,7 +498,20 @@ fn is_type_name(c: i64, name: i64, owner: i64) -> bool {
 }
 
 fn check_known_type(c: i64, t: i64, owner: i64) -> i64 {
-    if nk(c, t) == T_CUSTOM && nb(c, t) < 0 && !is_type_name(c, na(c, t), owner) {
+    let k = nk(c, t);
+    if k == T_REF || k == T_SLICE || k == T_PTR || k == T_ARRAY {
+        return check_known_type(c, na(c, t), owner);
+    }
+    if k == T_TUPLE {
+        let elems = na(c, t);
+        let mut i: i64 = 0;
+        while i < list_len(c, elems) {
+            check_known_type(c, list_at(c, elems, i), owner);
+            i = i + 1;
+        }
+    }
+    // resolve_generics visits each applied type's arguments separately.
+    if k == T_CUSTOM && nb(c, t) < 0 && !is_type_name(c, na(c, t), owner) {
         fail_at(c, npos(c, t), "E0200", text_cat3("Unknown type '", source_name(c, na(c, t)), "'."));
     }
     return 0;

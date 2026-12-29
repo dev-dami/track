@@ -56,3 +56,24 @@ fn main() { let _m = Marker<void> {}; }'
     trackc check "$T/void.trk"
     rc_ok "void type argument"
 }
+
+t_composite_names() {
+    local ty
+    for ty in 'ptr<Missing>' '&Missing' '[]Missing' '[Missing; 1]' '(i64, Missing)'; do
+        write "$T/arg.trk" "struct Box<T> { val: T }
+fn read(b: Box<$ty>) {}"
+        trackc check "$T/arg.trk"
+        rc_is 1 "$ty"
+        has "$ERR" "Unknown type 'Missing'" "$ty"
+    done
+
+    write "$T/field.trk" 'struct Box<T> { val: (T, [ptr<Missing>; 2]) }'
+    trackc check "$T/field.trk"
+    rc_is 1 "template field"
+    has "$ERR" "Unknown type 'Missing'" "template field"
+
+    write "$T/known.trk" 'struct Box<T> { val: (T, [ptr<T>; 2]) }
+fn read<U>(b: Box<(&U, []U)>) {}'
+    trackc check "$T/known.trk"
+    rc_ok "owner type parameters"
+}
