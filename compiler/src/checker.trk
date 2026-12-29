@@ -50,7 +50,7 @@ const CK_TY_BOOL = 10;
 const CK_TY_VOID = 11;
 const CK_TY_STRLIT = 12;
 const CK_TY_I64 = 13;
-const CK_NBORROW = 14;   // slots that ever stored provenance
+const CK_NBORROW = 14;   // slots that hold provenance
 const CK_UNDO = 15;      // undo log: (slot, field, old value) triples
 const CK_NLOCKED = 16;   // slots whose state is ST_LOCKED
 const CK_SEEN = 17;      // scratch: per-slot stamp for touched_slots
@@ -61,7 +61,13 @@ const CK_INSTS = 21;     // instantiation keys already queued (see `note_instant
 const CK_PENDING = 22;   // queued instantiations: (fn node, bindings vector) pairs
 const CK_TY_OPAQUE = 23; // stand-in for a generic argument whose type is linear or unknown
 const CK_LIFE = 24;      // life.trk: lifecycle summary table
-const CK_SLOTS = 25;
+const CK_NOSUGGEST = 25; // (name, function count) pairs whose scan found no near name
+const CK_ID_FREE = 26;       // interned names compared on every call:
+const CK_ID_STR_FREE = 27;   // ids are unique per text, so no string compare
+const CK_ID_VEC_FREE = 28;
+const CK_ID_FILE_CLOSE = 29;
+const CK_ID_ABORT = 30;
+const CK_SLOTS = 31;
 
 fn ck(c: i64, slot: i64) -> i64 { return vget(cx(c, CX_CHK), slot); }
 fn ck_set(c: i64, slot: i64, v: i64) -> i64 { return vset(cx(c, CX_CHK), slot, v); }
@@ -501,6 +507,9 @@ fn truncate_vars(c: i64, count: i64) -> i64 {
         if vf(c, slot, V_STATE) == ST_LOCKED {
             ck_set(c, CK_NLOCKED, ck(c, CK_NLOCKED) - 1);
         }
+        if vf(c, slot, V_BORROWS) >= 0 {
+            ck_set(c, CK_NBORROW, ck(c, CK_NBORROW) - 1);
+        }
         slot = slot - 1;
     }
     vtrunc(vars(c), count * VW);
@@ -508,7 +517,7 @@ fn truncate_vars(c: i64, count: i64) -> i64 {
 }
 
 // Write a snapshotted field (state, type or borrows) without logging,
-// keeping the locked-slot count in step.
+// keeping the locked-slot and borrowing-slot counts in step.
 fn sraw(c: i64, slot: i64, field: i64, x: i64) -> i64 {
     if field == V_STATE {
         let old = vf(c, slot, V_STATE);
@@ -517,6 +526,13 @@ fn sraw(c: i64, slot: i64, field: i64, x: i64) -> i64 {
         }
         if x == ST_LOCKED {
             ck_set(c, CK_NLOCKED, ck(c, CK_NLOCKED) + 1);
+        }
+    } else if field == V_BORROWS {
+        let had = vf(c, slot, V_BORROWS) >= 0;
+        if had && x < 0 {
+            ck_set(c, CK_NBORROW, ck(c, CK_NBORROW) - 1);
+        } else if !had && x >= 0 {
+            ck_set(c, CK_NBORROW, ck(c, CK_NBORROW) + 1);
         }
     }
     return vf_set(c, slot, field, x);
@@ -710,9 +726,6 @@ fn update_borrow_states(c: i64) -> i64 {
 
 fn set_borrows(c: i64, slot: i64, prov: i64) -> i64 {
     sset(c, slot, V_BORROWS, prov);
-    if prov >= 0 {
-        ck_set(c, CK_NBORROW, ck(c, CK_NBORROW) + 1);
-    }
     return 0;
 }
 
@@ -1237,18 +1250,27 @@ fn levenshtein_capped(x: i64, b: i64, cap: i64) -> i64 {
 }
 
 fn check_call_target(c: i64, n: i64, name: i64) -> i64 {
-    let text = name_text(c, name);
-    if text_eq(text, "free") || text_eq(text, "str_free") || text_eq(text, "vec_free") || text_eq(text, "file_close") {
+    if name == ck(c, CK_ID_FREE) || name == ck(c, CK_ID_STR_FREE) || name == ck(c, CK_ID_VEC_FREE) || name == ck(c, CK_ID_FILE_CLOSE) {
         return cfail(c, n, text_cat3(quoted(c, name), " is managed automatically by the compiler.", " Linear types are freed at their spend points — do not call this directly."));
     }
     let target = last_segment(c, name);
     if fn_known(c, name) || fn_known(c, target) {
         return 0;
     }
+    // An unknown name with no near match passes (a runtime symbol), and may
+    // be called often: scan once per name while the table is unchanged.
+    let names = ck(c, CK_FNNAMES);
+    let seen = ck(c, CK_NOSUGGEST);
+    let mut q: i64 = 0;
+    while q < vlen(seen) {
+        if vget(seen, q) == name && vget(seen, q + 1) == vlen(names) {
+            return 0;
+        }
+        q = q + 2;
+    }
     let target_text = name_text(c, target);
     let target_len = text_len(target_text);
     let target_bytes = text_bytes(target_text);
-    let names = ck(c, CK_FNNAMES);
     let mut best: i64 = -1;
     let mut best_dist: i64 = 3;
     let mut i: i64 = 0;
@@ -1267,6 +1289,8 @@ fn check_call_target(c: i64, n: i64, name: i64) -> i64 {
     if best >= 0 {
         cfail(c, n, text_cat3("Undefined function ", quoted(c, name), text_cat3(". Did you mean ", quoted(c, best), "?")));
     }
+    vpush(seen, name);
+    vpush(seen, vlen(names));
     return 0;
 }
 
@@ -1438,6 +1462,7 @@ fn check_if(c: i64, n: i64) -> i64 {
     let else_div = body_diverges(c, nc(c, n));
     let pre = snapshot(c);
     let count = vget(pre, 0);
+    let mark = vget(pre, 1);
     check_body(c, nb(c, n));
     // Only slots written in a branch can differ between the branches.
     let t1 = touched_slots(c, pre, count);
@@ -1448,8 +1473,15 @@ fn check_if(c: i64, n: i64) -> i64 {
         vpush(then_vals, vf(c, vget(t1, a), V_BORROWS));
         a = a + 1;
     }
+    // Neither branch wrote a slot: there is nothing to compare or merge.
+    let then_wrote = vlen(ck(c, CK_UNDO)) != mark;
     restore(c, pre);
     check_body(c, nc(c, n));
+    if !then_wrote && vlen(ck(c, CK_UNDO)) == mark {
+        restore(c, pre);
+        update_borrow_states(c);
+        return 0;
+    }
     let t2 = touched_slots(c, pre, count);
     // u: ascending union of t1 and t2, with then values where t1 has them
     // (-1 = then left the slot at its pre-branch value).
@@ -2034,7 +2066,7 @@ fn check_call_args(c: i64, n: i64) -> i64 {
         return 0;
     }
     let mut sym = target;
-    if text_eq(name_text(c, target), "abort") {
+    if target == ck(c, CK_ID_ABORT) {
         sym = intern(c, "track_abort");
     }
     let want = ni(c, sym, NI_EXTERN);
@@ -2356,6 +2388,12 @@ fn checker_init(c: i64) -> i64 {
     ck_set(c, CK_LENSLOCK, vnew());
     ck_set(c, CK_PARAMS, vnew());
     ck_set(c, CK_FNNAMES, vnew_cap(1024));
+    ck_set(c, CK_NOSUGGEST, vnew());
+    ck_set(c, CK_ID_FREE, intern(c, "free"));
+    ck_set(c, CK_ID_STR_FREE, intern(c, "str_free"));
+    ck_set(c, CK_ID_VEC_FREE, intern(c, "vec_free"));
+    ck_set(c, CK_ID_FILE_CLOSE, intern(c, "file_close"));
+    ck_set(c, CK_ID_ABORT, intern(c, "abort"));
     ck_set(c, CK_UNDO, vnew_cap(1024));
     ck_set(c, CK_SEEN, vnew_cap(1024));
     ck_set(c, CK_PRESTATE, vnew_cap(1024));
