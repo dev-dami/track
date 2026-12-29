@@ -48,6 +48,8 @@ fn usage() -> i64 {
     err("    trackc --version                       Show version info\n");
     err("\nOPTIONS:\n");
     err("    --deny-warnings  exit 1 when any warning is reported\n");
+    err("    --all-defined  with check: also fail on a call no module defines (as build does),\n");
+    err("                   without loading the runtime or generating code\n");
     err("    --target <arch>-<os>  build/run/check for x86_64|aarch64 - linux|macos|windows\n");
     err("                     (also TRACKC_TARGET; default: the host; every pair builds)\n");
     return 0;
@@ -99,6 +101,23 @@ fn load_checked(path: i64, with_rt: bool) -> i64 {
         collect_symbols_from(c, from);
     }
     return c;
+}
+
+// The runtime sources `load_checked` loads (every module, only the target's
+// OS layer): `check --all-defined` reads their function names instead of
+// loading them.
+fn rt_module_texts() -> i64 {
+    let texts = vnew();
+    let os_file = text_cat3("rt/os/", target_os_name(), ".trk");
+    let mut m: i64 = 0;
+    while m < rt_module_count() {
+        let name = rt_module_name(m);
+        if !text_starts(name, "rt/os/") || text_eq(name, os_file) {
+            vpush(texts, rt_module_source(m));
+        }
+        m = m + 1;
+    }
+    return texts;
 }
 
 // Print the warnings found while checking. They never change the exit
@@ -320,7 +339,7 @@ fn file_arg_index() -> i64 {
             i = i + 2;
         } else if text_eq(a, "--target") {
             i = i + 2;
-        } else if text_starts(a, "--target=") || text_starts(a, "--rt=") || text_eq(a, "--native") || text_eq(a, "--deny-warnings") || text_eq(a, "--place") || text_eq(a, "-g") || text_eq(a, "--symbols") {
+        } else if text_starts(a, "--target=") || text_starts(a, "--rt=") || text_eq(a, "--native") || text_eq(a, "--deny-warnings") || text_eq(a, "--all-defined") || text_eq(a, "--place") || text_eq(a, "-g") || text_eq(a, "--symbols") {
             i = i + 1;
         } else {
             return i;
@@ -576,6 +595,9 @@ fn main() -> i64 {
         check_target_known();
         let path = require_file();
         let c = front_end(path);
+        if has_flag("--all-defined") {
+            check_all_defined(c, rt_module_texts(), text_eq(target_os_name(), "linux"));
+        }
         let n = cx(c, CX_NWARN);
         if n > 0 {
             out(text_cat3("✓ Check passed: ", path, text_cat3(" (", warning_count_text(n), ")\n")));

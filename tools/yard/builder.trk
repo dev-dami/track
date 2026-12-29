@@ -223,6 +223,62 @@ fn link_image(trackc: i64, root: i64, files: i64, dir: i64, out: i64) -> i64 {
     return e;
 }
 
+// Check `files` as the one image `yard build` links, without building it:
+// write the generated root to `<dir>/_yard_root.trk` and `trackc check
+// --all-defined` it from the project root. Returns "" on success, else
+// trackc's error.
+fn check_image(trackc: i64, root: i64, files: i64, dir: i64) -> i64 {
+    if make_dirs(dir) != 0 {
+        return text_cat3("Failed to create '", dir, "'");
+    }
+    let root_file = join(dir, "_yard_root.trk");
+    if write_text(root_file, root_source(root, files)) != 0 {
+        return text_cat3("Failed to write '", root_file, "'");
+    }
+    let errf = join(dir, "_yard_check.err");
+    let mut sink = " >/dev/null 2>";
+    if on_windows() {
+        sink = " >nul 2>";
+    }
+    let run = text_cat3(text_cat3(sq(trackc), " check --all-defined ", sq(root_file)), sink, sq(errf));
+    let cmd = text_cat(cd_and(root), run);
+    let status = shell(cmd);
+    let e = text_trim(read_text(errf));
+    file_remove(errf);
+    if status == 0 {
+        return "";
+    }
+    if text_len(e) == 0 {
+        return "check failed";
+    }
+    return e;
+}
+
+// `trackc check` each file, in parallel; add "<file>: <error>" to `errors`
+// for every one that fails.
+fn check_files(trackc: i64, files: i64, errors: i64) -> i64 {
+    if vlen(files) == 0 {
+        return 0;
+    }
+    let cmds = vnew();
+    let mut i: i64 = 0;
+    while i < vlen(files) {
+        vpush(cmds, text_cat3(sq(trackc), " check ", sq(vget(files, i))));
+        i = i + 1;
+    }
+    let work = scratch_path("check");
+    let statuses = run_parallel(work, cmds);
+    i = 0;
+    while i < vlen(files) {
+        if vget(statuses, i) != 0 {
+            vpush(errors, text_cat3(vget(files, i), ": ", job_error(work, i)));
+        }
+        i = i + 1;
+    }
+    remove_tree(work);
+    return 0;
+}
+
 // Returns "" on success, else the error message.
 fn build(root: i64, m: i64) -> i64 {
     outln(text_cat3(text_cat3("  Building ", vget(m, M_NAME), " v"), vget(m, M_VERSION), ""));
@@ -359,44 +415,39 @@ fn check(root: i64, m: i64) -> i64 {
         return "No .trk source files found";
     }
     let trackc = trackc_path();
-    let cmds = vnew();
+    // Test sources are their own entry points, so each is checked on its own.
+    // Every other module is checked once, as the one image `yard build` links:
+    // that fails exactly when build would, with no code generated. Only when
+    // it fails are the modules checked one by one, to name each failing file.
+    let tests = vnew();
+    let modules = vnew();
     let mut i: i64 = 0;
     while i < vlen(files) {
-        vpush(cmds, text_cat3(sq(trackc), " check ", sq(vget(files, i))));
+        if is_test_source(src_dir, vget(files, i)) {
+            vpush(tests, vget(files, i));
+        } else {
+            vpush(modules, vget(files, i));
+        }
         i = i + 1;
     }
-    let work = scratch_path("check");
-    let statuses = run_parallel(work, cmds);
     let errors = vnew();
-    i = 0;
-    while i < vlen(files) {
-        if vget(statuses, i) != 0 {
-            vpush(errors, text_cat3(vget(files, i), ": ", job_error(work, i)));
-        }
-        i = i + 1;
+    check_files(trackc, tests, errors);
+    let mut bad: i64 = "";
+    if vlen(modules) > 0 {
+        let image_dir = scratch_path("link");
+        bad = check_image(trackc, root, modules, image_dir);
+        remove_tree(image_dir);
     }
-    remove_tree(work);
+    if text_len(bad) > 0 {
+        let before = vlen(errors);
+        check_files(trackc, modules, errors);
+        // Every file passes alone: the image's own error (an undefined or
+        // duplicate function), unless a test source already failed.
+        if vlen(errors) == 0 && before == 0 {
+            vpush(errors, text_cat3(src_dir, ": ", bad));
+        }
+    }
     sort_texts(errors);
-    // Then compile the modules `yard build` links, as one image, so check
-    // fails exactly when build would (an undefined or duplicate function).
-    if vlen(errors) == 0 {
-        let modules = vnew();
-        i = 0;
-        while i < vlen(files) {
-            if !is_test_source(src_dir, vget(files, i)) {
-                vpush(modules, vget(files, i));
-            }
-            i = i + 1;
-        }
-        if vlen(modules) > 0 {
-            let link_dir = scratch_path("link");
-            let linked = link_image(trackc, root, modules, link_dir, join(link_dir, "image"));
-            remove_tree(link_dir);
-            if text_len(linked) > 0 {
-                vpush(errors, text_cat3(src_dir, ": ", linked));
-            }
-        }
-    }
     if vlen(errors) == 0 {
         outln(text_cat3(text_cat("✓ Check passed (", text_of_int(vlen(files))), " file", text_cat(plural(vlen(files)), ")")));
         return "";

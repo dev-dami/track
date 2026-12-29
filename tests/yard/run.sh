@@ -274,6 +274,51 @@ in_dir "$P" "$Y" add >"$WORK/cli.out" 2>&1
 check "add usage" contains "$WORK/cli.out" "Usage: yard add <package>"
 finish
 
+# lint rejects a call to a function no module defines, as build does, and
+# prints the same message; it passes once a module defines it.
+begin lint_catches_undefined
+P="$WORK/lintu/app"
+mkdir -p "$WORK/lintu"
+check "init" "$Y" init "$P"
+echo 'fn helper(x: i32) -> i32 { return x+1; }' >"$P/src/h.trk"
+echo 'fn main() -> void { print(missing(2)); }' >"$P/src/main.trk"
+in_dir "$P" "$Y" lint >"$WORK/lintu.out" 2>&1
+check "lint fails" test $? = 1
+check "lint names the function" contains "$WORK/lintu.out" "undefined function 'missing'"
+echo 'fn missing(x: i32) -> i32 { return x*2; }' >"$P/src/m.trk"
+in_dir "$P" "$Y" lint >"$WORK/lintu2.out" 2>&1
+check "lint passes once defined" test $? = 0
+check "lint reports the pass" contains "$WORK/lintu2.out" "No issues found"
+finish
+
+# lint asks trackc for one check of the whole image and nothing else: no
+# `trackc build`, so no codegen, and 12 modules stay far under a build.
+begin lint_skips_codegen
+P="$WORK/nogen/app"
+mkdir -p "$WORK/nogen"
+check "init" "$Y" init "$P"
+for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    echo "fn helper$i(x: i32) -> i32 { return x+$i; }" >"$P/src/h$i.trk"
+done
+printf 'fn main() -> void { print(helper1(1)+helper12(12)); }\n' >"$P/src/main.trk"
+LOG="$WORK/nogen/log"
+SHIM="$WORK/nogen/trackc"
+{
+    printf '#!/bin/sh\n'
+    printf 'echo "$@" >> %s\n' "$LOG"
+    printf 'exec %s "$@"\n' "$TRACKC"
+} >"$SHIM"
+chmod +x "$SHIM"
+check "lint (recording trackc)" bash -c "cd '$P' && TRACKC='$SHIM' '$Y' lint"
+check "one trackc call" test "$(grep -c '' "$LOG")" = 1
+check "that call is check --all-defined" grep -q '^check --all-defined ' "$LOG"
+check "no build" bash -c "! grep -q '^build' '$LOG'"
+start=$(date +%s%N)
+in_dir "$P" "$Y" lint >/dev/null 2>&1
+elapsed=$(( ($(date +%s%N) - start) / 1000000 ))
+check "lint of 13 modules under 20 s (took ${elapsed} ms)" test "$elapsed" -lt 20000
+finish
+
 echo
 echo "yard: $pass passed, $fail failed"
 [ $fail = 0 ] || { echo "failed:$failed"; exit 1; }
