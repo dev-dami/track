@@ -1,7 +1,7 @@
 # Lifecycle dumps, placement plans, auto-free and the K3 regressions.
-# Port of tests/selfhost_tests.rs from life_dumps_match_goldens through
+# Port of the stage0 selfhost suite from life_dumps_match_goldens through
 # int64_min_div_minus_one_flushes_on_every_backend. trackc runs from the
-# repository root and built programs run from it too, as under cargo.
+# repository root and built programs run from it too, as the old runner did.
 # UPDATE_LIFE=1 rewrites the .life and .place goldens.
 
 # golden GOT_FILE GOLDEN MSG: GOT_FILE equals GOLDEN byte for byte

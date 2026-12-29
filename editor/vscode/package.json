@@ -1,7 +1,7 @@
 {
   "name": "track-vscode",
   "displayName": "Track",
-  "description": "Flat, fast syntax highlighting + LSP for Track — a low-level systems language with linear ownership and Cranelift backend.",
+  "description": "Flat, fast syntax highlighting + LSP for Track — a low-level systems language with linear ownership and a native x86-64 backend.",
   "version": "0.2.0",
   "publisher": "dev-dami",
   "license": "MIT",
@@ -10,7 +10,7 @@
     "vscode": "^1.80.0"
   },
   "categories": ["Programming Languages"],
-  "keywords": ["track", "systems", "cranelift", "linear types", "lsp"],
+  "keywords": ["track", "systems", "native", "linear types", "lsp"],
   "repository": {
     "type": "git",
     "url": "https://github.com/dev-dami/track"

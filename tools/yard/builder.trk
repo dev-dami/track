@@ -1,8 +1,6 @@
-// builder.trk — build, check and test (port of src/yard/builder.rs and
-// src/yard/linker.rs).
+// builder.trk — build, check and test.
 //
-// The Rust yard compiled each module in-process with Cranelift and linked
-// the objects with `cc`. This yard drives `trackc` instead:
+// Yard drives `trackc` for every step:
 //
 //   * every module under the source directory is checked on its own with
 //     `trackc check <module>`; its cache artifact is a stamp,

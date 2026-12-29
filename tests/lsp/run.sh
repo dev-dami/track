@@ -1,5 +1,5 @@
 #!/bin/sh
-# Recorded JSON-RPC sessions against `trackc lsp`; no cargo needed.
+# Recorded JSON-RPC sessions against `trackc lsp`; no Rust or C toolchain needed.
 #
 #   tests/lsp/run.sh [path/to/trackc]      compare every session
 #   tests/lsp/run.sh --update [trackc]     re-record the expected output

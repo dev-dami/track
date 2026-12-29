@@ -5,8 +5,7 @@
 // and union cells of several size classes, lets them be freed, then asks
 // `alloc` for the same sizes and checks every word is 0. Array slices of a
 // large array (a large block) are checked the same way. The output must be
-// the same with runtime/track_runtime.c, with `--rt=track` and with
-// `--native`.
+// the same with `--rt=track` and with `--native`.
 
 import "std" :: { dealloc };
 

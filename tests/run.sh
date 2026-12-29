@@ -1,5 +1,5 @@
 #!/bin/bash
-# Cargo-free test runner for Track (trackc, its runtimes, the native
+# Test runner for Track (trackc, its runtimes, the native
 # backend, the bootstrap and the tools).
 #
 #   tests/run.sh [-j N] [-t SECS] [-k] [-l] [PATTERN...]

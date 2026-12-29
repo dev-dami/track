@@ -2,7 +2,7 @@
 //
 //   trackc build --native tools/yard/main.trk -o yard
 //
-// Port of the Rust yard (src/yard/*.rs, src/yard_bin.rs); see docs/yard.md.
+// See docs/yard.md.
 // Module layout:
 //   yutil.trk     text, list, shell and FNV-1a helpers
 //   manifest.trk  Track.toml reader and writer

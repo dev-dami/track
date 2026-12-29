@@ -46,7 +46,7 @@ An **Owned Linear** value has exactly one owner at any point during execution.
 A linear resource is consumed (spent) by:
 1. **Move Assignment**: `let y = x;` transfers ownership from `x` to `y`. `x` transitions to state `Spent`.
 2. **Function Call Transfer**: Passing an owned value into a function parameter transfers ownership to the callee.
-3. **Scope Exit**: Manual frees (`free`, `str_free`, `vec_free`, `file_close`) are rejected, so a resource can never be freed twice or used after a free. The compiler inserts the frees instead: the self-hosted `trackc` infers each allocation's lifecycle and places it on the stack or frees it where its life ends ([docs/lifecycles.md](docs/lifecycles.md)); what it cannot prove dead is reclaimed when the process exits. The Rust bootstrap compiler inserts no frees.
+3. **Scope Exit**: Manual frees (`free`, `str_free`, `vec_free`, `file_close`) are rejected, so a resource can never be freed twice or used after a free. The compiler inserts the frees instead: the self-hosted `trackc` infers each allocation's lifecycle and places it on the stack or frees it where its life ends ([docs/lifecycles.md](docs/lifecycles.md)); what it cannot prove dead is reclaimed when the process exits.
 
 ### Struct Ownership & Field Move Policy
 Structs in Track are moved as **atomic units**. Moving any field or the struct itself consumes the entire struct instance, preventing use-after-free or partial double-destruction.
@@ -162,7 +162,7 @@ Generic functions are **templates** monomorphized at call sites.
 - **Syntax**: `fn name<T, U>(x: T, y: U) -> T { ... }`.
 - **Inference**: Type parameters are inferred from argument types (variable bindings, literals). Annotate `let x: i64 = ...` when inference is ambiguous.
 - **Monomorphization**: Each distinct instantiation (`identity<i32>`, `identity<i64>`) produces a mangled concrete function (`identity__Ti32`). Call sites are rewritten; only instances are checked and emitted. No boxing, no runtime cost.
-- **Self-hosted backend**: because every value is a machine word (§11), `trackc` emits one C function per generic template; it behaves exactly like the per-instance functions the former Rust compiler emitted.
+- **Self-hosted backend**: because every value is a machine word (§11), `trackc` emits one machine-code function per generic template, specialised per instantiation.
 - **Generic structs**: `struct Box<T> { val: T }`, `struct Pair<T, U> { a: T, b: U }`. A type takes all its arguments: `Box<i64>`, `Box<Box<Str>>`; `Box` alone or a wrong count is an error. A literal infers them from its fields (`Box { val: 5 }`) or states them (`Box<i64> { val: 5 }`). Each `Box<X>` is an ordinary struct with `X` for `T`, so moves and drop glue follow `X`: the `Str` in a `Box<Str>` is freed with it. Patterns name the struct without arguments (`Box { val: v }`). Generic functions may take and return `Box<T>`.
 
 ---

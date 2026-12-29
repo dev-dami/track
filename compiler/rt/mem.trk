@@ -1,10 +1,9 @@
 // rt/mem.trk — Track runtime: process state, allocator, raw memory.
 //
-// The Track runtime replaces runtime/track_runtime.c with Track code that
-// needs no libc: it talks to Linux through the `syscall6` builtin and
+// The Track runtime is written in Track and needs no libc: it talks to Linux through the `syscall6` builtin and
 // reads and writes memory through `load64`/`store64`/`load8`/`store8`
-// (docs/native.md). Every exported function keeps the name and word-ABI
-// behaviour of its C counterpart, so generated code calls it unchanged.
+// (docs/native.md). Every exported function keeps its name and word-ABI
+// behaviour, so generated code calls it by name.
 //
 // Track has no global variables, so the runtime keeps its state in one
 // page mapped at the fixed address RT_BASE when the process starts.

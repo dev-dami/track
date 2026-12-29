@@ -1,4 +1,4 @@
-// resolver.trk — dependency resolution (port of src/yard/resolver.rs).
+// resolver.trk — dependency resolution.
 //
 // A resolved dependency is a list: [name, version, kind, detail, branch]
 // where kind is RS_LOCAL (detail = path), RS_GIT (detail = url) or
