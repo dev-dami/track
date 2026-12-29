@@ -497,6 +497,9 @@ fn lsp_timeout() -> i64 {
 
 // Exit status of a warm check whose zygote no longer fits the buffer.
 const LSP_MISS = 200;
+// Exit status of a checker that reused the imports' check but found that
+// the buffer needs the full one.
+const LSP_FULL = 202;
 // Exit status of a checker that could not redirect its stdio.
 const LSP_NOIO = 201;
 // Status of a job stopped at the deadline.
@@ -683,7 +686,8 @@ fn lsp_stamp_same(a: i64, b: i64) -> bool {
 // check. Exits with LSP_MISS when the imports are no longer what was
 // loaded: z = [root imports, item count after each, (dir, module path,
 // file) of every import resolved, (file, stamp) of every file read].
-fn lsp_warm_check(c: i64, z: i64, tag: i64) -> i64 {
+// `pre` is 0, or the lsp_prefix state of the imports already in `c`.
+fn lsp_warm_check(c: i64, z: i64, tag: i64, pre: i64) -> i64 {
     let text = read_text(lsp_dir(tag, "/buffer.trk"));
     let size = text_len(text);
     if size >= LSP_ROOT_SPAN - 1 {
@@ -719,6 +723,13 @@ fn lsp_warm_check(c: i64, z: i64, tag: i64) -> i64 {
     if !ok {
         return quit(LSP_MISS);
     }
+    if pre != 0 {
+        if !lsp_reusable(c, root) {
+            return quit(LSP_FULL);
+        }
+        vset(c, CX_MAINFILE, 0);
+        return lsp_analyze_rest(c, root, pre);
+    }
     vpush(cx(c, CX_MODS), module_key(path));
     let items = cx(c, CX_ITEMS);
     let itemfiles = cx(c, CX_ITEMFILE);
@@ -752,6 +763,115 @@ fn lsp_warm_check(c: i64, z: i64, tag: i64) -> i64 {
     }
     vset(c, CX_MAINFILE, 0);
     return lsp_analyze(c, 0);
+}
+
+// --------------------------------------------- reusing the imports' check
+
+// Run symbols, check and lifecycle inference over the loaded imports, which
+// every later check then keeps: [item count, CK_PENDING length, record
+// count, lifecycle warnings]. Exits on an error; returns 0 when the result
+// cannot be reused (the check pass itself warned).
+fn lsp_prefix(c: i64) -> i64 {
+    collect_symbols(c);
+    check_program(c);
+    life_program(c);
+    life_fail_pending(c);
+    if vlen(cx(c, CX_WARN)) > 0 {
+        return 0;
+    }
+    life_warnings(c);
+    let held = vnew();
+    let warn = cx(c, CX_WARN);
+    let mut i: i64 = 0;
+    while i < vlen(warn) {
+        vpush(held, vget(warn, i));
+        i = i + 1;
+    }
+    vtrunc(warn, 0);
+    let pre = vnew_cap(4);
+    vpush(pre, vlen(cx(c, CX_ITEMS)));
+    vpush(pre, vlen(ck(c, CK_PENDING)));
+    vpush(pre, vlen(life_records(c)));
+    vpush(pre, held);
+    return pre;
+}
+
+// Whether checking `root` after the imports equals checking it all at once.
+// The buffer must only add functions and constants, after its last file
+// import, under names the imports neither declare nor call: the pass over
+// the imports saw every use they make of any other name.
+fn lsp_reusable(c: i64, root: i64) -> bool {
+    let table = ck(c, CK_LIFE);
+    let callee = vget(table, LT_CALLEE);
+    let runtime = vget(table, LT_RTBYNAME);
+    let unknown = ck(c, CK_NOSUGGEST);
+    let mut declared = false;
+    let mut i: i64 = 0;
+    while i < list_len(c, root) {
+        let item = list_at(c, root, i);
+        let k = nk(c, item);
+        i = i + 1;
+        if k == K_USE {
+            if declared && !is_builtin_module(normalize_module_path(na(c, item))) {
+                return false;
+            }
+        } else if k == K_FN || k == K_CONST {
+            declared = true;
+            let name = na(c, item);
+            if ni(c, name, NI_FN) >= 0 || ni(c, name, NI_CONST) >= 0 || ni(c, name, NI_TYPEKIND) != 0
+                || ni(c, name, NI_VARIANT) >= 0 || ni(c, name, NI_FNKNOWN) == 1 || ni(c, name, NI_EXTERN) >= 0
+                || ni(c, name, NI_VARSLOT) >= 0 {
+                return false;
+            }
+            if name < vlen(callee) && (vget(callee, name) != C_UNSET || vget(runtime, name) >= 0) {
+                return false;
+            }
+            // a call the imports leave unresolved must not find this
+            // function, nor be close enough to it to become an error
+            let text = name_text(c, name);
+            let size = text_len(text);
+            let mut q: i64 = 0;
+            while q < vlen(unknown) {
+                let target = name_text(c, last_segment(c, vget(unknown, q)));
+                let diff = size - text_len(target);
+                if text_eq(target, text) || (k == K_FN && diff <= 2 && diff >= -2
+                    && levenshtein_capped(text_bytes(target), text, 3) < 3) {
+                    return false;
+                }
+                q = q + 2;
+            }
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+// lsp_analyze for root items `root`, on top of lsp_prefix state `pre`.
+fn lsp_analyze_rest(c: i64, root: i64, pre: i64) -> i64 {
+    let items = cx(c, CX_ITEMS);
+    let itemfiles = cx(c, CX_ITEMFILE);
+    let from = vget(pre, 0);
+    let mut i: i64 = 0;
+    while i < list_len(c, root) {
+        vpush(items, list_at(c, root, i));
+        vpush(itemfiles, 0);
+        i = i + 1;
+    }
+    lsp_syms(c, 0, from);
+    collect_symbols_from(c, from);
+    check_items(c, from, vget(pre, 1));
+    life_items(c, from);
+    life_fail_pending(c);
+    life_warnings_from(c, vget(pre, 2));
+    let held = vget(pre, 3);
+    i = 0;
+    while i < vlen(held) {
+        vpush(cx(c, CX_WARN), vget(held, i));
+        i = i + 1;
+    }
+    flush_warnings(c);
+    return 0;
 }
 
 // The warm process: lex and parse the imports of the buffer once, then fork
@@ -826,6 +946,80 @@ fn lsp_zygote(tag: i64, cmd: i64, reply: i64) -> i64 {
     vpush(z, ends);
     vpush(z, uses);
     vpush(z, files);
+    let state = lsp_state_start(c, z, tag, cmd, reply);
+    return lsp_serve(c, z, tag, cmd, reply, 0, state);
+}
+
+// A helper of the zygote that holds the imports already checked, served
+// like the zygote itself: [command write end, reply read end, command read
+// end, pid], or 0. It keeps the zygote's own state pristine for the checks
+// the helper must hand back.
+fn lsp_state_start(c: i64, z: i64, tag: i64, cmd: i64, reply: i64) -> i64 {
+    let fds: i64 = alloc(16);
+    if lsp_sys(22, fds, 0, 0) != 0 {
+        return 0;
+    }
+    let cmd_r = load64(fds) & 4294967295;
+    let cmd_w = load64(fds) >> 32;
+    if lsp_sys(22, fds + 8, 0, 0) != 0 {
+        lsp_close(cmd_r);
+        lsp_close(cmd_w);
+        return 0;
+    }
+    let rep_r = load64(fds + 8) & 4294967295;
+    let rep_w = load64(fds + 8) >> 32;
+    let pid = lsp_fork();
+    if pid == 0 {
+        lsp_close(cmd);
+        lsp_close(reply);
+        lsp_close(cmd_w);
+        lsp_close(rep_r);
+        if lsp_silence() != 0 {
+            return quit(1);
+        }
+        let pre = lsp_prefix(c);
+        if pre == 0 {
+            return quit(1);
+        }
+        lsp_serve(c, z, tag, cmd_r, rep_w, pre, 0);
+        return quit(0);
+    }
+    lsp_close(rep_w);
+    if pid < 0 {
+        lsp_close(cmd_r);
+        lsp_close(cmd_w);
+        lsp_close(rep_r);
+        return 0;
+    }
+    let state = vnew_cap(4);
+    vpush(state, cmd_w);
+    vpush(state, rep_r);
+    vpush(state, cmd_r);
+    vpush(state, pid);
+    return state;
+}
+
+// The helper's status for one check, or LSP_FULL when the zygote must do
+// it: the buffer does not qualify, or the helper is gone.
+fn lsp_state_check(state: i64, buf: i64) -> i64 {
+    store8(buf, 1);
+    let mut r = lsp_sys(1, vget(state, 0), buf, 1);
+    while r == -4 {
+        r = lsp_sys(1, vget(state, 0), buf, 1);
+    }
+    if r == 1 {
+        r = lsp_sys(0, vget(state, 1), buf, 1);
+        while r == -4 {
+            r = lsp_sys(0, vget(state, 1), buf, 1);
+        }
+    }
+    if r != 1 {
+        return LSP_FULL;
+    }
+    return load8(buf) & 255;
+}
+
+fn lsp_serve(c: i64, z: i64, tag: i64, cmd: i64, reply: i64, pre: i64, state: i64) -> i64 {
     let buf: i64 = alloc(8);
     while true {
         let mut r = lsp_sys(0, cmd, buf, 1);
@@ -835,17 +1029,23 @@ fn lsp_zygote(tag: i64, cmd: i64, reply: i64) -> i64 {
         if r != 1 {
             return quit(0); // the server is done with us
         }
-        let pid = lsp_fork();
-        if pid == 0 {
-            lsp_close(cmd);
-            lsp_close(reply);
-            lsp_check_io(tag);
-            lsp_warm_check(c, z, tag);
-            return quit(0);
+        let mut status: i64 = LSP_FULL;
+        if state != 0 {
+            status = lsp_state_check(state, buf);
         }
-        let mut status: i64 = 127;
-        if pid > 0 {
-            status = lsp_wait(pid);
+        if status == LSP_FULL {
+            let pid = lsp_fork();
+            if pid == 0 {
+                lsp_close(cmd);
+                lsp_close(reply);
+                lsp_check_io(tag);
+                lsp_warm_check(c, z, tag, pre);
+                return quit(0);
+            }
+            status = 127;
+            if pid > 0 {
+                status = lsp_wait(pid);
+            }
         }
         store8(buf, status);
         lsp_sys(1, reply, buf, 1);
@@ -1102,9 +1302,20 @@ fn lsp_check_child(tag: i64) -> i64 {
 // Print `#syms` and root file `f`'s completion symbols to stdout, then
 // check the loaded program, diagnostics to stderr.
 fn lsp_analyze(c: i64, f: i64) -> i64 {
+    lsp_syms(c, f, 0);
+    collect_symbols(c);
+    check_program(c);
+    life_program(c);
+    life_fail_pending(c);
+    life_warnings(c);
+    flush_warnings(c);
+    return 0;
+}
+
+fn lsp_syms(c: i64, f: i64, from: i64) -> i64 {
     out("#syms\n");
     let items = cx(c, CX_ITEMS);
-    let mut i: i64 = 0;
+    let mut i: i64 = from;
     while i < vlen(items) {
         let item = vget(items, i);
         let k = nk(c, item);
@@ -1128,12 +1339,6 @@ fn lsp_analyze(c: i64, f: i64) -> i64 {
         }
         i = i + 1;
     }
-    collect_symbols(c);
-    check_program(c);
-    life_program(c);
-    life_fail_pending(c);
-    life_warnings(c);
-    flush_warnings(c);
     return 0;
 }
 
