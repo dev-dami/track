@@ -1,0 +1,26 @@
+// Two functions: the first walks an array with a `for` loop, the second
+// reads the same array out of range. Whatever the loop teaches the backend
+// about its counter must not outlive the function that has the loop: the
+// second function reuses the slot numbers, and a fact left behind would
+// drop its bounds check.
+fn walk(a: &[]i64) -> void {
+    for i in 0..array_len(a) {
+        print(a[i]);
+    }
+}
+
+fn at_last(b: &[]i64, p1: i64, p2: i64, idx: i64) -> i64 {
+    let mut r: i64 = 0;
+    let mut k: i64 = 0;
+    while k < 1 {
+        r = b[idx];
+        k = k + 1;
+    }
+    return r;
+}
+
+fn main() -> void {
+    let xs = [10, 20];
+    walk(&xs);
+    print(at_last(&xs, 0, 0, -1));
+}

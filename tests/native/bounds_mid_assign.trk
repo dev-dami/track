@@ -1,0 +1,12 @@
+// A `for` loop whose counter is assigned inside an expression of the body:
+// the loop's own bound says nothing about the counter after that, so the
+// read past the end of the shortened array must still be checked.
+fn main() -> void {
+    let mut a = [10, 20, 30, 40];
+    let mut s: i64 = 0;
+    for i in 0..array_len(&a) {
+        let t: i64 = 0 + if i == 1 { a = [99]; 0 } else { 0 };
+        s = s + a[i] + t;
+    }
+    print(s);
+}

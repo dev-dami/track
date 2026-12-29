@@ -1,0 +1,11 @@
+// `for i in -1..array_len(a)`: the counter starts below zero, so the first
+// read is out of range and the loop's own upper bound proves nothing.
+fn main() -> void {
+    let xs = [10, 20, 30, 40];
+    print(xs[0]);
+    let mut s: i64 = 0;
+    for i in -1..array_len(&xs) {
+        s = s + xs[i];
+    }
+    print(s);
+}
