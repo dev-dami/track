@@ -266,14 +266,9 @@ check slow_import_once '[ "$took" -ge 900 ] && [ "$took" -lt 1700 ] &&
     unframe < "$scratch/hang.raw" | grep -q "check timed out after 1s"'
 
 # Start with an idle zygote, then block in either a replacement loader or
-# a cold markdown check. signals.py synchronizes on opening the FIFO.
-if [ "$update" = 0 ] && command -v python3 >/dev/null; then
+# a cold markdown check. signals.sh synchronizes on opening the FIFO.
+if [ "$update" = 0 ]; then
     for mode in load cold deadline release; do
-        if [ "$mode" = deadline ] &&
-            ! python3 -I -c 'import os; os.close(os.pidfd_open(os.getpid()))' 2>/dev/null; then
-            echo "skip signal_deadline (Python pidfd support unavailable)"
-            continue
-        fi
         blocked="$hang/$mode"
         mkdir "$blocked"
         mkfifo "$blocked/dep.trk"
@@ -287,7 +282,7 @@ if [ "$update" = 0 ] && command -v python3 >/dev/null; then
             fi
             bye
         } > "$blocked/messages"
-        check "signal_$mode" 'python3 -I "$here/signals.py" "$own" "$blocked/dep.trk" "$mode" < "$blocked/messages"'
+        check "signal_$mode" 'bash "$here/signals.sh" "$own" "$blocked/dep.trk" "$mode" < "$blocked/messages"'
     done
 fi
 

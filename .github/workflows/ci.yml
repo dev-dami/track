@@ -7,6 +7,16 @@ on:
     branches: [main]
 
 jobs:
+  lint:
+    # The repository keeps Track code: no Python, JavaScript/TypeScript, Rust
+    # or C. Cheap enough to fail before anything is built.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Only Track code is tracked (scripts/only_track.sh)
+        run: scripts/only_track.sh
+
   build:
     # Track from the committed native seed (bootstrap/seed/trackc, a static
     # x86-64 Linux ELF): no C compiler, assembler, linker or Rust toolchain.
@@ -101,6 +111,7 @@ jobs:
       - name: Cross-build for both macOS targets and check the images
         run: |
           tc=build/bootstrap/stage3/trackc
+          "$tc" build tests/tools/macho_check.trk -o build/macho_check
           for t in x86_64-macos aarch64-macos; do
             d=build/macos/$t
             mkdir -p "$d/examples"
@@ -110,7 +121,7 @@ jobs:
               case "$s" in *_err) continue ;; esac
               "$tc" build --target "$t" "$f" -o "$d/examples/$s"
             done
-            python3 tests/tools/macho_check.py "$d/trackc" "$d"/examples/*
+            build/macho_check "$d/trackc" "$d"/examples/*
           done
 
       - uses: actions/upload-artifact@v4
