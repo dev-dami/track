@@ -500,16 +500,25 @@ fn resolve_generics(c: i64) -> i64 {
         vset(owner, vget(items, i), vget(items, i));
         i = i + 1;
     }
-    // an item's nodes end at its own, so walk down
+    // an item's nodes end at its own, so walk down. The imports' errors
+    // come before the buffer's: `trackc check` parses the root first, so
+    // that walk meets them in this order, but `trackc lsp` parses it last.
+    let main = vget(c, CX_MAINFILE);
+    let mut own = false;
     let mut cur: i64 = -1;
     let mut n = count - 1;
-    while n >= 0 {
+    while n >= 0 || !own {
+        if n < 0 {
+            own = true;
+            cur = -1;
+            n = count - 1;
+        }
         if vget(owner, n) >= 0 {
             cur = n;
         }
         let k = nk(c, n);
         // nodes without a position were made here or by the checker
-        if k == T_CUSTOM && npos(c, n) >= 0 {
+        if k == T_CUSTOM && npos(c, n) >= 0 && (file_of_pos(c, npos(c, n)) == main) == own {
             let mut tmpl: i64 = -1;
             if ni(c, na(c, n), NI_TYPEKIND) == 3 {
                 tmpl = template_of(c, ni(c, na(c, n), NI_TYPENODE));
@@ -533,7 +542,7 @@ fn resolve_generics(c: i64) -> i64 {
                 check_known_type(c, list_at(c, args, a), cur);
                 a = a + 1;
             }
-        } else if is_struct_template(c, n) {
+        } else if is_struct_template(c, n) && (file_of_pos(c, npos(c, n)) == main) == own {
             let fields = nb(c, n);
             let mut f: i64 = 1;
             while f < list_len(c, fields) {

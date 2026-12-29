@@ -307,6 +307,19 @@ reused_doc='import \"dep\";\nfn main() -> i64 {\n    let mut v = 0;\n    v = mk(
 unframe < "$scratch/reused.raw" | grep publishDiagnostics > "$scratch/reused.out" || true
 check reused_import '[ "$(grep -c "\"diagnostics\":\[\]" "$scratch/reused.out")" = 2 ]'
 
+# An error in both an import and the buffer is reported where `trackc check`
+# reports it: in the import.
+arity="$scratch/arity"
+mkdir "$arity"
+printf 'struct Box<T, U> { val: T, other: U }\nfn wrap<T>(x: T) -> Box<T> { return Box<T> { val: x }; }\n' > "$arity/lib.trk"
+{
+    hello
+    doc didOpen "file://$arity/main.trk" 'import \"lib\";\nfn main() -> i64 {\n    let b = Box<i64> { val: 3 };\n    return b.val;\n}\n'
+    bye
+} | timeout 60 "$trackc" lsp > "$scratch/arity.raw" || true
+unframe < "$scratch/arity.raw" | grep publishDiagnostics > "$scratch/arity.out" || true
+check import_error_first 'grep -q "expects 2 type argument" "$scratch/arity.out" && grep -q "lib.trk" "$scratch/arity.out"'
+
 if [ "$update" = 0 ]; then
     echo "lsp sessions: $pass passed, $fail failed"
     [ "$fail" = 0 ]
