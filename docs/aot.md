@@ -46,10 +46,20 @@ so there is no shadowing. The IR is not SSA: assignment writes the local's
 register again, and a loop counter is updated in place. A `with` lens is the
 target's register under a second name.
 
-Operands are lowered in the order `ngen` reads them: an assignment's value is
-computed and kept before the target (`ng_assign_place`); a binary operator or
-index with a plain local on the left reads it after the right side
-(`ng_gen2`); call arguments and literal elements are taken left to right.
+Operands are read left to right, each into its own register. A binary operator
+or index whose left side is a plain local is not simply read after the right
+side: when the right side can assign a local, the earlier value is copied
+first (`ir_operands`, `ir.trk:252-267`), so with `x = 1`,
+`x - if true { x = 10; 0 } else { 0 }` subtracts from 1 and leaves `x` at 10.
+The emitter keeps the same protection (`ng_clobbers`, `ng_gen2`;
+`ngen.trk:4607-4724`). An assignment's value is computed and kept before its
+target (`ng_assign_place`), and call arguments and literal elements are taken
+left to right.
+
+One case is read late instead, and separately: an owned heap local, whose cell
+the assignment frees, so a copy of it would point at freed memory. It is read
+after the right side in both pipelines (`ir_is_auto` in `ir.trk`,
+`ng_auto_entry` in `ngen.trk`), so the copy above never applies to it.
 
 | Op | Meaning |
 |---|---|
