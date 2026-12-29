@@ -165,86 +165,94 @@ fn is_space_byte(b: i64) -> bool {
     return b == 9 || b == 13;
 }
 
-// Byte at `i`, or -1 past the end.
-fn byte_at(bytes: i64, i: i64) -> i64 {
-    if i >= vlen(bytes) {
+// Byte at `i` of the source buffer `src` of `n` bytes, or -1 at or past the
+// end. `load8` is unsigned (0..255), which is exactly what the old
+// `text_bytes` word vector held: it stored `load8` of each byte, and
+// `str_char_at`/`byte_at` returned the same values.
+fn src_at(src: i64, i: i64, n: i64) -> i64 {
+    if i >= n {
         return -1;
     }
-    return vget(bytes, i);
+    return load8(src + i);
 }
 
-// Punctuation token kind starting at `i`, and its length (0 if none).
-fn punct(b: i64, b2: i64) -> (i64, i64) {
+// Punctuation token kind starting at `i`, and its length (0 if none),
+// packed into one word as `(width << 8) | kind` so that a multi-byte token
+// costs no heap tuple. 0 means "no punctuation"; every kind is below 256.
+fn punct(b: i64, b2: i64) -> i64 {
     if b == 61 {
-        if b2 == 61 { return (TK_EQEQ, 2); }
-        if b2 == 62 { return (TK_FATARROW, 2); }
-        return (TK_EQ, 1);
+        if b2 == 61 { return (2 << 8) | TK_EQEQ; }
+        if b2 == 62 { return (2 << 8) | TK_FATARROW; }
+        return (1 << 8) | TK_EQ;
     }
     if b == 33 {
-        if b2 == 61 { return (TK_NEQ, 2); }
-        return (TK_BANG, 1);
+        if b2 == 61 { return (2 << 8) | TK_NEQ; }
+        return (1 << 8) | TK_BANG;
     }
     if b == 58 {
-        if b2 == 58 { return (TK_COLONCOLON, 2); }
-        return (TK_COLON, 1);
+        if b2 == 58 { return (2 << 8) | TK_COLONCOLON; }
+        return (1 << 8) | TK_COLON;
     }
     if b == 45 {
-        if b2 == 62 { return (TK_ARROW, 2); }
-        return (TK_MINUS, 1);
+        if b2 == 62 { return (2 << 8) | TK_ARROW; }
+        return (1 << 8) | TK_MINUS;
     }
     if b == 46 {
-        if b2 == 46 { return (TK_DOTDOT, 2); }
-        return (TK_DOT, 1);
+        if b2 == 46 { return (2 << 8) | TK_DOTDOT; }
+        return (1 << 8) | TK_DOT;
     }
     if b == 60 {
-        if b2 == 61 { return (TK_LTE, 2); }
-        if b2 == 60 { return (TK_SHL, 2); }
-        return (TK_LT, 1);
+        if b2 == 61 { return (2 << 8) | TK_LTE; }
+        if b2 == 60 { return (2 << 8) | TK_SHL; }
+        return (1 << 8) | TK_LT;
     }
     if b == 62 {
-        if b2 == 61 { return (TK_GTE, 2); }
-        if b2 == 62 { return (TK_SHR, 2); }
-        return (TK_GT, 1);
+        if b2 == 61 { return (2 << 8) | TK_GTE; }
+        if b2 == 62 { return (2 << 8) | TK_SHR; }
+        return (1 << 8) | TK_GT;
     }
     if b == 38 {
-        if b2 == 38 { return (TK_AMPAMP, 2); }
-        return (TK_AMP, 1);
+        if b2 == 38 { return (2 << 8) | TK_AMPAMP; }
+        return (1 << 8) | TK_AMP;
     }
     if b == 124 {
-        if b2 == 124 { return (TK_PIPEPIPE, 2); }
-        return (TK_PIPE, 1);
+        if b2 == 124 { return (2 << 8) | TK_PIPEPIPE; }
+        return (1 << 8) | TK_PIPE;
     }
-    if b == 123 { return (TK_LBRACE, 1); }
-    if b == 125 { return (TK_RBRACE, 1); }
-    if b == 40 { return (TK_LPAREN, 1); }
-    if b == 41 { return (TK_RPAREN, 1); }
-    if b == 91 { return (TK_LBRACKET, 1); }
-    if b == 93 { return (TK_RBRACKET, 1); }
-    if b == 44 { return (TK_COMMA, 1); }
-    if b == 59 { return (TK_SEMI, 1); }
-    if b == 42 { return (TK_STAR, 1); }
-    if b == 43 { return (TK_PLUS, 1); }
-    if b == 47 { return (TK_SLASH, 1); }
-    if b == 37 { return (TK_PERCENT, 1); }
-    return (0, 0);
+    if b == 123 { return (1 << 8) | TK_LBRACE; }
+    if b == 125 { return (1 << 8) | TK_RBRACE; }
+    if b == 40 { return (1 << 8) | TK_LPAREN; }
+    if b == 41 { return (1 << 8) | TK_RPAREN; }
+    if b == 91 { return (1 << 8) | TK_LBRACKET; }
+    if b == 93 { return (1 << 8) | TK_RBRACKET; }
+    if b == 44 { return (1 << 8) | TK_COMMA; }
+    if b == 59 { return (1 << 8) | TK_SEMI; }
+    if b == 42 { return (1 << 8) | TK_STAR; }
+    if b == 43 { return (1 << 8) | TK_PLUS; }
+    if b == 47 { return (1 << 8) | TK_SLASH; }
+    if b == 37 { return (1 << 8) | TK_PERCENT; }
+    return 0;
 }
 
-fn lex_ident(c: i64, bytes: i64, start: i64, base: i64) -> i64 {
+// The source buffer is NUL-terminated at `n`, and 0 is in no character class,
+// so the identifier and digit scans stop at the terminator without a bounds
+// test — the same place the old `byte_at` stopped returning -1.
+fn lex_ident(c: i64, src: i64, n: i64, start: i64, base: i64) -> i64 {
     let mut i = start;
-    while is_ident_byte(byte_at(bytes, i)) {
+    while is_ident_byte(load8(src + i)) {
         i = i + 1;
     }
-    if i - start == 1 && vget(bytes, start) == 95 {
+    if i - start == 1 && load8(src + start) == 95 {
         push_token(c, TK_UNDERSCORE, 0, base + start, base + i);
         return i;
     }
-    let mut id = intern_find_span(c, bytes, start, i);
+    let mut id = intern_find_span(c, src, start, i);
     if id < 0 {
         let sb = cx(c, CX_SB);
         sb_reset(sb);
         let mut j = start;
         while j < i {
-            sb_byte(sb, vget(bytes, j));
+            sb_byte(sb, load8(src + j));
             j = j + 1;
         }
         id = intern(c, sb_text(sb));
@@ -257,11 +265,11 @@ fn lex_ident(c: i64, bytes: i64, start: i64, base: i64) -> i64 {
     return i;
 }
 
-fn lex_int(c: i64, bytes: i64, start: i64, base: i64) -> i64 {
+fn lex_int(c: i64, src: i64, n: i64, start: i64, base: i64) -> i64 {
     let mut i = start;
     let mut value: i64 = 0;
-    while is_digit_byte(byte_at(bytes, i)) {
-        let digit = vget(bytes, i) - 48;
+    while is_digit_byte(load8(src + i)) {
+        let digit = load8(src + i) - 48;
         if value > (9223372036854775807 - digit) / 10 {
             fail_at(c, base + start, "E0002", "integer literal is out of range for i64");
         }
@@ -272,13 +280,13 @@ fn lex_int(c: i64, bytes: i64, start: i64, base: i64) -> i64 {
     return i;
 }
 
-fn lex_string(c: i64, bytes: i64, start: i64, base: i64) -> i64 {
+fn lex_string(c: i64, src: i64, n: i64, start: i64, base: i64) -> i64 {
     let sb = cx(c, CX_SB);
     sb_reset(sb);
     let mut i = start + 1;
     let mut open = true;
     while open {
-        let b = byte_at(bytes, i);
+        let b = src_at(src, i, n);
         if b < 0 {
             fail_at(c, base + start, "E0003", "unterminated string literal");
         }
@@ -286,7 +294,7 @@ fn lex_string(c: i64, bytes: i64, start: i64, base: i64) -> i64 {
             open = false;
             i = i + 1;
         } else if b == 92 {
-            let e = byte_at(bytes, i + 1);
+            let e = src_at(src, i + 1, n);
             if e < 0 {
                 fail_at(c, base + start, "E0003", "unterminated string literal");
             }
@@ -314,12 +322,12 @@ fn lex_string(c: i64, bytes: i64, start: i64, base: i64) -> i64 {
     return i;
 }
 
-fn lex_at(c: i64, bytes: i64, start: i64, base: i64) -> i64 {
+fn lex_at(c: i64, src: i64, n: i64, start: i64, base: i64) -> i64 {
     let mut is_macro = true;
     let word: i64 = "macro";
     let mut k: i64 = 0;
     while k < 5 {
-        if byte_at(bytes, start + 1 + k) != str_char_at(word, k) {
+        if src_at(src, start + 1 + k, n) != str_char_at(word, k) {
             is_macro = false;
         }
         k = k + 1;
@@ -335,39 +343,39 @@ fn lex_at(c: i64, bytes: i64, start: i64, base: i64) -> i64 {
 // Tokenize file `f`, appending its tokens (terminated by TK_EOF) to the
 // token table. Returns the index of the file's first token.
 fn lex_file(c: i64, f: i64) -> i64 {
-    let bytes = vget(cx(c, CX_BYTES), f);
+    let src = vget(cx(c, CX_SRCS), f);
     let base = vget(cx(c, CX_BASES), f);
     let first = tok_count(c);
-    let n = vlen(bytes);
+    let n = vget(cx(c, CX_BYTES), f);
     let mut i: i64 = 0;
     while i < n {
-        let mut b = vget(bytes, i);
+        let mut b = load8(src + i);
         while is_space_byte(b) {
-            // whitespace runs: no lookahead byte needed
+            // whitespace runs: 0 terminates the buffer and is no space byte
             i = i + 1;
-            b = byte_at(bytes, i);
+            b = load8(src + i);
         }
-        let b2 = byte_at(bytes, i + 1);
         if i >= n {
             // trailing whitespace
-        } else if b == 47 && b2 == 47 {
-            while i < n && vget(bytes, i) != 10 {
+        } else if b == 47 && src_at(src, i + 1, n) == 47 {
+            while i < n && load8(src + i) != 10 {
                 i = i + 1;
             }
         } else if is_ident_start_byte(b) {
-            i = lex_ident(c, bytes, i, base);
+            i = lex_ident(c, src, n, i, base);
         } else if is_digit_byte(b) {
-            i = lex_int(c, bytes, i, base);
+            i = lex_int(c, src, n, i, base);
         } else if b == 34 {
-            i = lex_string(c, bytes, i, base);
+            i = lex_string(c, src, n, i, base);
         } else if b == 64 {
-            i = lex_at(c, bytes, i, base);
+            i = lex_at(c, src, n, i, base);
         } else {
-            let (kind, width) = punct(b, b2);
+            let pw = punct(b, src_at(src, i + 1, n));
+            let width = pw >> 8;
             if width == 0 {
                 fail_at(c, base + i, "E0001", "unexpected character");
             }
-            push_token(c, kind, 0, base + i, base + i + width);
+            push_token(c, pw & 255, 0, base + i, base + i + width);
             i = i + width;
         }
     }
@@ -431,11 +439,11 @@ fn add_source(c: i64, path: i64, src: i64) -> i64 {
     let f = vlen(srcs);
     let mut base: i64 = 0;
     if f > 0 {
-        base = vget(bases, f - 1) + vlen(vget(cx(c, CX_BYTES), f - 1)) + 1;
+        base = vget(bases, f - 1) + vget(cx(c, CX_BYTES), f - 1) + 1;
     }
     vpush(srcs, src);
     vpush(cx(c, CX_PATHS), path);
     vpush(bases, base);
-    vpush(cx(c, CX_BYTES), text_bytes(src));
+    vpush(cx(c, CX_BYTES), text_len(src));
     return f;
 }
