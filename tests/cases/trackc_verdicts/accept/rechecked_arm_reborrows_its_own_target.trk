@@ -1,0 +1,16 @@
+struct S { n: i64 }
+fn eatb(s: Str) -> bool { return false; }
+fn main() -> void {
+    let x = str_concat("a", "b");
+    let s = S { n: 1 };
+    let t = S { n: 2 };
+    let mut r = &s;
+    // The arm's own guard borrows `t`; checked a second time (its pattern
+    // overlaps the earlier guard's) it must not be locked by that borrow.
+    match 1 {
+        1 if eatb(x) => return print_int(0),
+        y if if true { r = &t; false } else { r = &t; false } => return print_int(0),
+        _ => return print_int(0),
+    }
+    print_int(r.n);
+}
