@@ -1,0 +1,21 @@
+// The while condition runs every iteration: a collection handle it
+// reassigns is not hoisted out of the loop.
+fn main() -> void {
+    let a: i64 = track_i64_collection_new(4);
+    let b: i64 = track_i64_collection_new(8);
+    let mut k: i64 = 0;
+    while k < 6 {
+        track_i64_collection_push(b, 10 + k);
+        k = k + 1;
+    }
+    track_i64_collection_push(a, 1);
+    track_i64_collection_push(a, 2);
+    let mut h: i64 = a;
+    let mut i: i64 = 0;
+    let mut acc: i64 = 0;
+    while (if i == 2 { h = b; i < 6 } else { i < 6 }) {
+        acc = acc * 100 + track_i64_collection_get(h, i);
+        i = i + 1;
+    }
+    print(acc);
+}

@@ -3275,7 +3275,7 @@ fn ng_hoist_strlen(c: i64, n: i64) -> i64 {
         return 0;
     }
     let assigned = vnew();
-    if !ng_scan_assigns(c, body, assigned) {
+    if !ng_scan_node(c, na(c, n), assigned) || !ng_scan_assigns(c, body, assigned) {
         return 0;
     }
     let declared = vnew();
@@ -3406,7 +3406,7 @@ fn ng_hoist_coll(c: i64, n: i64) -> i64 {
         return 0;
     }
     let assigned = vnew();
-    if !ng_scan_assigns(c, body, assigned) {
+    if !ng_scan_node(c, na(c, n), assigned) || !ng_scan_assigns(c, body, assigned) {
         return 0;
     }
     let declared = vnew();
