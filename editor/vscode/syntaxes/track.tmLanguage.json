@@ -152,7 +152,7 @@
       "patterns": [
         {
           "name": "keyword.control.track",
-          "match": "\\b(import|use|as|fn|return|if|else|while|for|in|let|mut|with|match|const|struct|enum|union|type)\\b"
+          "match": "\\b(import|use|as|fn|return|if|else|while|for|in|break|continue|let|mut|with|match|const|struct|enum|union|type)\\b"
         },
         {
           "name": "keyword.control.conditional.track",
@@ -160,7 +160,7 @@
         },
         {
           "name": "keyword.control.loop.track",
-          "match": "\\b(while|for|in)\\b"
+          "match": "\\b(while|for|in|break|continue)\\b"
         },
         {
           "name": "keyword.control.lens.track",

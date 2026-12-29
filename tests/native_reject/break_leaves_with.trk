@@ -1,0 +1,11 @@
+struct Cell { v: i64 }
+fn main() -> i64 {
+    let mut p = Cell { v: 0 };
+    while true {
+        with p -> q {
+            q.v = q.v + 1;
+            break;
+        }
+    }
+    return p.v;
+}

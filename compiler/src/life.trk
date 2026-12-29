@@ -295,7 +295,7 @@ fn walk_block(c: i64, s: i64, body: i64) -> i64 {
     while i < list_len(c, body) {
         let n = list_at(c, body, i);
         v = ev_move(c, s, n);
-        if nk(c, n) == K_RETURN {
+        if nk(c, n) == K_RETURN || nk(c, n) == K_BREAK || nk(c, n) == K_CONTINUE {
             i = list_len(c, body);
         }
         i = i + 1;
@@ -639,6 +639,66 @@ fn life_same(c: i64, s: i64, st: i64) -> bool {
     return true;
 }
 
+// The loop being walked: the states its jumps carry (-1: none, or zero).
+const LL_COUNT = 0; // variables that exist around the loop body
+const LL_BREAK = 1; // join of the states at every `break`
+const LL_NEXT = 2;  // join of the states at every `continue`
+const LL_WIDTH = 3;
+
+fn ll_new(count: i64) -> i64 {
+    let l = vfill(vnew_cap(LL_WIDTH), LL_WIDTH, -1);
+    vset(l, LL_COUNT, count);
+    return l;
+}
+
+// `break` or `continue`: the body's locals end here, and the state goes to
+// the loop's exit or back edge.
+fn ev_jump(c: i64, s: i64, n: i64) -> i64 {
+    let loop_ = ck(c, CK_LIFELOOP);
+    if loop_ < 0 {
+        return 0;
+    }
+    let count = vget(loop_, LL_COUNT);
+    let pts = vget(ck(c, CK_LIFE), LT_POINTS);
+    if vlen(pts) > 0 {
+        // a reference from outside into a local of the body dangles; the
+        // pairs stay for the paths that do not jump
+        let keep = vnew_cap(vlen(pts));
+        let mut i: i64 = 0;
+        while i < vlen(pts) {
+            vpush(keep, vget(pts, i));
+            i = i + 1;
+        }
+        refs_outlive_block(c, count, npos(c, n));
+        vtrunc(pts, 0);
+        i = 0;
+        while i < vlen(keep) {
+            vpush(pts, vget(keep, i));
+            i = i + 1;
+        }
+    }
+    let st = life_save(c, s);
+    if st < 0 {
+        return 0;
+    }
+    vtrunc(st, count - lsg(s, LS_BASE) + 1);
+    let mut at = LL_BREAK;
+    if nk(c, n) == K_CONTINUE {
+        at = LL_NEXT;
+    }
+    let have = vget(loop_, at);
+    if have < 0 {
+        vset(loop_, at, st);
+        return 0;
+    }
+    let mut j: i64 = 0;
+    while j < vlen(st) {
+        vset(have, j, vget(have, j) | vget(st, j));
+        j = j + 1;
+    }
+    return 0;
+}
+
 // Loops: each pass walks the body from the join of the state before the
 // loop (zero iterations) and every earlier pass, until a pass changes
 // nothing. A value can need one pass per hop to reach a slot (an n-way
@@ -646,14 +706,20 @@ fn life_same(c: i64, s: i64, st: i64) -> bool {
 // bits, so the passes are bounded by slots x bits; once the state repeats,
 // another pass would record the same use and end facts again.
 fn ev_while(c: i64, s: i64, n: i64) -> i64 {
+    let loop_ = ll_new(var_count(c));
+    let outer = ck(c, CK_LIFELOOP);
+    ck_set(c, CK_LIFELOOP, loop_);
     let mut done = false;
     while !done {
         let pre = life_save(c, s);
         ev(c, s, na(c, n));
         walk_block(c, s, nb(c, n));
+        life_join(c, s, vget(loop_, LL_NEXT));
         life_join(c, s, pre);
         done = life_same(c, s, pre);
     }
+    ck_set(c, CK_LIFELOOP, outer);
+    life_join(c, s, vget(loop_, LL_BREAK));
     return 0;
 }
 
@@ -661,6 +727,9 @@ fn ev_for(c: i64, s: i64, n: i64) -> i64 {
     let iter = nb(c, n);
     let oi = ev(c, s, iter);
     let elem = for_elem_type(c, infer_type(c, iter));
+    let loop_ = ll_new(var_count(c));
+    let outer = ck(c, CK_LIFELOOP);
+    ck_set(c, CK_LIFELOOP, loop_);
     let mut done = false;
     while !done {
         let pre = life_save(c, s);
@@ -671,9 +740,12 @@ fn ev_for(c: i64, s: i64, n: i64) -> i64 {
         }
         walk_block(c, s, nc(c, n));
         truncate_vars(c, count);
+        life_join(c, s, vget(loop_, LL_NEXT));
         life_join(c, s, pre);
         done = life_same(c, s, pre);
     }
+    ck_set(c, CK_LIFELOOP, outer);
+    life_join(c, s, vget(loop_, LL_BREAK));
     return 0;
 }
 
@@ -796,6 +868,9 @@ fn ev(c: i64, s: i64, n: i64) -> i64 {
     }
     if k == K_FOR {
         return ev_for(c, s, n);
+    }
+    if k == K_BREAK || k == K_CONTINUE {
+        return ev_jump(c, s, n);
     }
     if k == K_RETURN {
         check_return_escape(c, s, na(c, n));
@@ -2521,7 +2596,7 @@ fn wblock(c: i64, w: i64, body: i64, used: bool) -> i64 {
     while i < len {
         let n = list_at(c, body, i);
         wk(c, w, n, used && i == len - 1);
-        if nk(c, n) == K_RETURN {
+        if nk(c, n) == K_RETURN || nk(c, n) == K_BREAK || nk(c, n) == K_CONTINUE {
             i = len;
         }
         i = i + 1;
@@ -4247,7 +4322,7 @@ fn sf_mask(c: i64, n: i64, name: i64, decl: i64, m: i64, inret: bool) -> i64 {
         return m;
     }
     let k = nk(c, n);
-    if k == K_INT || k == K_STR || k == K_BOOL { return m; }
+    if k == K_INT || k == K_STR || k == K_BOOL || k == K_BREAK || k == K_CONTINUE { return m; }
     if k == K_VAR {
         if na(c, n) == name {
             return 0;
@@ -4441,7 +4516,7 @@ fn sm_count(c: i64, n: i64, name: i64, w: i64, acc: i64) -> i64 {
         return 0;
     }
     let k = nk(c, n);
-    if k == K_INT || k == K_STR || k == K_BOOL { return 0; }
+    if k == K_INT || k == K_STR || k == K_BOOL || k == K_BREAK || k == K_CONTINUE { return 0; }
     if k == K_VAR {
         if na(c, n) == name {
             vset(acc, 0, vget(acc, 0) + w);
@@ -4511,6 +4586,7 @@ fn sm_count(c: i64, n: i64, name: i64, w: i64, acc: i64) -> i64 {
         return sm_list(c, nb(c, n), name, 2, acc, 0, 1);
     }
     if k == K_RETURN { return sm_count(c, na(c, n), name, w, acc); }
+    if k == K_BREAK || k == K_CONTINUE { return 0; }
     if k == K_ASSIGN {
         let v = nb(c, n);
         sm_count(c, v, name, w, acc);
@@ -4861,7 +4937,7 @@ fn pl_is_name(c: i64, n: i64, name: i64) -> bool {
 // since nothing is freed in that frame.
 fn pl_use_ok(c: i64, n: i64, name: i64, mode: i64) -> bool {
     let k = nk(c, n);
-    if k == K_INT || k == K_STR || k == K_BOOL { return true; }
+    if k == K_INT || k == K_STR || k == K_BOOL || k == K_BREAK || k == K_CONTINUE { return true; }
     if k == K_VAR { return na(c, n) != name; }
     if k == K_BIN { return pl_use_ok(c, nb(c, n), name, mode) && pl_use_ok(c, nc(c, n), name, mode); }
     if k == K_UN { return pl_use_ok(c, nb(c, n), name, mode); }

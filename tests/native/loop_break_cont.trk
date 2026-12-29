@@ -1,0 +1,227 @@
+// `break` and `continue` in `while` and `for`: the innermost loop only, the
+// frees of every scope the jump leaves (heap-autofree cells and fresh
+// strings, each exactly once: memory stays flat), and the `with` rule (a
+// jump may not leave a `with` block; a loop inside one may jump).
+struct Cell { v: i64, w: i64 }
+
+fn mk(i: i64) -> Cell {
+    return Cell { v: i, w: i * 5 };
+}
+
+fn nested() -> i64 {
+    let mut acc: i64 = 0;
+    let mut i: i64 = 0;
+    while i < 4 {
+        for j in 0..10 {
+            if j == 3 { break; }
+            acc = acc * 3 + i + j;
+            acc = acc % 1000003;
+        }
+        i = i + 1;
+    }
+    return acc * 10 + i;
+}
+
+fn skips() -> i64 {
+    let mut s: i64 = 0;
+    for i in 0..10 {
+        if i % 2 == 0 { continue; }
+        s = s + i;
+    }
+    let mut k: i64 = 0;
+    while k < 10 {
+        k = k + 1;
+        if k % 3 == 0 { continue; }
+        s = s + k * 100;
+    }
+    // continue that skips the increment at the end of the body
+    let mut m: i64 = 0;
+    while m < 12 {
+        if m == 5 {
+            m = m + 3;
+            continue;
+        }
+        s = s + m * 10000;
+        m = m + 1;
+    }
+    return s;
+}
+
+fn forever(limit: i64) -> i64 {
+    let mut n: i64 = 0;
+    while true {
+        n = n + 1;
+        if n == limit { break; }
+    }
+    let mut t: i64 = 0;
+    while true {
+        t = t + 1;
+        if t < n {
+            continue;
+        } else {
+            break;
+        }
+    }
+    let mut once: i64 = 0;
+    while once < 100 {
+        once = once + 1;
+        break;
+    }
+    return n * 100 + t * 10 + once;
+}
+
+fn pick(n: i64) -> i64 {
+    let mut r: i64 = 0;
+    let mut i: i64 = 0;
+    while i < n {
+        i = i + 1;
+        match i % 7 {
+            3 => continue,
+            6 => break,
+            _ => if i % 2 == 0 { continue; },
+        }
+        r = r * 10 + i;
+    }
+    return r;
+}
+
+// Heap-autofree cells declared at several depths, left by break and continue.
+fn cells(n: i64) -> i64 {
+    let keep = mk(n);
+    let mut t: i64 = 0;
+    let mut i: i64 = 0;
+    while i < n {
+        let a = mk(i);
+        i = i + 1;
+        if a.v % 5 == 1 { continue; }
+        let b = mk(a.v + 1);
+        for j in 0..4 {
+            let d = mk(j + b.v);
+            if d.v % 3 == 0 {
+                let e = mk(d.w);
+                t = (t + e.v) % 1000003;
+                continue;
+            }
+            if j == 2 {
+                let f = mk(d.v);
+                t = (t + f.w) % 1000003;
+                break;
+            }
+        }
+        if i == n - 3 {
+            let g = mk(t);
+            t = (t + g.v % 100) % 1000003;
+            break;
+        }
+    }
+    return (t * 1000 + keep.v % 1000) % 100000007;
+}
+
+// Fresh strings (heap-autofree) at three depths: each jump frees those of
+// the scopes it leaves, and only those.
+fn strings(n: i64) -> i64 {
+    let keep = str_concat("k", int_to_str(n));
+    let mut t: i64 = 0;
+    for i in 0..n {
+        let s = str_concat("item-", int_to_str(i));
+        if i % 3 == 0 { continue; }
+        let mut j: i64 = 0;
+        while j < 4 {
+            let u = str_concat(&s, "!");
+            j = j + 1;
+            if j == 2 { continue; }
+            let w = str_concat(&u, "?");
+            if j == 3 {
+                t = t + str_len(&w);
+                break;
+            }
+        }
+        t = t + str_len(&s);
+        if i == n - 5 { break; }
+    }
+    return t + str_len(&keep);
+}
+
+// A bounds test that only `break` keeps in range.
+fn guarded() -> i64 {
+    let a = [3, 1, 4, 1, 5];
+    let mut s: i64 = 0;
+    for i in 0..100 {
+        if i == 5 { break; }
+        s = s * 10 + a[i];
+    }
+    let text = "track";
+    for i in 0..100 {
+        if i >= str_len(&text) { break; }
+        s = s + str_char_at(&text, i);
+    }
+    for x in a {
+        if x == 4 { break; }
+        s = s + x * 1000000;
+    }
+    return s;
+}
+
+fn lensed() -> i64 {
+    let mut p = Cell { v: 0, w: 2 };
+    with p -> q {
+        while true {
+            q.v = q.v + q.w;
+            if q.v > 9 { break; }
+        }
+    }
+    let mut i: i64 = 0;
+    while i < 3 {
+        with p -> q {
+            for j in 0..10 {
+                if j == 4 { break; }
+                q.v = q.v + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return p.v;
+}
+
+// A small function with its own loop, inlined into a loop that jumps.
+fn first_over(x: i64) -> i64 {
+    let mut i: i64 = 0;
+    while true {
+        if i * i > x { break; }
+        i = i + 1;
+    }
+    return i;
+}
+
+fn inlined() -> i64 {
+    let mut s: i64 = 0;
+    for x in 0..50 {
+        let r = first_over(x);
+        if r == 3 { continue; }
+        if r == 7 { break; }
+        s = s + r;
+    }
+    return s;
+}
+
+fn main() -> i64 {
+    sys_set_memory_limit(1000000);
+    print(nested());
+    print(skips());
+    print(forever(7));
+    print(pick(20));
+    let base = sys_get_memory_used();
+    print(cells(100000));
+    print(sys_get_memory_used() - base);
+    print(strings(100000));
+    print(sys_get_memory_used() - base);
+    print(guarded());
+    print(lensed());
+    print(inlined());
+    let mut left: i64 = 0;
+    for i in 0..10 {
+        left = left + 1;
+        if i == 2 { break; }
+    }
+    return left;
+}

@@ -607,6 +607,14 @@ fn parse_statement_inner(c: i64) -> i64 {
         let iter = parse_header_expr(c);
         return node3(c, K_FOR, var, iter, parse_block(c), pos);
     }
+    if k == TK_BREAK {
+        p_advance(c);
+        return node0(c, K_BREAK, pos);
+    }
+    if k == TK_CONTINUE {
+        p_advance(c);
+        return node0(c, K_CONTINUE, pos);
+    }
     if k == TK_RETURN {
         p_advance(c);
         if p_at(c, TK_SEMI) || p_eof(c) {

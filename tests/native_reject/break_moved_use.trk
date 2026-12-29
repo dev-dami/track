@@ -1,0 +1,14 @@
+// The break path moves `s`, so it is moved after the loop.
+fn eat(s: Str) -> void { }
+fn main() -> void {
+    let s = str_concat("a", "b");
+    let mut i = 0;
+    while i < 3 {
+        if i == 1 {
+            eat(s);
+            break;
+        }
+        i = i + 1;
+    }
+    print(str_len(s));
+}
