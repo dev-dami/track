@@ -141,21 +141,17 @@ fn primitives(k: i64) -> void {
     print(str_char_at(s, if true { s = "xyz"; 0 } else { s = "q"; 0 }));
 }
 
-// Top-level variables: a call may assign one (`change` does, inlined into
-// `main`), so a read before the call is taken before it.
-let mut gx: i64 = 1;
-let mut gv: i64 = track_i64_collection_new(4);
-let mut gw: i64 = track_i64_collection_new(4);
-fn change() -> i64 { gx = 2; let gx: i64 = 3; return gx; }
-fn outer() -> i64 { return change(); }
-fn swap() -> i64 { gv = gw; let gv: i64 = 9; return gv; }
+// A later argument assigns the earlier local before the nested call.
+// change shadows its parameter without assigning the caller's local.
+fn change(gx: i64) -> i64 { let gx: i64 = gx + 1; return gx; }
+fn outer(gx: i64) -> i64 { return change(gx); }
+fn swap(gv: i64) -> i64 { let gv: i64 = 9; return gv; }
 fn two(a: i64, b: i64) -> i64 { return a * 10 + b; }
 fn sub_noinl(a: i64, b: i64) -> i64 { while false {} return a - b; }
-// its own `gx` is not the one `change` assigns
 fn own_local() -> void {
     while false {}
     let mut gx: i64 = 10;
-    print(change());
+    print(change(2));
     print(gx);
 }
 
@@ -167,25 +163,28 @@ fn main() -> void {
     fields(1);
     indexes(1);
     primitives(1);
-    gx = 1; print(sub(gx, change()));
-    gx = 1; print(sub_noinl(gx, change()));
-    gx = 1; print(gx - change());
-    gx = 1; gx = gx + change(); print(gx);
+    let mut gx: i64 = 1;
+    print(sub(gx, change(if true { gx = 2; gx } else { 0 })));
+    gx = 1; print(sub_noinl(gx, change(if true { gx = 2; gx } else { 0 })));
+    gx = 1; print(gx - change(if true { gx = 2; gx } else { 0 }));
+    gx = 1; gx = gx + change(if true { gx = 2; gx } else { 0 }); print(gx);
     // two levels deep
-    gx = 1; print(gx - outer());
-    gx = 1; print(two(gx, outer()));
+    gx = 1; print(gx - outer(if true { gx = 2; gx } else { 0 }));
+    gx = 1; print(two(gx, outer(if true { gx = 2; gx } else { 0 })));
     // in a `while` condition
     gx = 1;
     let mut n: i64 = 0;
-    while gx + change() < 5 { n = n + 1; if n > 5 { gx = 100; } }
+    while gx + change(if true { gx = 2; gx } else { 0 }) < 5 { n = n + 1; if n > 5 { gx = 100; } }
     print(n);
-    gx = 1; let y = gx - change(); print(y);
-    gx = 1; gx = gx * 10 + change(); print(gx);
-    gx = 1; print((gx + 1) * 100 + change());
-    // a top-level collection reassigned by a call
+    gx = 1; let y = gx - change(if true { gx = 2; gx } else { 0 }); print(y);
+    gx = 1; gx = gx * 10 + change(if true { gx = 2; gx } else { 0 }); print(gx);
+    gx = 1; print((gx + 1) * 100 + change(if true { gx = 2; gx } else { 0 }));
+    // A collection reassigned in the argument of a nested call.
+    let mut gv: i64 = track_i64_collection_new(4);
+    let gw: i64 = track_i64_collection_new(4);
     track_i64_collection_push(gv, 1);
     let old = gv;
-    print(two(gv - old, swap()));
+    print(two(gv - old, swap(if true { gv = gw; gv } else { 0 })));
     print(track_i64_collection_len(old));
     own_local();
 }

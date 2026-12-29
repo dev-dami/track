@@ -26,35 +26,37 @@ fn param(K: i64) -> void {
     print(a / 4);
 }
 
+// a negative start value
+let mut a: i64 = D;
+let mut b: i64 = P;
+let mut i: i64 = 0;
+while i < 1 {
+    i = i + 1;
+}
+print(a % 4);
+print(a / 4);
+print(b % 4);
+print(b / 4);
+// a step far larger than the constant of its name
+let mut j: i64 = 0;
+while j < 1 {
+    j = j + S;
+}
+print(j % 7);
+print(j % 1000000007);
+// a guard and a modulus larger than the constants of their names
+let mut n: i64 = early;
+let mut m: i64 = 0;
+while n < G {
+    m = (m + 13) % M;
+    if n % 33 == 0 {
+        print(n % 7);
+        print(m % 7);
+    }
+    n = n + 1;
+}
+
+// The script's D is out of scope here. The constant D is 10.
 fn main() -> void {
-    // a negative start value
-    let mut a: i64 = D;
-    let mut b: i64 = P;
-    let mut i: i64 = 0;
-    while i < 1 {
-        i = i + 1;
-    }
-    print(a % 4);
-    print(a / 4);
-    print(b % 4);
-    print(b / 4);
-    // a step far larger than the constant of its name
-    let mut j: i64 = 0;
-    while j < 1 {
-        j = j + S;
-    }
-    print(j % 7);
-    print(j % 1000000007);
-    // a guard and a modulus larger than the constants of their names
-    let mut n: i64 = early;
-    let mut m: i64 = 0;
-    while n < G {
-        m = (m + 13) % M;
-        if n % 33 == 0 {
-            print(n % 7);
-            print(m % 7);
-        }
-        n = n + 1;
-    }
-    param(-7);
+    param(3 - D);
 }
