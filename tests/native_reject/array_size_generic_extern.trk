@@ -1,0 +1,8 @@
+struct Box<T> { v: T }
+const N = 1;
+
+extern "libc" fn f(N: i64, b: Box<[i64; N]>) -> i64;
+
+fn main() -> i64 {
+    return 0;
+}

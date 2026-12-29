@@ -1,0 +1,8 @@
+struct Box<T> { v: T }
+const N = 1;
+
+fn main() -> i64 {
+    let N = 9;
+    struct Holder { b: Box<[i64; N]> }
+    return 0;
+}

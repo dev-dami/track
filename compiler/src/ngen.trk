@@ -1044,7 +1044,7 @@ fn ng_bar_walk(c: i64, n: i64, names: i64, binds: i64, in_ret: bool) -> i64 {
     if k == K_BIN { ng_bar_walk(c, nb(c, n), names, binds, in_ret); return ng_bar_walk(c, nc(c, n), names, binds, in_ret); }
     if k == K_UN { return ng_bar_walk(c, nb(c, n), names, binds, in_ret); }
     if k == K_ADDR || k == K_TINDEX || k == K_FIELD { return ng_bar_walk(c, na(c, n), names, binds, in_ret); }
-    if k == K_TUPLE || k == K_ARRAY { return ng_bar_list(c, na(c, n), names, binds, in_ret, 0, 1); }
+    if k == K_TUPLE || k == K_ARRAY || k == K_ARRAY_REP { return ng_bar_list(c, na(c, n), names, binds, in_ret, 0, 1); }
     if k == K_SINIT { return ng_bar_list(c, nb(c, n), names, binds, in_ret, 1, 2); }
     if k == K_INDEX || k == K_RANGE { ng_bar_walk(c, na(c, n), names, binds, in_ret); return ng_bar_walk(c, nb(c, n), names, binds, in_ret); }
     if k == K_SLICE {

@@ -139,10 +139,16 @@ fn check_type_sizes(c: i64, t: i64) -> i64 {
     if k == T_PTR || k == T_REF || k == T_SLICE {
         return check_type_sizes(c, na(c, t));
     }
-    if k == T_TUPLE {
+    if k == T_TUPLE || k == T_CUSTOM {
+        // resolve_generics rewrites the name but keeps each use's original
+        // arguments. Check those in this scope, even for a cached instance.
+        let mut types = na(c, t);
+        if k == T_CUSTOM {
+            types = nb(c, t);
+        }
         let mut i: i64 = 0;
-        while i < list_len(c, na(c, t)) {
-            check_type_sizes(c, list_at(c, na(c, t), i));
+        while i < list_len(c, types) {
+            check_type_sizes(c, list_at(c, types, i));
             i = i + 1;
         }
     }
@@ -1987,15 +1993,6 @@ fn check_body(c: i64, body: i64) -> i64 {
         let n = list_at(c, body, i);
         if nk(c, n) == K_TYPEDEF || nk(c, n) == K_STRUCT {
             declare_local_type(c, n, last_of(c, body));
-            if nk(c, n) == K_TYPEDEF {
-                check_type_sizes(c, nb(c, n));
-            } else {
-                let mut f: i64 = 1;
-                while f < list_len(c, nb(c, n)) {
-                    check_type_sizes(c, list_at(c, nb(c, n), f));
-                    f = f + 2;
-                }
-            }
         }
         check_expr(c, n);
         update_borrow_states(c);
@@ -2663,6 +2660,26 @@ fn check_instantiations(c: i64, from: i64, pend: i64) -> i64 {
     return 0;
 }
 
+// All parameters are in scope for every size in the signature, including
+// the return type and parameters declared before the shadowing name.
+fn check_signature(c: i64, n: i64) -> i64 {
+    let params = nc(c, n);
+    let names = vnew();
+    let mut i: i64 = 0;
+    while i < list_len(c, params) {
+        vpush(names, list_at(c, params, i));
+        declare(c, list_at(c, params, i), list_at(c, params, i + 1), 0);
+        i = i + 2;
+    }
+    let mut p: i64 = 1;
+    while p < list_len(c, params) {
+        check_type_sizes(c, list_at(c, params, p));
+        p = p + 2;
+    }
+    check_type_sizes(c, nd(c, n));
+    return names;
+}
+
 fn check_function(c: i64, n: i64, is_macro: bool) -> i64 {
     let pre = snapshot(c);
     let saved_floor = ck(c, CK_FLOOR);
@@ -2679,21 +2696,7 @@ fn check_function(c: i64, n: i64, is_macro: bool) -> i64 {
     ck_set(c, CK_LENSLOCK, vnew());
     ck_set(c, CK_LENSCOUNT, 0);
     ck_set(c, CK_RET, nd(c, n));
-    let params = nc(c, n);
-    let names = vnew();
-    let mut i: i64 = 0;
-    while i < list_len(c, params) {
-        vpush(names, list_at(c, params, i));
-        declare(c, list_at(c, params, i), list_at(c, params, i + 1), 0);
-        i = i + 2;
-    }
-    ck_set(c, CK_PARAMS, names);
-    let mut p: i64 = 1;
-    while p < list_len(c, params) {
-        check_type_sizes(c, list_at(c, params, p));
-        p = p + 2;
-    }
-    check_type_sizes(c, nd(c, n));
+    ck_set(c, CK_PARAMS, check_signature(c, n));
     update_borrow_states(c);
     let body = ne(c, n);
     check_body(c, body);
@@ -3456,8 +3459,11 @@ fn check_assign(c: i64, n: i64) -> i64 {
 
 fn check_expr(c: i64, n: i64) -> i64 {
     let k = nk(c, n);
-    if k == K_INT || k == K_STR || k == K_BOOL || k == K_TYPEDEF || k == K_STRUCT {
+    if k == K_INT || k == K_STR || k == K_BOOL {
         return 0;
+    }
+    if k == K_TYPEDEF {
+        return check_type_sizes(c, nb(c, n));
     }
     if k == K_VAR {
         return read_or_move(c, n, na(c, n));
@@ -3531,6 +3537,7 @@ fn check_expr(c: i64, n: i64) -> i64 {
         return 0;
     }
     if k == K_SINIT {
+        check_type_sizes(c, nc(c, n));
         sinit_resolve(c, n);
         let fields = nb(c, n);
         let decl = struct_def(c, na(c, n));
@@ -3641,7 +3648,9 @@ fn check_expr(c: i64, n: i64) -> i64 {
         return check_function(c, n, true);
     }
     if k == K_EXTERN {
-        return 0;
+        let count = var_count(c);
+        check_signature(c, n);
+        return truncate_vars(c, count);
     }
     if k == K_USE {
         return check_use(c, n);
@@ -3670,6 +3679,7 @@ fn check_expr(c: i64, n: i64) -> i64 {
         return 0;
     }
     if k == K_ENUM {
+        check_type_sizes(c, nb(c, n));
         declare_enum(c, n);
         let variants = nc(c, n);
         let mut i: i64 = 1;
@@ -3681,13 +3691,16 @@ fn check_expr(c: i64, n: i64) -> i64 {
         }
         return 0;
     }
-    if k == K_UNION {
+    if k == K_STRUCT || k == K_UNION {
         let mut p: i64 = 1;
         while p < list_len(c, nb(c, n)) {
             check_type_sizes(c, list_at(c, nb(c, n), p));
             p = p + 2;
         }
-        return declare_union(c, n);
+        if k == K_UNION {
+            return declare_union(c, n);
+        }
+        return 0;
     }
     if k == K_LETD {
         let value = nc(c, n);
