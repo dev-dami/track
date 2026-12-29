@@ -49,3 +49,10 @@ fn main() {
     rc_ok "31-element tuple type"
     stdout_is '7\n' "last tuple member"
 }
+
+t_void_argument() {
+    write "$T/void.trk" 'struct Marker<T> {}
+fn main() { let _m = Marker<void> {}; }'
+    trackc check "$T/void.trk"
+    rc_ok "void type argument"
+}
