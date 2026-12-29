@@ -1245,20 +1245,33 @@ fn lsp_check(s: i64, diags: i64, path: i64, text: i64, line0: i64, doc: i64) -> 
     }
     let from = sb_size(diags);
     lsp_collect(s, diags, tag, path, line0, doc, status, secs);
-    if warm && status != LSP_TIMEOUT && text_eq(env_get("TRACK_LSP_VERIFY"), "1") {
-        lsp_verify(s, diags, from, tag, path, line0, doc);
+    if doc >= 0 && text_eq(env_get("TRACK_LSP_VERIFY"), "1") {
+        if status == LSP_TIMEOUT {
+            lsp_verify_skip(s, doc, "timeout");
+        } else if !warm {
+            lsp_verify_skip(s, doc, "cold fallback");
+        } else {
+            lsp_verify(s, diags, from, tag, path, line0, doc);
+        }
     }
     return 0;
 }
 
-// TRACK_LSP_VERIFY=1: check the buffer again from scratch, and report to
-// stderr a warm check whose diagnostics (those in `diags` from `from` on)
-// differ.
+// TRACK_LSP_VERIFY=1 accounts on stderr for every check of a document:
+// LSP_VERIFY_OK, LSP_VERIFY_DIFF, or LSP_VERIFY_SKIP with why nothing was
+// compared.
+fn lsp_verify_skip(s: i64, doc: i64, reason: i64) -> i64 {
+    eprint(text_cat3("LSP_VERIFY_SKIP ", vget(vget(s, LS_DOCS), doc), text_cat(" ", reason)));
+    return 0;
+}
+
+// Check the buffer again from scratch, and compare the warm check's
+// diagnostics (those in `diags` from `from` on).
 fn lsp_verify(s: i64, diags: i64, from: i64, tag: i64, path: i64, line0: i64, doc: i64) -> i64 {
     let secs: i64 = text_of_int(lsp_timeout());
     let status = lsp_check_cold(s, tag, clock_ms() + lsp_timeout() * 1000);
     if status == LSP_TIMEOUT {
-        return 0;
+        return lsp_verify_skip(s, doc, "timeout");
     }
     let full = sb_new();
     sb_add(full, "[");
@@ -1269,6 +1282,8 @@ fn lsp_verify(s: i64, diags: i64, from: i64, tag: i64, path: i64, line0: i64, do
     let want: i64 = str_substr(all_full, 1, text_len(all_full) - 1);
     if !text_eq(got, want) {
         eprint(text_cat3("LSP_VERIFY_DIFF ", vget(vget(s, LS_DOCS), doc), text_cat3("\n  incremental: ", got, text_cat("\n  full: ", want))));
+    } else {
+        eprint(text_cat("LSP_VERIFY_OK ", vget(vget(s, LS_DOCS), doc)));
     }
     return 0;
 }
