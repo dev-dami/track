@@ -3382,3 +3382,179 @@ fn check_items(c: i64, from: i64, pend: i64) -> i64 {
     check_instantiations(c, from, pend);
     return 0;
 }
+
+// ------------------------------------------------- `check --all-defined`
+//
+// `trackc build` reports a call no loaded module defines only after it has
+// loaded the Track runtime (compiler/rt/) and generated code for the whole
+// program. These three passes find the same calls from the front end alone:
+// the runtime's function names come from its embedded source text, so no
+// runtime module is loaded and nothing is emitted.
+
+// True for a byte of a Track identifier.
+fn is_name_byte(b: i64) -> bool {
+    return (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95;
+}
+
+// Offset of the name on a top-level `fn <name>` (or, with `consts`,
+// `const <name>`) line starting at `i`, or -1. The `fn` set includes the
+// OS layer's `extern "lib" fn <name>` imports.
+fn decl_name_at(src: i64, n: i64, i: i64, consts: bool) -> i64 {
+    if !consts && load8(src + i) == 102 && i + 2 < n && load8(src + i + 1) == 110 && load8(src + i + 2) == 32 {
+        return i + 3; // "fn "
+    }
+    if !consts && load8(src + i) == 101 && i + 7 < n && load8(src + i + 1) == 120 && load8(src + i + 6) == 32 {
+        let mut j: i64 = i + 7;
+        while j + 4 < n && load8(src + j) != 10 {
+            if load8(src + j) == 32 && load8(src + j + 1) == 102 && load8(src + j + 2) == 110 && load8(src + j + 3) == 32 {
+                return j + 4;
+            }
+            j = j + 1;
+        }
+    }
+    if consts && load8(src + i) == 99 && i + 5 < n && load8(src + i + 1) == 111 && load8(src + i + 2) == 110 && load8(src + i + 3) == 115 && load8(src + i + 4) == 116 && load8(src + i + 5) == 32 {
+        return i + 6; // "const "
+    }
+    return -1;
+}
+
+// Set `set[name id]` for every top-level `fn` (or `const`) line of `src`.
+fn scan_decl_names(c: i64, src: i64, set: i64, consts: bool) -> i64 {
+    let n = text_len(src);
+    let mut i: i64 = 0;
+    while i < n {
+        let st = decl_name_at(src, n, i, consts);
+        if st >= 0 {
+            let mut j: i64 = st;
+            while j < n && is_name_byte(load8(src + j)) {
+                j = j + 1;
+            }
+            if j > st {
+                // not str_substr: it measures the whole source every time
+                let name = sb_new();
+                let mut k: i64 = st;
+                while k < j {
+                    sb_byte(name, load8(src + k));
+                    k = k + 1;
+                }
+                set_add(set, intern(c, sb_text(name)));
+            }
+            i = j;
+        }
+        // on to the next line
+        while i < n && load8(src + i) != 10 {
+            i = i + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// A set of name ids, as a vector of flags indexed by id.
+fn set_add(set: i64, id: i64) -> i64 {
+    while vlen(set) <= id {
+        vpush(set, 0);
+    }
+    return vset(set, id, 1);
+}
+
+fn set_has(set: i64, id: i64) -> bool {
+    return id < vlen(set) && vget(set, id) == 1;
+}
+
+// The name id `trackc build` resolves a call's callee by (ngen's
+// `ng_call_body`), or -1 for a variant constructor the emitter inlines.
+fn call_symbol(c: i64, n: i64) -> i64 {
+    let name = na(c, n);
+    if name < 0 {
+        return -1;
+    }
+    if is_qualified(c, name) && variant_disc(c, name) >= 0 {
+        return -1;
+    }
+    if ni(c, name, NI_FN) < 0 {
+        return last_segment(c, name);
+    }
+    return name;
+}
+
+// Calls ngen lowers itself (`ng_builtin`, `abort`, `exit`): no function of
+// that name has to exist. The checker knows more builtin names than these
+// (`memcmp`, ...); build rejects the ones with no runtime definition.
+fn emitter_lowers(n: i64) -> bool {
+    return text_eq(n, "syscall6") || text_eq(n, "memset") || text_eq(n, "write")
+        || text_eq(n, "open64") || text_eq(n, "fchmod") || text_eq(n, "close")
+        || text_eq(n, "load64") || text_eq(n, "load8") || text_eq(n, "store64")
+        || text_eq(n, "store8") || text_eq(n, "abort") || text_eq(n, "exit");
+}
+
+// A `fn`/`@macro`/`const` of the program whose name the runtime also defines and the
+// emitter reads by name: `isolate_runtime` cannot rename it, so the build
+// rejects it (E0201, reported here at the program's own definition).
+fn reserved_clash(c: i64, fns: i64, consts: i64) -> i64 {
+    let items = cx(c, CX_ITEMS);
+    let mut i: i64 = 0;
+    while i < vlen(items) {
+        let n = vget(items, i);
+        let k = nk(c, n);
+        if (k == K_FN || k == K_MACRODEF) && set_has(fns, na(c, n)) && emitter_entry(name_text(c, na(c, n))) {
+            fail_at(c, npos(c, n), "E0201", text_cat3("duplicate definition of function '", name_text(c, na(c, n)), "'"));
+        }
+        if k == K_CONST && set_has(consts, na(c, n)) && emitter_entry(name_text(c, na(c, n))) {
+            fail_at(c, npos(c, n), "E0201", text_cat3("duplicate definition of constant '", name_text(c, na(c, n)), "' (reserved by the runtime)"));
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// `trackc check --all-defined`: every call must resolve as it would in
+// `trackc build`: a function of the program or the runtime, a variant, a
+// call the emitter lowers, or an `extern` (not on Linux). `rt_texts` holds
+// the runtime sources that build loads (main reads them, so this stays
+// callable from a program that imports only the front end). Exits 1 after
+// reporting, printing the build's message.
+fn check_all_defined(c: i64, rt_texts: i64, linux: bool) -> i64 {
+    let fns = vnew();
+    let consts = vnew();
+    let mut t: i64 = 0;
+    while t < vlen(rt_texts) {
+        scan_decl_names(c, vget(rt_texts, t), fns, false);
+        scan_decl_names(c, vget(rt_texts, t), consts, true);
+        t = t + 1;
+    }
+    reserved_clash(c, fns, consts);
+    let items = cx(c, CX_ITEMS);
+    let ext = vnew();
+    let mut i: i64 = 0;
+    while i < vlen(items) {
+        let n = vget(items, i);
+        if nk(c, n) == K_EXTERN {
+            set_add(ext, na(c, n));
+        }
+        i = i + 1;
+    }
+    let reported = vnew();
+    let mut bad: i64 = 0;
+    let mut m: i64 = 0;
+    while m < node_count(c) {
+        if nk(c, m) == K_CALL {
+            let target = call_symbol(c, m);
+            if target >= 0 && ni(c, target, NI_FN) < 0 && !set_has(fns, target) && !emitter_lowers(name_text(c, target)) && !set_has(reported, target) {
+                if !set_has(ext, target) {
+                    set_add(reported, target);
+                    err(text_cat3("trackc: native: undefined function '", name_text(c, target), "'\n"));
+                    bad = bad + 1;
+                } else if linux {
+                    err(text_cat3("trackc: native: imported function '", name_text(c, target), "' needs a windows or macos --target (x86_64 or aarch64; Linux output imports nothing)\n"));
+                    quit(1);
+                }
+            }
+        }
+        m = m + 1;
+    }
+    if bad > 0 {
+        quit(1);
+    }
+    return 0;
+}
