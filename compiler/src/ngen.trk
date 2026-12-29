@@ -101,7 +101,10 @@ const NG_MUT = 73;     // (let node, bound) pairs: the current function's ranged
 const NG_MUTDONE = 74; // NG_MUT holds the current function's pairs
 const NG_LENHINT = 75; // (string slot, length slot) pairs `ng_len_hints` found for the next `while` (0: none)
 const NG_DISCARD = 76; // 1: the collection set being generated has no reader
-const NG_SLOTS = 77;
+const NG_SRMAP = 77;     // slot -> struct node of a scalarized struct whose first field is in that slot (-1)
+const NG_SRCAND = 78;    // `let` nodes of the current function to scalarize (-1: not scanned)
+const NG_SLOTS = 79;
+const NG_SR_TARGET = 1000000; // a ret-slot target `-NG_SR_TARGET - slot` is a scalarized struct
 
 // Tags of the runtime and builtin names the backend lowers at the call
 // site (NG_PRIMTAG). They make the name tests a table lookup on the name
@@ -427,6 +430,439 @@ fn ng_cell(c: i64, count: i64) -> i64 {
         i = i - 1;
     }
     return x_bytes3(b, 72, 137, 200); // mov rax, rcx
+}
+
+// ------------------------------------------------------------ scalar structs
+//
+// A `let s = S { .. }` of a stack cell whose struct has 1 to 4 integer or
+// bool fields keeps each field in a slot of its own (contiguous from the
+// slot `s` is bound to, in declaration order) when the function only reads
+// or assigns `s.f`, assigns `s` the result of an inlined call, or passes
+// `&s` to an inlined callee that only reads fields of it. No
+// cell, tag or pointer then exists, and the register allocator sees the
+// fields. Anything else keeps the cell.
+
+fn ng_sr_decl(c: i64, slot: i64) -> i64 {
+    return ng_fact(c, NG_SRMAP, slot);
+}
+
+// The slot of `s.f` on a scalarized `s`, else -1.
+fn ng_sr_slot(c: i64, n: i64) -> i64 {
+    if nk(c, n) != K_FIELD {
+        return -1;
+    }
+    let t = na(c, n);
+    if nk(c, t) != K_VAR {
+        return -1;
+    }
+    let local = ni(c, na(c, t), NI_CVAR);
+    if local < 0 {
+        return -1;
+    }
+    let decl = ng_sr_decl(c, local);
+    if decl < 0 {
+        return -1;
+    }
+    let i = struct_field_index(c, decl, nb(c, n));
+    if i < 0 {
+        return -1;
+    }
+    return local + i;
+}
+
+// Scan context: the name, its struct, its `let`, names the function binds,
+// names an inlined callee needs unbound, callee mode.
+const SR_NAME = 0;
+const SR_DECL = 1;
+const SR_LET = 2;
+const SR_CALLEE = 3;
+const SR_BOUND = 4;
+const SR_NEED = 5;
+
+fn ng_sr_ctx(name: i64, decl: i64, at: i64, callee: i64, bound: i64, need: i64) -> i64 {
+    let st = vnew();
+    vpush(st, name);
+    vpush(st, decl);
+    vpush(st, at);
+    vpush(st, callee);
+    vpush(st, bound);
+    vpush(st, need);
+    return st;
+}
+
+fn ng_sr_is(c: i64, st: i64, n: i64) -> bool {
+    return nk(c, n) == K_VAR && na(c, n) == vget(st, SR_NAME);
+}
+
+// The inlined callee a call of this function at depth 0 gets, or -1.
+fn ng_sr_inline(c: i64, st: i64, n: i64) -> i64 {
+    let name = na(c, n);
+    if is_qualified(c, name) || ng_tag(c, name) != 0 {
+        return -1;
+    }
+    let f = ng_call_target(c, n);
+    if f < 0 || f == ng(c, NG_CURFN) || nk(c, f) != K_FN || ng_tag(c, na(c, f)) != 0 {
+        return -1;
+    }
+    if list_len(c, nb(c, n)) * 2 != list_len(c, nc(c, f)) {
+        return -1;
+    }
+    let e = ng_inline_body(c, f);
+    let mut free: i64 = -1;
+    if e >= 0 {
+        free = ng_free_vars(c, e, f, NG_FREEV, -1);
+    } else {
+        let names = ng_body_names(c, f);
+        if names < 0 {
+            return -1;
+        }
+        free = ng_free_vars(c, ne(c, f), f, NG_NAMESV, names);
+    }
+    let need = vget(st, SR_NEED);
+    let mut i: i64 = 0;
+    while i < vlen(free) {
+        vpush(need, vget(free, i));
+        i = i + 1;
+    }
+    return f;
+}
+
+// `&s` as argument `i` of call `n`.
+fn ng_sr_arg(c: i64, st: i64, n: i64, i: i64) -> bool {
+    let f = ng_sr_inline(c, st, n);
+    if f < 0 {
+        return false;
+    }
+    let pname = list_at(c, nc(c, f), i * 2);
+    let inner = ng_sr_ctx(pname, vget(st, SR_DECL), -1, 1, vnew(), vnew());
+    return ng_sr_list(c, inner, ne(c, f));
+}
+
+// Every `return` of `f`, wherever it sits (`rets_walk` follows every
+// expression child), is a literal of the struct written into the caller's
+// target. The plan gives PL_RET to return values only, so no other site of
+// the body writes that target either.
+fn ng_sr_rets(c: i64, f: i64, decl: i64) -> bool {
+    let rets = life_fn_rets(c, f);
+    let mut i: i64 = 0;
+    while i < vlen(rets) {
+        let v = na(c, vget(rets, i));
+        if v < 0 || nk(c, v) != K_SINIT || struct_def(c, na(c, v)) != decl || ng_place_of(c, v) != PL_RET {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// No `return` inside expression `n`: the arguments of a call that writes a
+// scalar struct are generated with the struct as the return target, so a
+// `return` of this function among them would write the wrong one.
+fn ng_sr_no_ret(c: i64, n: i64) -> bool {
+    let rets = vnew();
+    rets_walk(c, n, rets);
+    return vlen(rets) == 0;
+}
+
+fn ng_sr_list(c: i64, st: i64, l: i64) -> bool {
+    let mut i: i64 = 0;
+    while i < list_len(c, l) {
+        if !ng_sr_walk(c, st, list_at(c, l, i), 1) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn ng_sr_each(c: i64, st: i64, l: i64, from: i64, step: i64) -> bool {
+    let mut i = from;
+    while i < list_len(c, l) {
+        if !ng_sr_walk(c, st, list_at(c, l, i), 0) {
+            return false;
+        }
+        i = i + step;
+    }
+    return true;
+}
+
+// A body of `if` / `while`: statements when the construct is one.
+fn ng_sr_body(c: i64, st: i64, l: i64, pos: i64) -> bool {
+    if pos == 1 {
+        return ng_sr_list(c, st, l);
+    }
+    return ng_sr_each(c, st, l, 0, 1);
+}
+
+// True when statement or expression `n` uses the name only as the scalar
+// form allows. `pos`: 1 a statement, 2 the whole value of one, 0 other.
+fn ng_sr_walk(c: i64, st: i64, n: i64, pos: i64) -> bool {
+    if n < 0 {
+        return true;
+    }
+    let name = vget(st, SR_NAME);
+    let k = nk(c, n);
+    if k == K_INT || k == K_BOOL || k == K_STR {
+        return true;
+    }
+    if k == K_VAR {
+        return na(c, n) != name;
+    }
+    if k == K_BIN {
+        return ng_sr_walk(c, st, nb(c, n), 0) && ng_sr_walk(c, st, nc(c, n), 0);
+    }
+    if k == K_UN {
+        return ng_sr_walk(c, st, nb(c, n), 0);
+    }
+    if k == K_TINDEX {
+        return ng_sr_walk(c, st, na(c, n), 0);
+    }
+    if k == K_INDEX || k == K_RANGE {
+        return ng_sr_walk(c, st, na(c, n), 0) && ng_sr_walk(c, st, nb(c, n), 0);
+    }
+    if k == K_SLICE {
+        return ng_sr_walk(c, st, na(c, n), 0) && ng_sr_walk(c, st, nb(c, n), 0) && ng_sr_walk(c, st, nc(c, n), 0);
+    }
+    if k == K_ARRAY || k == K_TUPLE {
+        return ng_sr_each(c, st, na(c, n), 0, 1);
+    }
+    if k == K_SINIT {
+        return ng_sr_each(c, st, nb(c, n), 1, 2);
+    }
+    if k == K_FIELD {
+        if ng_sr_is(c, st, na(c, n)) {
+            return struct_field_index(c, vget(st, SR_DECL), nb(c, n)) >= 0;
+        }
+        return ng_sr_walk(c, st, na(c, n), 0);
+    }
+    if k == K_ADDR {
+        let t = na(c, n);
+        if ng_sr_is(c, st, t) || (nk(c, t) == K_FIELD && ng_sr_is(c, st, na(c, t))) {
+            return false;
+        }
+        return ng_sr_walk(c, st, t, 0);
+    }
+    if k == K_CALL || k == K_MACROCALL {
+        if k == K_MACROCALL && nc(c, n) >= 0 {
+            return false;
+        }
+        let args = nb(c, n);
+        let mut i: i64 = 0;
+        while i < list_len(c, args) {
+            let a = list_at(c, args, i);
+            if nk(c, a) == K_ADDR && ng_sr_is(c, st, na(c, a)) {
+                if vget(st, SR_CALLEE) == 1 || k == K_MACROCALL || !ng_sr_arg(c, st, n, i) {
+                    return false;
+                }
+            } else if !ng_sr_walk(c, st, a, 0) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    if k == K_IF {
+        return ng_sr_walk(c, st, na(c, n), 0) && ng_sr_body(c, st, nb(c, n), pos) && ng_sr_body(c, st, nc(c, n), pos);
+    }
+    if k == K_WHILE {
+        return ng_sr_walk(c, st, na(c, n), 0) && ng_sr_body(c, st, nb(c, n), pos);
+    }
+    if k == K_FOR {
+        if na(c, n) == name {
+            return false;
+        }
+        vpush(vget(st, SR_BOUND), na(c, n));
+        return ng_sr_walk(c, st, nb(c, n), 0) && ng_sr_body(c, st, nc(c, n), pos);
+    }
+    if k == K_LET {
+        if na(c, n) == name && n != vget(st, SR_LET) {
+            return false;
+        }
+        vpush(vget(st, SR_BOUND), na(c, n));
+        return ng_sr_walk(c, st, nd(c, n), 2);
+    }
+    if k == K_ASSIGN {
+        let t = na(c, n);
+        let v = nb(c, n);
+        let mut vp: i64 = 0;
+        if pos == 1 {
+            vp = 2;
+        }
+        if ng_sr_is(c, st, t) {
+            if pos != 1 || vget(st, SR_CALLEE) == 1 || nk(c, v) != K_CALL || !ng_rs_call(c, v) {
+                return false;
+            }
+            let place = ng_place_of(c, v);
+            if place != PL_STACK && place != PL_AUTO {
+                return false;
+            }
+            let f = ng_sr_inline(c, st, v);
+            if f < 0 || !ng_sr_rets(c, f, vget(st, SR_DECL)) || !ng_sr_no_ret(c, v) {
+                return false;
+            }
+            return ng_sr_walk(c, st, v, 2);
+        }
+        if nk(c, t) == K_FIELD && ng_sr_is(c, st, na(c, t)) {
+            // parameters are immutable, so a callee never writes one
+            if pos != 1 || vget(st, SR_CALLEE) == 1 || struct_field_index(c, vget(st, SR_DECL), nb(c, t)) < 0 {
+                return false;
+            }
+            return ng_sr_walk(c, st, v, vp);
+        }
+        return (nk(c, t) == K_VAR || ng_sr_walk(c, st, t, 0)) && ng_sr_walk(c, st, v, vp);
+    }
+    if k == K_RETURN {
+        return ng_sr_walk(c, st, na(c, n), 0);
+    }
+    if k == K_LENS {
+        if na(c, n) == name || nb(c, n) == name {
+            return false;
+        }
+        vpush(vget(st, SR_BOUND), nb(c, n));
+        return ng_sr_body(c, st, nc(c, n), pos);
+    }
+    return false;
+}
+
+// Is `let` node `n` (in a statement list) a scalar struct?
+fn ng_sr_try(c: i64, n: i64) -> bool {
+    let v = nd(c, n);
+    if v < 0 || nk(c, v) != K_SINIT {
+        return false;
+    }
+    let decl = struct_def(c, na(c, v));
+    if decl < 0 {
+        return false;
+    }
+    let fields = nb(c, decl);
+    let count = list_len(c, fields) / 2;
+    if count < 1 || count > 4 {
+        return false;
+    }
+    let mut i: i64 = 0;
+    while i < count {
+        let t = list_at(c, fields, i * 2 + 1);
+        if t < 0 || nk(c, t) != T_PRIM || na(c, t) < PRIM_U8 || na(c, t) > PRIM_BOOL {
+            return false;
+        }
+        i = i + 1;
+    }
+    if !ng_stack_site(c, v) {
+        return false;
+    }
+    let name = na(c, n);
+    let f = ng(c, NG_CURFN);
+    let params = nc(c, f);
+    let bound = vnew();
+    let need = vnew();
+    let mut p: i64 = 0;
+    while p < list_len(c, params) {
+        if list_at(c, params, p) == name {
+            return false;
+        }
+        vpush(bound, list_at(c, params, p));
+        p = p + 2;
+    }
+    let st = ng_sr_ctx(name, decl, n, 0, bound, need);
+    if !ng_sr_list(c, st, ne(c, f)) {
+        return false;
+    }
+    let mut j: i64 = 0;
+    while j < vlen(need) {
+        if ng_vhas(bound, vget(need, j)) {
+            return false;
+        }
+        j = j + 1;
+    }
+    return true;
+}
+
+// Collect the `let`s of statement list `l` that pass `ng_sr_try`.
+fn ng_sr_find(c: i64, l: i64, out: i64) -> i64 {
+    let mut i: i64 = 0;
+    while i < list_len(c, l) {
+        let n = list_at(c, l, i);
+        let k = nk(c, n);
+        if k == K_LET && ng_sr_try(c, n) {
+            vpush(out, n);
+        } else if k == K_IF {
+            ng_sr_find(c, nb(c, n), out);
+            ng_sr_find(c, nc(c, n), out);
+        } else if k == K_WHILE {
+            ng_sr_find(c, nb(c, n), out);
+        } else if k == K_FOR {
+            ng_sr_find(c, nc(c, n), out);
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// A top-level script statement in `main`'s prelude could use the name; only
+// declarations are allowed there.
+fn ng_sr_prelude(c: i64) -> bool {
+    let prelude = ng(c, NG_PRELUDE);
+    if prelude < 0 {
+        return true;
+    }
+    let mut i: i64 = 0;
+    while i < vlen(prelude) {
+        let k = nk(c, vget(prelude, i));
+        if !(k == K_STRUCT || k == K_FN || k == K_CONST || k == K_USE || k == K_TYPEDEF || k == K_ENUM || k == K_UNION || k == K_MACRODEF || k == K_EXTERN) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Generate `let` node `n` as a scalar struct; false when it is not one.
+fn ng_sr_let(c: i64, n: i64) -> bool {
+    let v = nd(c, n);
+    if ng(c, NG_INLDEPTH) != 0 || v < 0 || nk(c, v) != K_SINIT {
+        return false;
+    }
+    if !ng_sr_prelude(c) {
+        return false;
+    }
+    if ng(c, NG_SRCAND) == -1 {
+        let found = vnew();
+        ng_sr_find(c, ne(c, ng(c, NG_CURFN)), found);
+        ng_set(c, NG_SRCAND, found);
+    }
+    if !ng_vhas(ng(c, NG_SRCAND), n) {
+        return false;
+    }
+    let decl = struct_def(c, na(c, v));
+    let order = nb(c, decl);
+    let nf = list_len(c, order) / 2;
+    let base = ng_slot(c);
+    let mut s: i64 = 1;
+    while s < nf {
+        ng_slot(c);
+        s = s + 1;
+    }
+    let fields = nb(c, v);
+    let done = vnew();
+    let mut i: i64 = 0;
+    while i < list_len(c, fields) {
+        let at = struct_field_index(c, decl, list_at(c, fields, i));
+        if at >= 0 {
+            ng_gen_into(c, list_at(c, fields, i + 1), base + at);
+            vpush(done, at);
+        }
+        i = i + 2;
+    }
+    let mut j: i64 = 0;
+    while j < nf {
+        if !ng_vhas(done, j) {
+            ng_set_imm(c, base + j, 0);
+        }
+        j = j + 1;
+    }
+    ng_fact_set(c, NG_SRMAP, base, decl);
+    ng_bind(c, na(c, n), base);
+    return true;
 }
 
 // ------------------------------------------------------------ stack cells
@@ -955,6 +1391,12 @@ fn ng_rs_name(c: i64, name: i64) -> i64 {
 
 // Register r = the cell address of target `t`.
 fn ng_rs_addr(c: i64, t: i64, r: i64) -> i64 {
+    if t <= 0 - NG_SR_TARGET {
+        // No cell behind a scalar struct. Unreachable: `ng_sr_walk` allows
+        // the target only for `s = f(..)` with `f` inlined, every `return`
+        // of `f` a literal of s (`ng_sr_rets`) and none in the arguments.
+        return vpush(ng(c, NG_MISSING), intern(c, "scalar_struct_needs_a_cell"));
+    }
     if t >= 0 {
         return ng_load_to(c, t, r);
     }
@@ -1001,7 +1443,12 @@ fn ng_assign_rs(c: i64, n: i64) -> bool {
     if place != PL_STACK && place != PL_AUTO {
         return false;
     }
-    ng_set(c, NG_RSARG, ni(c, na(c, target), NI_CVAR));
+    let slot = ni(c, na(c, target), NI_CVAR);
+    if ng_sr_decl(c, slot) >= 0 {
+        ng_set(c, NG_RSARG, 0 - NG_SR_TARGET - slot);
+    } else {
+        ng_set(c, NG_RSARG, slot);
+    }
     ng_call(c, v, nb(c, v));
     return true;
 }
@@ -2125,7 +2572,8 @@ fn ng_bind_args(c: i64, params: i64, args: i64, assigned: i64) -> i64 {
         } else if ng_fold(c, a) {
             vpush(stk, 1);
             vpush(stk, ng(c, NG_OPV));
-        } else if ng_opnd(c, a) == 2 {
+        } else if nk(c, a) != K_FIELD && ng_opnd(c, a) == 2 {
+            // (a scalar field is copied: the callee may assign it)
             vpush(stk, 2);
             vpush(stk, ng(c, NG_OPV));
         } else if nk(c, a) == K_ADDR && ng_opnd(c, na(c, a)) == 2 {
@@ -3790,6 +4238,14 @@ fn ng_opnd(c: i64, n: i64) -> i64 {
         }
         return 0;
     }
+    if k == K_FIELD {
+        let at = ng_sr_slot(c, n);
+        if at < 0 {
+            return 0;
+        }
+        ng_set(c, NG_OPV, at);
+        return 2;
+    }
     if k != K_VAR {
         return 0;
     }
@@ -4552,8 +5008,36 @@ fn ng_struct_init(c: i64, n: i64) -> i64 {
     // cell address register and base displacement: a heap cell in rax at
     // 0, or frame slots at [rbp + d] (every word written: frame memory is
     // not zeroed like fresh arena memory)
-    let stack = ng_stack_site(c, n);
     let into = ng_into_rs(c, n);
+    if into && ng(c, NG_RS) <= 0 - NG_SR_TARGET {
+        // every value is in a temp by now, so the target may be an operand
+        let base = 0 - ng(c, NG_RS) - NG_SR_TARGET;
+        let mut g: i64 = 0;
+        while g < nf {
+            let mut v: i64 = -1;
+            let mut k: i64 = 0;
+            while k < vlen(names) {
+                if vget(names, k) == list_at(c, order, g * 2) {
+                    v = vget(slots, k);
+                }
+                k = k + 1;
+            }
+            if v < 0 {
+                ng_set_imm(c, base + g, 0);
+            } else {
+                let r = ng_reg(c, base + g);
+                if r >= 0 {
+                    ng_load_to(c, v, r);
+                } else {
+                    ng_load(c, v);
+                    ng_store(c, base + g);
+                }
+            }
+            g = g + 1;
+        }
+        return 0;
+    }
+    let stack = ng_stack_site(c, n);
     let mut cr: i64 = 0;
     let mut d: i64 = 0;
     if into {
@@ -4642,6 +5126,11 @@ fn ng_field_access(c: i64, base: i64, field: i64, store: i64) -> i64 {
 // `local.field = rax` for a field only one struct has: one store through
 // the local's register (or rcx); rax keeps the value. False if not done.
 fn ng_field_store_direct(c: i64, target: i64) -> bool {
+    let at = ng_sr_slot(c, target);
+    if at >= 0 {
+        ng_store(c, at);
+        return true;
+    }
     let base = na(c, target);
     if nk(c, base) != K_VAR {
         return false;
@@ -4675,7 +5164,10 @@ fn ng_field_slot(c: i64, base: i64, idx: i64, store: i64) -> i64 {
 fn ng_assign_place(c: i64, target: i64, v: i64) -> i64 {
     let b = ncode(c);
     let k = nk(c, target);
-    if k == K_FIELD {
+    if k == K_FIELD && ng_sr_slot(c, target) >= 0 {
+        ng_load(c, v);
+        ng_store(c, ng_sr_slot(c, target));
+    } else if k == K_FIELD {
         ng_gen(c, na(c, target));
         let base = ng_temp(c);
         ng_field_access(c, base, nb(c, target), v);
@@ -5172,7 +5664,7 @@ fn ng_stmt(c: i64, n: i64) -> i64 {
         return 0;
     }
     if k == K_LET {
-        if ng_let_rs(c, n) >= 0 {
+        if ng_sr_let(c, n) || ng_let_rs(c, n) >= 0 {
             return 0;
         }
         let value = nd(c, n);
@@ -5193,6 +5685,9 @@ fn ng_stmt(c: i64, n: i64) -> i64 {
         let target = na(c, n);
         if nk(c, target) == K_VAR && ni(c, na(c, target), NI_CVAR) >= 0 {
             return ng_gen_into(c, nb(c, n), ni(c, na(c, target), NI_CVAR));
+        }
+        if ng_sr_slot(c, target) >= 0 {
+            return ng_gen_into(c, nb(c, n), ng_sr_slot(c, target));
         }
         if nk(c, target) == K_INDEX && ng_safe_index(c, na(c, target), nb(c, target)) >= 0 {
             // in-bounds element store whose value is unused: no temporary,
@@ -5221,10 +5716,10 @@ fn ng_set_imm(c: i64, k: i64, v: i64) -> i64 {
 // `x = x op e` / `x = e` on a local, as a statement; false if not handled.
 fn ng_assign_local(c: i64, n: i64) -> bool {
     let target = na(c, n);
-    if nk(c, target) != K_VAR {
-        return false;
+    let mut t = ng_sr_slot(c, target);
+    if nk(c, target) == K_VAR {
+        t = ni(c, na(c, target), NI_CVAR);
     }
-    let t = ni(c, na(c, target), NI_CVAR);
     if t < 0 {
         return false;
     }
@@ -5241,7 +5736,7 @@ fn ng_assign_local(c: i64, n: i64) -> bool {
     }
     let op = na(c, value);
     let l = nb(c, value);
-    if nk(c, l) != K_VAR || ni(c, na(c, l), NI_CVAR) != t {
+    if ng_opnd(c, l) != 2 || ng(c, NG_OPV) != t {
         return false;
     }
     if !(op == OP_ADD || op == OP_SUB || op == OP_BAND || op == OP_BOR || op == OP_MUL || op == OP_SHL || op == OP_SHR) {
@@ -6346,7 +6841,7 @@ fn ng_gen(c: i64, n: i64) -> i64 {
         return ng_call(c, n, nb(c, n));
     }
     if k == K_LET {
-        if ng_let_rs(c, n) >= 0 {
+        if ng_sr_let(c, n) || ng_let_rs(c, n) >= 0 {
             return 0;
         }
         ng_gen(c, nd(c, n));
@@ -6420,6 +6915,10 @@ fn ng_gen(c: i64, n: i64) -> i64 {
         return ng_array_get(c);
     }
     if k == K_FIELD {
+        let at = ng_sr_slot(c, n);
+        if at >= 0 {
+            return ng_load(c, at);
+        }
         let cands = field_candidates(c, nb(c, n));
         if vlen(cands) == 2 {
             ng_gen(c, na(c, n));
@@ -6639,6 +7138,7 @@ fn ng_function_pass(c: i64, f: i64, prelude: i64) -> i64 {
     ng_set(c, NG_ACCCARRY, vnew());
     ng_set(c, NG_CURFN, f);
     ng_set(c, NG_NOSTACK, ng(c, NG_BARS));
+    vtrunc(ng(c, NG_SRMAP), 0);
     vtrunc(ng(c, NG_AUTO), 0);
     vtrunc(ng(c, NG_AUTOBASE), 0);
     vtrunc(ng(c, NG_TEMPS), 0);
@@ -6736,6 +7236,7 @@ fn ng_function(c: i64, f: i64, prelude: i64) -> i64 {
     ng_set(c, NG_BARS, -1);    // ng_stack_bars, walked on the first stack site
     ng_set(c, NG_NOSTACK, -1); // (-1: not walked yet, `ng_stack_site`)
     ng_set(c, NG_MUTDONE, 0);       // ng_ml_run, once for both passes
+    ng_set(c, NG_SRCAND, -1);       // ng_sr_find, likewise
     ng_function_pass(c, f, prelude);
     let uses = ng(c, NG_USE);
     let nslot = ng(c, NG_NSLOT);
@@ -7052,6 +7553,8 @@ fn generate_native_for(c: i64, target: i64) -> i64 {
     ng_set(c, NG_SLEN, vnew());
     ng_set(c, NG_SMAX, vnew());
     ng_set(c, NG_MUT, vnew());
+    ng_set(c, NG_SRMAP, vnew());
+    ng_set(c, NG_SRCAND, -1);
     ng_set(c, NG_DISCARD, 0);
     ng_set(c, NG_PIN, vnew());
     ng_set(c, NG_AUTO, vnew());
