@@ -223,17 +223,23 @@ fn link_image(trackc: i64, root: i64, files: i64, dir: i64, out: i64) -> i64 {
     return e;
 }
 
-// Check `files` as the one image `yard build` links, without building it:
-// write the generated root to `<dir>/_yard_root.trk` and `trackc check
-// --all-defined` it from the project root. Returns "" on success, else
-// trackc's error.
-fn check_image(trackc: i64, root: i64, files: i64, dir: i64) -> i64 {
-    if make_dirs(dir) != 0 {
-        return text_cat3("Failed to create '", dir, "'");
-    }
+// Write the generated root of `files` to `<dir>/_yard_root.trk`. Returns its
+// path, or 0.
+fn write_root(root: i64, files: i64, dir: i64) -> i64 {
     let root_file = join(dir, "_yard_root.trk");
-    if write_text(root_file, root_source(root, files)) != 0 {
-        return text_cat3("Failed to write '", root_file, "'");
+    if make_dirs(dir) != 0 || write_text(root_file, root_source(root, files)) != 0 {
+        return 0;
+    }
+    return root_file;
+}
+
+// Check `files` as the one image `yard build` links, without building it:
+// `trackc check --all-defined` the generated root from the project root.
+// Returns "" on success, else trackc's error.
+fn check_image(trackc: i64, root: i64, files: i64, dir: i64) -> i64 {
+    let root_file = write_root(root, files, dir);
+    if root_file == 0 {
+        return text_cat3("Failed to write the root module in '", dir, "'");
     }
     let errf = join(dir, "_yard_check.err");
     let mut sink = " >/dev/null 2>";
@@ -415,38 +421,75 @@ fn check(root: i64, m: i64) -> i64 {
         return "No .trk source files found";
     }
     let trackc = trackc_path();
-    // Test sources are their own entry points, so each is checked on its own.
-    // Every other module is checked once, as the one image `yard build` links:
-    // that fails exactly when build would, with no code generated. Only when
-    // it fails are the modules checked one by one, to name each failing file.
-    let tests = vnew();
+    // `yard build` checks each module on its own (a name another module
+    // defines is not visible without an `import`), then links them all as one
+    // image; test sources are their own entry points. So each file is checked
+    // on its own here too, and the image with `check --all-defined`, no code
+    // generated. When main.trk imports every module its own check is the
+    // image's too (`--covers`), which saves loading the program twice.
+    let main_file = join(src_dir, "main.trk");
     let modules = vnew();
+    let singles = vnew();
+    let mut has_main = false;
     let mut i: i64 = 0;
     while i < vlen(files) {
-        if is_test_source(src_dir, vget(files, i)) {
-            vpush(tests, vget(files, i));
+        let f = vget(files, i);
+        let test = is_test_source(src_dir, f);
+        if !test {
+            vpush(modules, f);
+        }
+        if !test && text_eq(f, main_file) {
+            has_main = true;
         } else {
-            vpush(modules, vget(files, i));
+            vpush(singles, f);
         }
         i = i + 1;
     }
-    let errors = vnew();
-    check_files(trackc, tests, errors);
-    let mut bad: i64 = "";
-    if vlen(modules) > 0 {
-        let image_dir = scratch_path("link");
-        bad = check_image(trackc, root, modules, image_dir);
-        remove_tree(image_dir);
+    let cmds = vnew();
+    i = 0;
+    while i < vlen(singles) {
+        vpush(cmds, text_cat3(sq(trackc), " check ", sq(vget(singles, i))));
+        i = i + 1;
     }
-    if text_len(bad) > 0 {
-        let before = vlen(errors);
-        check_files(trackc, modules, errors);
-        // Every file passes alone: the image's own error (an undefined or
-        // duplicate function), unless a test source already failed.
-        if vlen(errors) == 0 && before == 0 {
+    // One scratch directory for the jobs and the root module.
+    let work = scratch_path("check");
+    if has_main {
+        let root_file = write_root(root, modules, work);
+        if root_file == 0 {
+            return text_cat3("Failed to write the root module in '", work, "'");
+        }
+        let run = text_cat3(sq(trackc), " check --all-defined --covers ", sq(root_file));
+        let rel = strip_dir(main_file, root);
+        vpush(cmds, text_cat3(cd_and(root), run, text_cat(" ", sq(rel))));
+    }
+    let statuses = run_parallel(work, cmds);
+    let errors = vnew();
+    i = 0;
+    while i < vlen(singles) {
+        if vget(statuses, i) != 0 {
+            vpush(errors, text_cat3(vget(singles, i), ": ", job_error(work, i)));
+        }
+        i = i + 1;
+    }
+    let mut image = vlen(modules) > 0;
+    if has_main {
+        if vget(statuses, vlen(singles)) == 0 {
+            image = false;
+        } else {
+            // main.trk is broken, or does not import every module: check it
+            // the way build does, then the whole image.
+            let alone = vnew();
+            vpush(alone, main_file);
+            check_files(trackc, alone, errors);
+        }
+    }
+    if image && vlen(errors) == 0 {
+        let bad = check_image(trackc, root, modules, work);
+        if text_len(bad) > 0 {
             vpush(errors, text_cat3(src_dir, ": ", bad));
         }
     }
+    remove_tree(work);
     sort_texts(errors);
     if vlen(errors) == 0 {
         outln(text_cat3(text_cat("✓ Check passed (", text_of_int(vlen(files))), " file", text_cat(plural(vlen(files)), ")")));
