@@ -7,6 +7,16 @@ on:
     branches: [main]
 
 jobs:
+  lint:
+    # The repository keeps Track code: no Python, JavaScript/TypeScript, Rust
+    # or C. Cheap enough to fail before anything is built.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Only Track code is tracked (scripts/only_track.sh)
+        run: scripts/only_track.sh
+
   build:
     # Track from the committed native seed (bootstrap/seed/trackc, a static
     # x86-64 Linux ELF): no C compiler, assembler, linker or Rust toolchain.
