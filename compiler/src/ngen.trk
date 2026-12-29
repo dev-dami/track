@@ -683,7 +683,7 @@ fn ng_sr_walk(c: i64, st: i64, n: i64, pos: i64) -> bool {
     if k == K_SLICE {
         return ng_sr_walk(c, st, na(c, n), 0) && ng_sr_walk(c, st, nb(c, n), 0) && ng_sr_walk(c, st, nc(c, n), 0);
     }
-    if k == K_ARRAY || k == K_TUPLE {
+    if k == K_ARRAY || k == K_TUPLE || k == K_ARRAY_REP {
         return ng_sr_each(c, st, na(c, n), 0, 1);
     }
     if k == K_SINIT {
@@ -1625,7 +1625,7 @@ fn ng_scan_node(c: i64, n: i64, out: i64) -> bool {
     if k == K_SLICE {
         return ng_scan_node(c, na(c, n), out) && ng_scan_node(c, nb(c, n), out) && ng_scan_node(c, nc(c, n), out);
     }
-    if k == K_ARRAY || k == K_TUPLE {
+    if k == K_ARRAY || k == K_TUPLE || k == K_ARRAY_REP {
         return ng_scan_assigns(c, na(c, n), out);
     }
     if k == K_SINIT {
@@ -2063,7 +2063,7 @@ fn ng_ml_node(c: i64, st: i64, n: i64, loop: i64) -> bool {
     if k == K_SLICE {
         return ng_ml_node(c, st, na(c, n), loop) && ng_ml_node(c, st, nb(c, n), loop) && ng_ml_node(c, st, nc(c, n), loop);
     }
-    if k == K_ARRAY || k == K_TUPLE {
+    if k == K_ARRAY || k == K_TUPLE || k == K_ARRAY_REP {
         return ng_ml_list(c, st, na(c, n), loop, 0, 1);
     }
     if k == K_SINIT {
@@ -2271,6 +2271,9 @@ fn ng_let_facts(c: i64, n: i64, slot: i64) -> i64 {
     let value = nd(c, n);
     if nk(c, value) == K_ARRAY && ng(c, NG_INLDEPTH) == 0 && !ng_name_assigned(c, na(c, n)) {
         ng_fact_set(c, NG_SLEN, slot, list_len(c, na(c, value)));
+    }
+    if nk(c, value) == K_ARRAY_REP && ng(c, NG_INLDEPTH) == 0 && !ng_name_assigned(c, na(c, n)) {
+        ng_fact_set(c, NG_SLEN, slot, nb(c, value));
     }
     let mut r: i64 = -1;
     if nb(c, n) == 0 {
@@ -2728,6 +2731,9 @@ fn ng_node_size(c: i64, n: i64, names: i64) -> i64 {
     if k == K_SLICE {
         return 1 + ng_node_size(c, na(c, n), names) + ng_node_size(c, nb(c, n), names) + ng_node_size(c, nc(c, n), names);
     }
+    if k == K_ARRAY_REP {
+        return 1 + nb(c, n) * (1 + ng_list_size(c, na(c, n), names));
+    }
     if k == K_ARRAY || k == K_TUPLE {
         return 1 + ng_list_size(c, na(c, n), names);
     }
@@ -2813,7 +2819,7 @@ fn ng_names_ok(c: i64, n: i64, names: i64) -> bool {
     if k == K_SLICE {
         return ng_names_ok(c, na(c, n), names) && ng_names_ok(c, nb(c, n), names) && ng_names_ok(c, nc(c, n), names);
     }
-    if k == K_ARRAY || k == K_TUPLE {
+    if k == K_ARRAY || k == K_TUPLE || k == K_ARRAY_REP {
         return ng_list_names_ok(c, na(c, n), names);
     }
     if k == K_CALL {
@@ -6347,7 +6353,7 @@ fn ng_acc_fresh_ok(c: i64, f: i64, e: i64, names: i64, bound: i64) -> bool {
         l = nb(c, e);
         step = 2;
         i = 1;
-    } else if k == K_TUPLE || k == K_ARRAY {
+    } else if k == K_TUPLE || k == K_ARRAY || k == K_ARRAY_REP {
         l = na(c, e);
     } else {
         return !ng_mentions(c, e, names);
@@ -6384,9 +6390,9 @@ fn ng_acc_safe(c: i64, f: i64, e: i64, names: i64, bound: i64) -> bool {
     if k == K_ADDR {
         let t = na(c, e);
         let tk = nk(c, t);
-        return (tk == K_CALL || tk == K_SINIT || tk == K_TUPLE || tk == K_ARRAY) && ng_acc_fresh_ok(c, f, t, names, bound);
+        return (tk == K_CALL || tk == K_SINIT || tk == K_TUPLE || tk == K_ARRAY || tk == K_ARRAY_REP) && ng_acc_fresh_ok(c, f, t, names, bound);
     }
-    if k == K_CALL || k == K_SINIT || k == K_TUPLE || k == K_ARRAY {
+    if k == K_CALL || k == K_SINIT || k == K_TUPLE || k == K_ARRAY || k == K_ARRAY_REP {
         return ng_acc_fresh_ok(c, f, e, names, bound);
     }
     return false;
@@ -7166,6 +7172,20 @@ fn ng_gen(c: i64, n: i64) -> i64 {
             ng_gen(c, list_at(c, elems, i));
             x_push_rax(b);
             i = i + 1;
+        }
+        return ng_site_cell(c, n, count + 1);
+    }
+    if k == K_ARRAY_REP {
+        // `[v; count]`: the value is evaluated once and its word copied
+        let count = nb(c, n);
+        ng_push_imm(c, count);
+        if count > 0 {
+            ng_gen(c, list_at(c, na(c, n), 0));
+            let mut i: i64 = 0;
+            while i < count {
+                x_push_rax(b);
+                i = i + 1;
+            }
         }
         return ng_site_cell(c, n, count + 1);
     }

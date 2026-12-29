@@ -1,0 +1,9 @@
+// A size past the largest array (65536 elements) is an error.
+
+const BIG = 65536 * 2;
+
+fn main() -> i64 {
+    let a: [u8; BIG] = [0; BIG];
+    print(array_len(&a));
+    return 0;
+}

@@ -30,6 +30,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   trackc's C and native backends.
 
 ### Added
+- **Constant array sizes and repeat literals.** An array type size is any
+  constant expression folded by `const_eval`, so `const N = 4 + 4; let a:
+  [i64; N] = ...;` and nested sizes such as `[u8; N * 2]` hold, and a size may
+  use hex, xor or a constant declared later. It must fold to an integer from 0
+  to 65536; otherwise E0200 names the expression (not constant, negative, or
+  too large). `[value; n]` is a repeat literal with the same rules for `n` and
+  the type `[T; n]`; the value is evaluated once and must be Copy, since a
+  linear value cannot be duplicated. A known size feeds the array-length fact
+  the backend already uses to drop bounds checks.
 - **`break` and `continue`** in `while` and `for` loops (innermost loop, no
   labels). Ownership after a loop joins the normal exit with every `break`;
   a jump may not leave a `with` block or stand inside a value. Both are now

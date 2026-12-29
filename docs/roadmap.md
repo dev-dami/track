@@ -52,11 +52,14 @@ This roadmap outlines the incremental milestone releases for the Track programmi
 
 ---
 
-### v0.3.x — Type Aliases ✅ / Const Array Sizing ⏳
+### v0.3.x — Type Aliases ✅ / Const Array Sizing ✅
 - **Type Aliases** ✅:
   - Type alias syntax (`type ByteBuf = []u8;`).
-- **Const Expressions in Array Sizes** ⏳ PLANNED:
-  - Constant array sizing (`const BUF_SIZE = 1024; let buf: [u8; BUF_SIZE];`).
+- **Const Expressions in Array Sizes** ✅:
+  - Constant array sizing (`const BUF_SIZE = 1024; let buf: [u8; BUF_SIZE] = [0; BUF_SIZE];`),
+    folded by `const_eval` so a size nests and may use hex, xor and a constant
+    declared later; and repeat literals `[value; n]` of a Copy value, which
+    evaluate the value once.
 
 ---
 

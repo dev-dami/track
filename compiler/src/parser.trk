@@ -84,6 +84,15 @@ fn p_qualified(c: i64) -> i64 {
 
 // ------------------------------------------------------------------ types
 
+// The count slot of `[T; n]` and `[v; n]`: the value of an integer literal,
+// else `-2 - expr` for symbols.size_fold to fold once constants are known.
+fn p_count(c: i64, n: i64) -> i64 {
+    if nk(c, n) == K_INT {
+        return na(c, n);
+    }
+    return -2 - n;
+}
+
 fn parse_type(c: i64) -> i64 {
     let pos = p_pos(c);
     let k = p_kind(c);
@@ -119,11 +128,15 @@ fn parse_type(c: i64) -> i64 {
             return node1(c, T_SLICE, elem, pos);
         }
         p_expect(c, TK_SEMI);
-        if !p_at(c, TK_INT) {
-            p_error(c, "array size");
+        if p_at(c, TK_INT) {
+            let size = p_value(c);
+            p_advance(c);
+            p_expect(c, TK_RBRACKET);
+            return node2(c, T_ARRAY, elem, size, pos);
         }
-        let size = p_value(c);
-        p_advance(c);
+        // any constant expression; symbols.size_fold gives its value once
+        // every constant is known
+        let size = p_count(c, parse_expr(c));
         p_expect(c, TK_RBRACKET);
         return node2(c, T_ARRAY, elem, size, pos);
     }
@@ -407,6 +420,11 @@ fn parse_primary(c: i64) -> i64 {
         let mark = list_begin(c);
         if !p_at(c, TK_RBRACKET) {
             list_item(c, parse_expr(c));
+            if p_accept(c, TK_SEMI) {
+                let count = p_count(c, parse_expr(c));
+                p_expect(c, TK_RBRACKET);
+                return node2(c, K_ARRAY_REP, list_end(c, mark), count, pos);
+            }
             while p_accept(c, TK_COMMA) {
                 list_item(c, parse_expr(c));
             }

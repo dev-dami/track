@@ -48,6 +48,7 @@ const K_FIELD = 34;     // a = target, b = field name
 const K_EXTERN = 35;    // a = name, b = library text, c = [name, type]*, d = return type (-1), e = symbol text (`as "sym"`, -1: the name)
 const K_BREAK = 36;     // leave the innermost loop
 const K_CONTINUE = 37;  // next iteration of the innermost loop
+const K_ARRAY_REP = 38; // a = [value] (one element), b = count of copies
 
 // Patterns
 const P_IDENT = 40;     // a = name
@@ -62,7 +63,7 @@ const T_PRIM = 50;      // a = primitive code (PRIM_*)
 const T_PTR = 51;       // a = inner
 const T_REF = 52;       // a = inner
 const T_SLICE = 53;     // a = inner
-const T_ARRAY = 54;     // a = inner, b = length
+const T_ARRAY = 54;     // a = inner, b = length (an expression node while parsing)
 const T_TUPLE = 55;     // a = element types
 const T_CUSTOM = 56;    // a = name
 
@@ -137,6 +138,7 @@ fn nc(c: i64, n: i64) -> i64 { return vget(cx(c, CX_NODES), n * N_WIDTH + 3); }
 fn nd(c: i64, n: i64) -> i64 { return vget(cx(c, CX_NODES), n * N_WIDTH + 4); }
 fn ne(c: i64, n: i64) -> i64 { return vget(cx(c, CX_NODES), n * N_WIDTH + 5); }
 fn npos(c: i64, n: i64) -> i64 { return vget(cx(c, CX_NODES), n * N_WIDTH + 6); }
+fn nb_set(c: i64, n: i64, v: i64) -> i64 { return vset(cx(c, CX_NODES), n * N_WIDTH + 2, v); }
 
 fn prim_type(c: i64, code: i64) -> i64 {
     return node1(c, T_PRIM, code, -1);

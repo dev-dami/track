@@ -89,6 +89,16 @@ fn quoted(c: i64, name: i64) -> i64 {
     return text_cat3("'", source_name(c, name), "'");
 }
 
+// How many copies a `[value; n]` literal makes, folding its count once and
+// keeping the value in the node so later passes read an integer.
+fn array_rep_count(c: i64, n: i64) -> i64 {
+    let v = nb(c, n);
+    if v >= 0 && v <= MAX_ARRAY_LEN {
+        return v;
+    }
+    return nb_set(c, n, size_fold(c, v, npos(c, n)));
+}
+
 // ------------------------------------------------------------------ types
 
 fn ty_custom(c: i64, text: i64) -> i64 {
@@ -932,6 +942,14 @@ fn infer_type(c: i64, n: i64) -> i64 {
         }
         return node2(c, T_ARRAY, elem, list_len(c, elems), -1);
     }
+    if k == K_ARRAY_REP {
+        let mut elem = ck(c, CK_TY_UNK);
+        let first = infer_type(c, list_at(c, na(c, n), 0));
+        if first >= 0 {
+            elem = first;
+        }
+        return node2(c, T_ARRAY, elem, array_rep_count(c, n), -1);
+    }
     if k == K_TUPLE {
         let elems = na(c, n);
         let mark = list_begin(c);
@@ -1109,6 +1127,8 @@ fn value_type(c: i64, n: i64) -> i64 {
             i = i + 1;
         }
         return node2(c, T_ARRAY, elem, list_len(c, elems), -1);
+    } else if k == K_ARRAY_REP {
+        return node2(c, T_ARRAY, value_type(c, list_at(c, na(c, n), 0)), array_rep_count(c, n), -1);
     } else if k == K_FIELD {
         let s = ty_unwrap(c, value_type(c, na(c, n)));
         if s >= 0 && nk(c, s) == T_CUSTOM && generic_binding(c, na(c, s)) < 0 && ni(c, na(c, s), NI_TYPEKIND) == 3 {
@@ -3127,6 +3147,13 @@ fn check_expr(c: i64, n: i64) -> i64 {
         return check_expr(c, nb(c, n));
     }
     if k == K_ARRAY || k == K_TUPLE {
+        return check_list(c, na(c, n));
+    }
+    if k == K_ARRAY_REP {
+        let count = array_rep_count(c, n);
+        if count > 1 && !ty_is_copy(c, value_type(c, list_at(c, na(c, n), 0))) {
+            return cfail(c, n, text_cat3("Cannot repeat a non-Copy value ", text_of_int(count), " times: a linear value cannot be duplicated."));
+        }
         return check_list(c, na(c, n));
     }
     if k == K_TINDEX {
