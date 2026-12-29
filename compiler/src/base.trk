@@ -298,16 +298,20 @@ fn intern_find_span(c: i64, src: i64, start: i64, end: i64) -> i64 {
 }
 
 // Whether string `s` is exactly the source bytes `src[start..end)`.
+// `str_char_at` walked `s` from the start for every index, which made a
+// span compare quadratic in the name length. Reading `s` with `load8` is
+// the same value: the span never holds a NUL byte (identifier bytes are
+// [A-Za-z0-9_]), so a name that ends early mismatches on its own NUL.
 fn span_is(s: i64, src: i64, start: i64, end: i64) -> bool {
     let n = end - start;
     let mut k: i64 = 0;
     while k < n {
-        if str_char_at(s, k) != load8(src + start + k) {
+        if load8(s + k) != load8(src + start + k) {
             return false;
         }
         k = k + 1;
     }
-    return str_char_at(s, n) == 0;
+    return load8(s + n) == 0;
 }
 
 // ---------------------------------------------------------------- lists
