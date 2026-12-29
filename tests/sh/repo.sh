@@ -5,12 +5,16 @@
 # take a `*`.
 
 # plant REPO PATH...: REPO holds an empty file at each PATH, directories made.
+# A top-level PATH has no directory to make: `${f%/*}` is then the path itself,
+# so only a PATH with a slash gets one.
 plant() {
     local repo=$1 f
     shift
     for f in "$@"; do
-        mkdir -p "$repo/${f%/*}"
-        : >"$repo/$f"
+        case $f in
+            */*) mkdir -p "$repo/${f%/*}" ;;
+        esac
+        : >"$repo/$f" || fail "plant: cannot write $repo/$f"
     done
 }
 
@@ -23,6 +27,7 @@ only_track() {
 guard_repo() {
     mkdir -p "$1/scripts"
     cp "$ROOT/scripts/only_track.sh" "$1/scripts/only_track.sh"
+    [ -s "$1/scripts/only_track.sh" ] || fail "guard copy is empty"
     git -C "$1" init -q || fail "git init in $1"
 }
 
@@ -43,7 +48,7 @@ t_only_track_allowlist() {
 
     # A tree of only allowed files is quiet and exits 0.
     guard_repo "$clean"
-    plant "$clean" main.trk scripts/only_track.sh docs/design.md \
+    plant "$clean" main.trk docs/design.md \
         editor/vscode/package.json editor/vscode/images/track-icon.png \
         editor/nvim/syntax/track.vim bootstrap/seed/trackc \
         bootstrap/seed/README.md grammars/track.json assets/logo.svg \
