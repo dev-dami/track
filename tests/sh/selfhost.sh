@@ -136,7 +136,7 @@ t_const_divrem_traps_are_e0200_in_both_checkers() {
             rc_ok "$s"
         fi
     done
-    eq "$n" 19 "case count"
+    eq "$n" 20 "case count"
 }
 
 t_diagnostics_point_at_the_source() {
@@ -282,7 +282,7 @@ t_compiler_sources_are_warning_clean() {
 t_trackc_closes_checker_holes() {
     local n
     n=$(verdict_dir "$CASES/trackc_verdicts") || exit 1
-    eq "$n" 50 "verdict count"
+    eq "$n" 53 "verdict count"
 }
 
 # Lifecycle hard errors: exit 1 and the exact first diagnostic line. A case
@@ -301,7 +301,7 @@ t_lifecycle_hard_errors_print_the_catalogue_texts() {
         rc_is 1 "$src"
         eq "$(head -n 1 "$T/.err")" "$(cat "$w")" "$src: first diagnostic line"
     done
-    eq "$n" 19 "case count"
+    eq "$n" 20 "case count"
 }
 
 # Look-alikes of the lifecycle hard errors that are correct.
@@ -312,7 +312,7 @@ t_lifecycle_lookalikes_check_clean() {
         trackc_in "$T" check "$f"
         rc_ok "$(stem "$f") rejected"
     done
-    eq "$n" 12 "case count"
+    eq "$n" 14 "case count"
 }
 
 # A tuple literal that never escapes lives in a stack slot: 20M of them in a
