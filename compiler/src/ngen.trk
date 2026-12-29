@@ -269,7 +269,56 @@ fn ng_gen_into(c: i64, n: i64, k: i64) -> i64 {
         let rv = ng(c, NG_OPV);
         let okop = op == OP_ADD || op == OP_SUB || op == OP_BAND || op == OP_BOR || op == OP_MUL || op == OP_SHL || op == OP_SHR;
         if lk > 0 && rk > 0 && okop && ng_op_direct(op, rk, rv) && !(rk == 2 && rv == k) {
-            ng_opnd_to(c, lk, lv, r);
+            // The left operand already sits in a register: one `lea` carries
+            // `src +- imm32` and `src + other`, and one `lea` or 3-operand
+            // `imul` carries a constant multiplier, where the load plus the
+            // pair of shifts (or the shift and the borrow) came before. Both
+            // wrap like the add and the shift do, the immediate is already
+            // known to fit a sign-extended imm32, and nothing here reads the
+            // flags the `add` used to set: every comparison emits its own
+            // `cmp` before the `jcc` that reads it.
+            let mut ls: i64 = -1;
+            if lk == 2 {
+                ls = ng_reg(c, lv);
+            }
+            if ls >= 0 && rk == 1 && (op == OP_ADD || op == OP_SUB) {
+                let mut d = rv;
+                if op == OP_SUB {
+                    d = 0 - rv;
+                }
+                if x_fits32(d) {
+                    return x_rm(ncode(c), 141, r, ls, d);  // lea r, [ls + d]
+                }
+            }
+            if ls >= 0 && op == OP_ADD && rk == 2 && ng_reg(c, rv) >= 0 {
+                // lea r, [ls + rm]; r12 as the index needs REX.X, which x_rmx
+                // emits (rsp is never handed out as a slot register)
+                return x_rmx(ncode(c), 0, 141, r, ls, ng_reg(c, rv), 0, 0);
+            }
+            if ls != r && op == OP_MUL && rk == 1 {
+                let b = ncode(c);
+                if rv == 3 || rv == 5 || rv == 9 {
+                    // lea r, [ls + ls * (rv - 1)]
+                    return x_rmx(b, 0, 141, r, ls, ls, ng_log2(rv - 1), 0);
+                }
+                if rv == 1 {
+                    return x_mov_rr(b, r, ls);
+                }
+                return x_imul_rri(b, r, ls, rv);
+            }
+            // A load into the register the slot already sits in moves nothing.
+            if !(lk == 2 && lv == k) {
+                ng_opnd_to(c, lk, lv, r);
+            }
+            return ng_op_apply(c, op, r, rk, rv);
+        }
+        if lk == 0 && rk > 0 && okop && ng_op_direct(op, rk, rv) && !(rk == 2 && rv == k) && nk(c, l) == K_BIN {
+            // `(a op b) op operand`: fold the left operand straight into k, so
+            // `(i * 7) & 15` stays `imul k, i, 7` and `and k, 15` instead of a
+            // detour through rax. The left operand is re-read from k's own
+            // register when it names k, and nothing below writes it before
+            // that read (`rv == k` is excluded above).
+            ng_gen_into(c, l, k);
             return ng_op_apply(c, op, r, rk, rv);
         }
     }
