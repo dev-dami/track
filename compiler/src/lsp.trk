@@ -802,7 +802,8 @@ fn lsp_prefix(c: i64) -> i64 {
 // The buffer must only add functions and constants, after its last file
 // import, under names the imports neither declare nor call: the pass over
 // the imports saw every use they make of any other name. No import of it may
-// have an alias or export list, which change what such a use means.
+// have an alias or export list, which change what such a use means, and a
+// std import of it must leave the function table as the imports left it.
 fn lsp_reusable(c: i64, root: i64) -> bool {
     let table = ck(c, CK_LIFE);
     let callee = vget(table, LT_CALLEE);
@@ -817,6 +818,10 @@ fn lsp_reusable(c: i64, root: i64) -> bool {
         if k == K_USE {
             // an alias or export list renames what the imports' calls mean
             if nb(c, item) >= 0 || nc(c, item) >= 0 {
+                return false;
+            }
+            // nor may a std import register a function or a type they lacked
+            if use_changes_functions(c, item) {
                 return false;
             }
             if declared && !is_builtin_module(normalize_module_path(na(c, item))) {

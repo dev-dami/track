@@ -357,6 +357,37 @@ mkdir "$aliased"
 printf 'fn dep_f(x: i64) -> i64 { return qxqxz(x); }\n' > "$aliased/dep.trk"
 parity alias_import "$aliased" 'import \"dep\";\nimport \"std/fs\" as qxqxz :: { file_close };\nfn main() -> i64 { return dep_f(0); }\n'
 
+# A plain std import registers functions the imports' calls then resolve to:
+# a near name becomes an error, and a call gets its return type. Each is
+# checked on open and after an edit (`parity` opens, `edited` edits).
+edited() {
+    printf '%b' "$(printf %s "$3" | sed 's/\\"/"/g')" > "$2/main.trk"
+    : > "$scratch/$1.raw"
+    { hello
+      doc didOpen "file://$2/main.trk" "$3"
+      await "$scratch/$1.raw" 1
+      doc didChange "file://$2/main.trk" "$3// edit\\n"
+      await "$scratch/$1.raw" 2
+      bye
+    } | timeout 60 "$trackc" lsp > "$scratch/$1.raw" || true
+    unframe < "$scratch/$1.raw" | grep publishDiagnostics | sed -n 2p > "$scratch/$1.edit"
+    (cd "$2" && "$trackc" check main.trk) > "$scratch/$1.cli" 2>&1 || true
+    message=$(sed -n 's/^error\[[A-Z0-9]*\]: //p' "$scratch/$1.cli" | head -1)
+    at=$(sed -n 's/^ *--> //p' "$scratch/$1.cli" | head -1)
+    check "$1" '[ -n "$message" ] && grep -qF -- "$at: $message" "$scratch/$1.edit"'
+}
+std_main='import \"dep\";\nimport \"std/fs\";\nfn main() -> i64 { return dep_f(); }\n'
+near="$scratch/std_near"
+mkdir "$near"
+printf 'fn dep_f() -> i64 { return fsfile_close(0); }\n' > "$near/dep.trk"
+parity std_near_name "$near" "$std_main"
+edited std_near_name_edit "$near" "$std_main"
+ret="$scratch/std_ret"
+mkdir "$ret"
+printf 'fn dep_f() -> i64 { for i in fs::file_exists("a") { return i; } return 0; }\n' > "$ret/dep.trk"
+parity std_return_type "$ret" "$std_main"
+edited std_return_type_edit "$ret" "$std_main"
+
 if [ "$update" = 0 ]; then
     echo "lsp sessions: $pass passed, $fail failed"
     [ "$fail" = 0 ]
