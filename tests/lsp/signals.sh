@@ -164,7 +164,7 @@ case "$mode" in
         rm -f "$fifo"
         : > "$fifo"
         close_writer
-        wait_pid "$server" 20 || say "the server did not exit within 2s"
+        wait_pid "$server" 20 || { say "the server did not exit within 2s"; exit 1; }
         kill -9 "$server" 2>/dev/null
         wait "$server" 2>/dev/null
         server=
@@ -177,7 +177,7 @@ case "$mode" in
         loader=$(find_loader) || exit 1
         [ "$(readlink "/proc/$loader/exe" 2>/dev/null)" = "$exe" ] || { say "loader $loader is not $exe"; exit 1; }
         kill -TERM "$loader" || { say "cannot signal loader $loader"; exit 1; }
-        wait_pid "$server" 20 || say "the server did not exit within 2s"
+        wait_pid "$server" 20 || { say "the server did not exit within 2s"; exit 1; }
         kill -9 "$server" 2>/dev/null
         wait "$server" 2>/dev/null
         server=
