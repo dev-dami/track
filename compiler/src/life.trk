@@ -560,21 +560,27 @@ fn ev_assign(c: i64, s: i64, n: i64) -> i64 {
 
 fn ev_if(c: i64, s: i64, n: i64) -> i64 {
     ev(c, s, na(c, n));
+    let pts = vget(ck(c, CK_LIFE), LT_POINTS);
     let pre = life_save(c, s);
+    let pre_pts = pairs_copy(pts);
     let vt = walk_block(c, s, nb(c, n));
     let then_div = body_diverges(c, nb(c, n));
     let post_then = life_save(c, s);
+    let then_pts = pairs_copy(pts);
     life_restore(c, s, pre);
+    pairs_set(pts, pre_pts);
     let ve = walk_block(c, s, nc(c, n));
     let else_div = body_diverges(c, nc(c, n));
     if else_div && !then_div {
         life_restore(c, s, post_then);
+        pairs_set(pts, then_pts);
         return vt;
     }
     if then_div && !else_div {
         return ve;
     }
     life_join(c, s, post_then);
+    pairs_join(pts, then_pts);
     return vt | ve;
 }
 
@@ -586,13 +592,17 @@ fn ev_match(c: i64, s: i64, n: i64) -> i64 {
         tt = ck(c, CK_TY_UNK);
     }
     let arms = nb(c, n);
+    let pts = vget(ck(c, CK_LIFE), LT_POINTS);
     let pre = life_save(c, s);
+    let pre_pts = pairs_copy(pts);
+    let joined_pts = vnew();
     let mut joined: i64 = -1;
     let mut any = false;
     let mut v: i64 = 0;
     let mut i: i64 = 0;
     while i < list_len(c, arms) {
         life_restore(c, s, pre);
+        pairs_set(pts, pre_pts);
         let count = var_count(c);
         bind_origin(c, list_at(c, arms, i), tt, 0, ot);
         let guard = list_at(c, arms, i + 1);
@@ -608,14 +618,17 @@ fn ev_match(c: i64, s: i64, n: i64) -> i64 {
                 life_join(c, s, joined);
             }
             joined = life_save(c, s);
+            pairs_join(joined_pts, pts);
             any = true;
         }
         i = i + 3;
     }
     if any {
         life_restore(c, s, joined);
+        pairs_set(pts, joined_pts);
     } else {
         life_restore(c, s, pre);
+        pairs_set(pts, pre_pts);
     }
     return v;
 }
@@ -643,12 +656,62 @@ fn life_same(c: i64, s: i64, st: i64) -> bool {
 const LL_COUNT = 0; // variables that exist around the loop body
 const LL_BREAK = 1; // join of the states at every `break`
 const LL_NEXT = 2;  // join of the states at every `continue`
-const LL_WIDTH = 3;
+const LL_BPTS = 3;  // LT_POINTS pairs at every `break`
+const LL_NPTS = 4;  // LT_POINTS pairs at every `continue`
+const LL_WIDTH = 5;
 
 fn ll_new(count: i64) -> i64 {
     let l = vfill(vnew_cap(LL_WIDTH), LL_WIDTH, -1);
     vset(l, LL_COUNT, count);
+    vset(l, LL_BPTS, vnew());
+    vset(l, LL_NPTS, vnew());
     return l;
+}
+
+// LT_POINTS holds (ref, target) pairs. Like origins they follow the paths:
+// saved per branch and joined where the paths meet.
+fn pairs_set(dst: i64, src: i64) -> i64 {
+    vtrunc(dst, 0);
+    let mut i: i64 = 0;
+    while i < vlen(src) {
+        vpush(dst, vget(src, i));
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn pairs_copy(src: i64) -> i64 {
+    let out = vnew_cap(vlen(src));
+    pairs_set(out, src);
+    return out;
+}
+
+fn pairs_join(dst: i64, src: i64) -> i64 {
+    let mut i: i64 = 0;
+    while i < vlen(src) {
+        let mut k: i64 = 0;
+        while k < vlen(dst) && (vget(dst, k) != vget(src, i) || vget(dst, k + 1) != vget(src, i + 1)) {
+            k = k + 2;
+        }
+        if k == vlen(dst) {
+            vpush(dst, vget(src, i));
+            vpush(dst, vget(src, i + 1));
+        }
+        i = i + 2;
+    }
+    return 0;
+}
+
+// The state that goes round again: the end of the body when control can
+// reach it, and every `continue`. A `break` path does not come back.
+fn ll_back_edge(c: i64, s: i64, loop_: i64, body: i64) -> i64 {
+    let pts = vget(ck(c, CK_LIFE), LT_POINTS);
+    if body_diverges(c, body) {
+        life_restore(c, s, -1);
+        vtrunc(pts, 0);
+    }
+    pairs_join(pts, vget(loop_, LL_NPTS));
+    return life_join(c, s, vget(loop_, LL_NEXT));
 }
 
 // `break` or `continue`: the body's locals end here, and the state goes to
@@ -663,19 +726,15 @@ fn ev_jump(c: i64, s: i64, n: i64) -> i64 {
     if vlen(pts) > 0 {
         // a reference from outside into a local of the body dangles; the
         // pairs stay for the paths that do not jump
-        let keep = vnew_cap(vlen(pts));
-        let mut i: i64 = 0;
-        while i < vlen(pts) {
-            vpush(keep, vget(pts, i));
-            i = i + 1;
-        }
+        let keep = pairs_copy(pts);
         refs_outlive_block(c, count, npos(c, n));
-        vtrunc(pts, 0);
-        i = 0;
-        while i < vlen(keep) {
-            vpush(pts, vget(keep, i));
-            i = i + 1;
+        // the pairs between outer variables go where the jump goes
+        let mut to = LL_BPTS;
+        if nk(c, n) == K_CONTINUE {
+            to = LL_NPTS;
         }
+        pairs_join(vget(loop_, to), pts);
+        pairs_set(pts, keep);
     }
     let st = life_save(c, s);
     if st < 0 {
@@ -709,17 +768,21 @@ fn ev_while(c: i64, s: i64, n: i64) -> i64 {
     let loop_ = ll_new(var_count(c));
     let outer = ck(c, CK_LIFELOOP);
     ck_set(c, CK_LIFELOOP, loop_);
+    let pts = vget(ck(c, CK_LIFE), LT_POINTS);
     let mut done = false;
     while !done {
         let pre = life_save(c, s);
+        let pre_pts = pairs_copy(pts);
         ev(c, s, na(c, n));
         walk_block(c, s, nb(c, n));
-        life_join(c, s, vget(loop_, LL_NEXT));
+        ll_back_edge(c, s, loop_, nb(c, n));
         life_join(c, s, pre);
-        done = life_same(c, s, pre);
+        pairs_join(pts, pre_pts);
+        done = life_same(c, s, pre) && vlen(pts) == vlen(pre_pts);
     }
     ck_set(c, CK_LIFELOOP, outer);
     life_join(c, s, vget(loop_, LL_BREAK));
+    pairs_join(pts, vget(loop_, LL_BPTS));
     return 0;
 }
 
@@ -730,9 +793,11 @@ fn ev_for(c: i64, s: i64, n: i64) -> i64 {
     let loop_ = ll_new(var_count(c));
     let outer = ck(c, CK_LIFELOOP);
     ck_set(c, CK_LIFELOOP, loop_);
+    let pts = vget(ck(c, CK_LIFE), LT_POINTS);
     let mut done = false;
     while !done {
         let pre = life_save(c, s);
+        let pre_pts = pairs_copy(pts);
         let count = var_count(c);
         let slot = declare(c, na(c, n), elem, 0);
         if life_tracked(c, elem) {
@@ -740,12 +805,14 @@ fn ev_for(c: i64, s: i64, n: i64) -> i64 {
         }
         walk_block(c, s, nc(c, n));
         truncate_vars(c, count);
-        life_join(c, s, vget(loop_, LL_NEXT));
+        ll_back_edge(c, s, loop_, nc(c, n));
         life_join(c, s, pre);
-        done = life_same(c, s, pre);
+        pairs_join(pts, pre_pts);
+        done = life_same(c, s, pre) && vlen(pts) == vlen(pre_pts);
     }
     ck_set(c, CK_LIFELOOP, outer);
     life_join(c, s, vget(loop_, LL_BREAK));
+    pairs_join(pts, vget(loop_, LL_BPTS));
     return 0;
 }
 

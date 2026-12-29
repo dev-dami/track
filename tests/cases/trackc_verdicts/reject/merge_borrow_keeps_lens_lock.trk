@@ -1,0 +1,10 @@
+struct S { n: i64 }
+fn main() -> void {
+    let mut t = S { n: 1 };
+    let s = S { n: 2 };
+    let mut r = &s;
+    match 0 { 0 => r = &t, _ => print_int(0), }
+    let s2 = S { n: 3 };
+    r = &s2;
+    with t -> v { let p = &t; print_int(p.n); }
+}

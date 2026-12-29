@@ -1,0 +1,11 @@
+struct S { n: i64 }
+fn take(s: S) -> void { print_int(s.n); }
+fn show(s: &S) -> void { print_int(s.n); }
+fn main() -> void {
+    let s = S { n: 1 };
+    let t = S { n: 2 };
+    let mut r = &s;
+    while true { r = &t; break; }
+    take(t);
+    show(r);
+}

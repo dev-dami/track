@@ -1,0 +1,18 @@
+struct S { n: i64 }
+fn main() -> void {
+    let s = S { n: 1 };
+    let u = S { n: 3 };
+    let t = S { n: 2 };
+    // The first `r` is shadowed before the `if`: its dead borrow of `t` must
+    // not count as a reference keeping `t` locked across the branches.
+    let r = &t;
+    let r = &s;
+    let mut q = &u;
+    if true {
+        let p = &t;
+        let w = q;
+        if true { q = p; } else {}
+    }
+    print_int(q.n);
+    print_int(r.n);
+}

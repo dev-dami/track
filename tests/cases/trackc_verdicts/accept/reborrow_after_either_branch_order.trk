@@ -1,0 +1,9 @@
+struct S { n: i64 }
+fn main() -> void {
+    let s = S { n: 1 };
+    let t = S { n: 2 };
+    let mut r = &s;
+    if true { let u = &t; let w = r; if true { r = u; } else {} }
+    r = &t;
+    print_int(r.n);
+}
