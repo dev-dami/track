@@ -3930,6 +3930,63 @@ fn ng_cmp(c: i64, n: i64) -> i64 {
     return x_cc(op);
 }
 
+// `x >= lo && x <= hi` or `x < lo || x > hi` on a local x with constants
+// 0 <= lo <= hi < 2^31: x lies in [lo, hi] exactly when x - lo <= hi - lo
+// unsigned, so one compare and one jump do. Both sides only read x. False
+// if `n` (an `&&` or `||`) has another shape.
+fn ng_branch_range(c: i64, n: i64, sense: bool, list: i64) -> bool {
+    let inside = na(c, n) == OP_AND;
+    let l = nb(c, n);
+    let r = nc(c, n);
+    if nk(c, l) != K_BIN || nk(c, r) != K_BIN {
+        return false;
+    }
+    if inside {
+        if na(c, l) != OP_GTE || na(c, r) != OP_LTE {
+            return false;
+        }
+    } else if na(c, l) != OP_LT || na(c, r) != OP_GT {
+        return false;
+    }
+    let x = nb(c, l);
+    let y = nb(c, r);
+    if nk(c, x) != K_VAR || nk(c, y) != K_VAR || na(c, x) != na(c, y) {
+        return false;
+    }
+    let k = ni(c, na(c, x), NI_CVAR);
+    if k < 0 {
+        return false;
+    }
+    let lo = ng_const_val(c, nc(c, l));
+    let hi = ng_const_val(c, nc(c, r));
+    if lo < 0 || hi < lo || hi > 2147483647 {
+        return false;
+    }
+    let b = ncode(c);
+    // the first pass weighs x twice, as the two compares did: ng_reg here,
+    // then ng_load (no register is assigned yet)
+    let reg = ng_reg(c, k);
+    if reg >= 0 && lo == 0 {
+        x_ri(b, 7, reg, hi);            // cmp x, hi
+    } else {
+        if reg >= 0 {
+            x_rm(b, 141, 0, reg, 0 - lo); // lea rax, [x - lo]
+        } else {
+            ng_load(c, k);
+            if lo != 0 {
+                x_ri(b, 5, 0, lo);      // sub rax, lo
+            }
+        }
+        x_ri(b, 7, 0, hi - lo);         // cmp rax, hi - lo
+    }
+    let mut cc: i64 = 7;                // ja: outside
+    if inside == sense {
+        cc = 6;                         // jbe: inside
+    }
+    vpush(list, x_jcc(b, cc));
+    return true;
+}
+
 // Emit jumps taken when the truth of `n` equals `sense`; their rel32
 // positions are appended to `list`.
 fn ng_branch(c: i64, n: i64, sense: bool, list: i64) -> i64 {
@@ -3938,6 +3995,9 @@ fn ng_branch(c: i64, n: i64, sense: bool, list: i64) -> i64 {
     if k == K_BIN {
         let op = na(c, n);
         if op == OP_AND || op == OP_OR {
+            if ng_branch_range(c, n, sense, list) {
+                return 0;
+            }
             if (op == OP_AND) != sense {
                 // AND false / OR true: either side decides
                 ng_branch(c, nb(c, n), sense, list);
