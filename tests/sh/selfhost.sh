@@ -136,7 +136,7 @@ t_const_divrem_traps_are_e0200_in_both_checkers() {
             rc_ok "$s"
         fi
     done
-    eq "$n" 20 "case count"
+    eq "$n" 19 "case count"
 }
 
 t_diagnostics_point_at_the_source() {
@@ -312,7 +312,7 @@ t_lifecycle_lookalikes_check_clean() {
         trackc_in "$T" check "$f"
         rc_ok "$(stem "$f") rejected"
     done
-    eq "$n" 14 "case count"
+    eq "$n" 15 "case count"
 }
 
 # A tuple literal that never escapes lives in a stack slot: 20M of them in a
