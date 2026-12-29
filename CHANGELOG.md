@@ -61,12 +61,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   get by a constant index compares with the length directly, and a get
   whose handle is another get computes its index first, with no push
   and pop (R10a).
-- **Faster trackc and faster native code.** Builtin names are tag-tested on the name id, lifecycle
-  tables cached per program, output files written with no per-byte `memset`, discarded analysis
-  walks skipped: self-compile runs 5% fewer user instructions. Loop range facts give an unsigned
-  constant remainder (loop_arith -23%), two-sided constant range checks fold into one unsigned
-  compare, `str_char_at` gets a cold out-of-range stub, `str_len` is reused in loops (tokenize
-  -10%, strings -6%), a discarded collection set skips its dead result move (sieve -11%).
+- **Faster trackc and faster native code.** Builtin names are tag-tested
+  on the name id, lifecycle tables cached per program, output files
+  written with no per-byte `memset`, discarded analysis walks skipped:
+  self-compile runs 5% fewer user instructions. Loop range facts give an
+  unsigned constant remainder (loop_arith -23%), two-sided constant
+  range checks fold into one unsigned compare, `str_char_at` gets a cold
+  out-of-range stub, `str_len` is reused in loops (tokenize -10%,
+  strings -6%), a discarded collection set skips its dead result move
+  (sieve -11%).
 
 ### Fixed
 - A `return` hidden inside an `if` or `match` expression (a `let` value,
@@ -87,12 +90,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shadowed a constant of the same name (`fn d(TWO: i64)` called with 0
   died with SIGILL without flushing stdout); the divisor is now checked
   at run time.
-- **Miscompiles in the native backend's loop hoists and bounds facts.** An assignment
-  inside an expression, a lens body or a `while` condition escaped `ng_scan_node`, so
-  the `str_len` and collection hoists kept stale values and an array bounds check could
-  be dropped (an out-of-bounds read returned a value instead of aborting). A `let`
-  inside a `while` condition that shadowed a hoisted name made the hoist dereference the
-  outer value and segfault. Goldens cover each case.
+- **Miscompiles in the native backend's loop hoists and bounds facts.**
+  An assignment inside an expression, a lens body or a `while` condition
+  escaped `ng_scan_node`, so the `str_len` and collection hoists kept
+  stale values and an array bounds check could be dropped (an
+  out-of-bounds read returned a value instead of aborting). A `let`
+  inside a `while` condition that shadowed a hoisted name made the hoist
+  dereference the outer value and segfault. Goldens cover each case.
 
 ## [1.0.0] — 2026-10-30
 
