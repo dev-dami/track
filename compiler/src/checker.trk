@@ -1589,14 +1589,14 @@ fn call_value_type(c: i64, n: i64) -> i64 {
     if ret < 0 {
         return unk;
     }
+    if instance_of(c, ret) >= 0 {
+        return subst_generic(c, ret, f, nb(c, n));
+    }
     if nk(c, ret) == T_CUSTOM && !names_type_param(c, f, ret) {
         return ret;
     }
     if nk(c, ret) == T_PRIM {
         return ret;
-    }
-    if instance_of(c, ret) >= 0 {
-        return subst_generic(c, ret, f, nb(c, n));
     }
     let mut p: i64 = 0;
     while nk(c, ret) == T_CUSTOM && p < list_len(c, params) && p / 2 < list_len(c, nb(c, n)) {

@@ -25,3 +25,13 @@ fn main() {
     rc_ok "integer widths"
     stdout_is '15\n' "integer widths"
 }
+
+t_instance_result() {
+    write "$T/wrap.trk" 'struct Box<T> { val: T }
+fn wrap<T>(x: T) -> Box<T> { return Box<T> { val: x }; }
+fn use_box(b: Box<Str>) { print_str(&b.val); }
+fn main() { let b = wrap(7); use_box(b); }'
+    trackc check "$T/wrap.trk"
+    rc_is 1 "generic return"
+    has "$ERR" "Argument 1 of 'use_box' expects struct" "generic return"
+}
