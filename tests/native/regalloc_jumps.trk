@@ -1,0 +1,22 @@
+// For i in {1, 3, 4} add (10*i + 1) and (10*i + 3).
+fn jumps(n: i64) -> i64 {
+    let mut total: i64 = 0;
+    let mut i: i64 = 0;
+    while i < n {
+        i = i + 1;
+        if i == 2 { continue; }
+        if i == 5 { break; }
+        let base = i * 10;
+        for j in 1..8 {
+            if j == 2 { continue; }
+            if j == 4 { break; }
+            total = total + base + j;
+        }
+    }
+    return total + i;
+}
+
+fn main() -> void {
+    print(jumps(8));
+    print(jumps(3));
+}
