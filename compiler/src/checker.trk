@@ -223,6 +223,12 @@ fn check_pattern_type(c: i64, p: i64, ty: i64) -> bool {
         if generic_binding(c, na(c, t)) >= 0 {
             return false;
         }
+        // `Box { .. }` matched on a `Box<i64>` reads that instance
+        let inst = instance_of(c, t);
+        if is_struct && inst >= 0 && struct_def(c, want) == nd(c, inst) {
+            node_set_a(c, p, na(c, t));
+            return true;
+        }
         if na(c, t) == want && is_struct == (kind == 3) {
             return true;
         }
@@ -836,6 +842,9 @@ fn subst_generic(c: i64, ty: i64, f: i64, args: i64) -> i64 {
     if ty < 0 {
         return -1;
     }
+    if instance_of(c, ty) >= 0 {
+        return subst_instance(c, ty, f, args);
+    }
     if nk(c, ty) == T_CUSTOM {
         let generics = nb(c, f);
         let name = na(c, ty);
@@ -851,7 +860,7 @@ fn subst_generic(c: i64, ty: i64, f: i64, args: i64) -> i64 {
                     }
                     p = p + 2;
                 }
-                return ck(c, CK_TY_UNK);
+                return bind_through_instance(c, name, f, args);
             }
             g = g + 1;
         }
@@ -869,6 +878,188 @@ fn subst_generic(c: i64, ty: i64, f: i64, args: i64) -> i64 {
         return node1(c, T_TUPLE, list_end(c, mark), -1);
     }
     return ty;
+}
+
+// The type of generic `name` found inside a `Box<name>` parameter of `f`.
+fn bind_through_instance(c: i64, name: i64, f: i64, args: i64) -> i64 {
+    let params = nc(c, f);
+    let mut p: i64 = 0;
+    while p < list_len(c, params) && p / 2 < list_len(c, args) {
+        let pty = ty_unwrap(c, list_at(c, params, p + 1));
+        if instance_of(c, pty) >= 0 {
+            let r = match_generic(c, name, pty, infer_type(c, list_at(c, args, p / 2)));
+            if r >= 0 {
+                return r;
+            }
+        }
+        p = p + 2;
+    }
+    return ck(c, CK_TY_UNK);
+}
+
+// A generic function's `Box<T>` result at this call.
+fn subst_instance(c: i64, ty: i64, f: i64, args: i64) -> i64 {
+    let generics = nb(c, f);
+    let found = vnew();
+    let mut i: i64 = 0;
+    while i < list_len(c, generics) {
+        vpush(found, subst_generic(c, node1(c, T_CUSTOM, list_at(c, generics, i), -1), f, args));
+        i = i + 1;
+    }
+    let mark = list_begin(c);
+    i = 0;
+    while i < vlen(found) {
+        list_item(c, vget(found, i));
+        i = i + 1;
+    }
+    return subst_params(c, ty, generics, list_end(c, mark), 0);
+}
+
+// ------------------------------------------------------- generic structs
+
+// Name the instance a `Box { .. }` literal builds: each type parameter
+// from the first field value whose declared type mentions it.
+fn sinit_resolve(c: i64, n: i64) -> i64 {
+    if vget(c, CX_GINST) == 0 {
+        return 0;
+    }
+    let s = struct_def(c, na(c, n));
+    if s < 0 || !is_struct_template(c, s) {
+        return 0;
+    }
+    let params = nc(c, s);
+    let decl = nb(c, s);
+    let fields = nb(c, n);
+    let found = vnew();
+    let mut p: i64 = 0;
+    while p < list_len(c, params) {
+        let name = list_at(c, params, p);
+        let mut bound: i64 = -1;
+        let mut i: i64 = 0;
+        while i < list_len(c, fields) && bound < 0 {
+            let idx = struct_field_index(c, s, list_at(c, fields, i));
+            if idx >= 0 {
+                let mut t = infer_type(c, list_at(c, fields, i + 1));
+                if t >= 0 && t == ck(c, CK_TY_STRLIT) {
+                    t = ty_custom(c, "Str");
+                }
+                if t >= 0 && !is_prim(c, t, PRIM_VOID) {
+                    bound = match_generic(c, name, list_at(c, decl, idx * 2 + 1), t);
+                }
+            }
+            i = i + 2;
+        }
+        if bound < 0 {
+            cfail(c, n, text_cat3("Cannot infer type argument ", quoted(c, name), text_cat3(" of struct ", quoted(c, na(c, s)), "; write it as `Name<..> { .. }`.")));
+        }
+        vpush(found, bound);
+        p = p + 1;
+    }
+    let mark = list_begin(c);
+    let mut j: i64 = 0;
+    while j < vlen(found) {
+        list_item(c, vget(found, j));
+        j = j + 1;
+    }
+    return node_set_a(c, n, generic_instance(c, s, list_end(c, mark), 0));
+}
+
+// `let b: Box<i64> = Box { val: 5 };` builds the declared instance.
+fn sinit_adopt(c: i64, value: i64, want: i64) -> i64 {
+    if vget(c, CX_GINST) == 0 || nk(c, value) != K_SINIT {
+        return 0;
+    }
+    let s = struct_def(c, na(c, value));
+    let t = instance_of(c, ty_unwrap(c, want));
+    if s >= 0 && is_struct_template(c, s) && t >= 0 && nd(c, t) == s {
+        node_set_a(c, value, na(c, t));
+    }
+    return 0;
+}
+
+// Each value of an instance literal must fit the field's type.
+fn check_instance_fields(c: i64, n: i64, fields: i64) -> i64 {
+    let s = struct_def(c, na(c, n));
+    if s < 0 || nd(c, s) < 0 {
+        return 0;
+    }
+    let mut i: i64 = 0;
+    while i < list_len(c, fields) {
+        let idx = struct_field_index(c, s, list_at(c, fields, i));
+        if idx >= 0 {
+            let want = list_at(c, nb(c, s), idx * 2 + 1);
+            let have = value_type(c, list_at(c, fields, i + 1));
+            if !type_fits(c, want, have, -1, 0) {
+                cfail(c, list_at(c, fields, i + 1), text_cat3("Field ", quoted(c, list_at(c, fields, i)), text_cat3(text_cat3(" of struct ", quoted(c, na(c, n)), " expects "), type_text(c, want), text_cat3(" but got ", type_text(c, have), "."))));
+            }
+        }
+        i = i + 2;
+    }
+    return 0;
+}
+
+// 0 unknown, else a class of values that never stand in for another's.
+fn type_class(c: i64, t: i64) -> i64 {
+    if is_string_type(c, t) { return 1; }
+    let k = nk(c, t);
+    if k == T_PRIM {
+        if na(c, t) == PRIM_BOOL { return 2; }
+        if na(c, t) == PRIM_VOID { return 0; }
+        return 3;
+    }
+    if k == T_CUSTOM && struct_def(c, na(c, t)) >= 0 { return 4; }
+    if k == T_TUPLE { return 5; }
+    if k == T_ARRAY || k == T_SLICE { return 6; }
+    return 0;
+}
+
+// False only when a `have` value certainly is no `want`. `gens` lists the
+// callee's type parameters, which fit anything.
+fn type_fits(c: i64, want: i64, have: i64, gens: i64, depth: i64) -> bool {
+    let w = ty_unwrap(c, want);
+    let h = ty_unwrap(c, have);
+    if w < 0 || h < 0 || h == ck(c, CK_TY_UNK) || depth > 16 {
+        return true;
+    }
+    if nk(c, w) == T_CUSTOM {
+        let mut i: i64 = 0;
+        while gens >= 0 && i < list_len(c, gens) {
+            if list_at(c, gens, i) == na(c, w) {
+                return true;
+            }
+            i = i + 1;
+        }
+        if generic_binding(c, na(c, w)) >= 0 {
+            return true;
+        }
+    }
+    if nk(c, h) == T_CUSTOM && generic_binding(c, na(c, h)) >= 0 {
+        return true;
+    }
+    let wc = type_class(c, w);
+    let hc = type_class(c, h);
+    if wc == 0 || hc == 0 {
+        return true;
+    }
+    if wc != hc {
+        return false;
+    }
+    if wc != 4 {
+        return true;
+    }
+    let ws = instance_of(c, w);
+    let hs = instance_of(c, h);
+    if ws >= 0 && hs >= 0 && nd(c, ws) == nd(c, hs) {
+        let mut i: i64 = 0;
+        while i < list_len(c, nc(c, ws)) {
+            if !type_fits(c, list_at(c, nc(c, ws), i), list_at(c, nc(c, hs), i), gens, depth + 1) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    return type_canon(c, na(c, w)) == type_canon(c, na(c, h));
 }
 
 fn call_type(c: i64, name: i64, args: i64) -> i64 {
@@ -997,7 +1188,10 @@ fn infer_type(c: i64, n: i64) -> i64 {
         }
         return ty_ref(c, t);
     }
-    if k == K_SINIT { return node1(c, T_CUSTOM, na(c, n), -1); }
+    if k == K_SINIT {
+        sinit_resolve(c, n);
+        return node1(c, T_CUSTOM, na(c, n), -1);
+    }
     if k == K_FIELD {
         let mut t = infer_type(c, na(c, n));
         if t >= 0 && nk(c, t) == T_REF {
@@ -1226,6 +1420,9 @@ fn call_value_type(c: i64, n: i64) -> i64 {
     }
     if nk(c, ret) == T_PRIM {
         return ret;
+    }
+    if instance_of(c, ret) >= 0 {
+        return subst_generic(c, ret, f, nb(c, n));
     }
     let mut p: i64 = 0;
     while nk(c, ret) == T_CUSTOM && p < list_len(c, params) && p / 2 < list_len(c, nb(c, n)) {
@@ -2219,6 +2416,21 @@ fn match_generic(c: i64, name: i64, pty: i64, aty: i64) -> i64 {
         if na(c, pty) == name {
             return aty;
         }
+        // `Box<T>` against `Box<i64>`: match the arguments pairwise
+        let ps = instance_of(c, pty);
+        if ps >= 0 {
+            let inst = instance_of(c, ty_unwrap(c, aty));
+            if inst >= 0 && nd(c, inst) == nd(c, ps) {
+                let mut j: i64 = 0;
+                while j < list_len(c, nc(c, ps)) {
+                    let r = match_generic(c, name, list_at(c, nc(c, ps), j), list_at(c, nc(c, inst), j));
+                    if r >= 0 {
+                        return r;
+                    }
+                    j = j + 1;
+                }
+            }
+        }
         return -1;
     }
     if (k == T_REF || k == T_PTR || k == T_SLICE || k == T_ARRAY) && nk(c, aty) == k {
@@ -3018,7 +3230,8 @@ fn check_call_args(c: i64, n: i64) -> i64 {
             let expected = struct_name_of(c, list_at(c, params, i * 2 + 1));
             if expected >= 0 {
                 let actual = struct_name_of(c, infer_type(c, list_at(c, args, i)));
-                if actual >= 0 && actual != expected {
+                let gens = nb(c, f);
+                if actual >= 0 && actual != expected && !(vget(c, CX_GINST) != 0 && type_fits(c, list_at(c, params, i * 2 + 1), infer_type(c, list_at(c, args, i)), gens, 0)) {
                     cfail(c, list_at(c, args, i), text_cat3("Argument ", text_of_int(i + 1), text_cat3(" of ", quoted(c, name), text_cat3(" expects struct ", quoted(c, expected), text_cat3(" but got ", quoted(c, actual), ".")))));
                 }
             }
@@ -3173,6 +3386,7 @@ fn check_expr(c: i64, n: i64) -> i64 {
         return 0;
     }
     if k == K_SINIT {
+        sinit_resolve(c, n);
         let fields = nb(c, n);
         let decl = struct_def(c, na(c, n));
         if decl >= 0 {
@@ -3191,6 +3405,7 @@ fn check_expr(c: i64, n: i64) -> i64 {
             i = i + 2;
         }
         check_sinit_fields(c, n, decl, fields);
+        check_instance_fields(c, n, fields);
         return 0;
     }
     if k == K_CALL {
@@ -3202,6 +3417,9 @@ fn check_expr(c: i64, n: i64) -> i64 {
     if k == K_LET {
         let value = nd(c, n);
         reject_lens_escape(c, value);
+        if nc(c, n) >= 0 {
+            sinit_adopt(c, value, nc(c, n));
+        }
         check_expr(c, value);
         let mut ty = nc(c, n);
         if ty < 0 {

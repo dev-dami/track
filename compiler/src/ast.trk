@@ -24,7 +24,7 @@ const K_INDEX = 10;     // a = target, b = index expression
 const K_SLICE = 11;     // a = target, b = start (-1), c = end (-1)
 const K_RANGE = 12;     // a = start, b = end
 const K_ADDR = 13;      // a = target
-const K_SINIT = 14;     // a = type name, b = [field name, value]*
+const K_SINIT = 14;     // a = type name, b = [field name, value]*, c = `Name<..>` type (-1)
 const K_LENS = 15;      // a = target name, b = lens name, c = body
 const K_CALL = 16;      // a = callee name, b = arguments
 const K_IF = 17;        // a = condition, b = then body, c = else body
@@ -43,7 +43,8 @@ const K_LETD = 29;      // a = pattern, b = mutable, c = value
 const K_ENUM = 30;      // a = name, b = underlying type (-1), c = [name, value (-1)]*
 const K_UNION = 31;     // a = name, b = [name, payload type (-1)]*
 const K_MATCH = 32;     // a = target, b = [pattern, guard (-1), body]*
-const K_STRUCT = 33;    // a = name, b = [field name, type]*
+const K_STRUCT = 33;    // a = name, b = [field name, type]*, c = type parameters (-1);
+                        // an instance has c = type arguments, d = its template
 const K_FIELD = 34;     // a = target, b = field name
 const K_EXTERN = 35;    // a = name, b = library text, c = [name, type]*, d = return type (-1), e = symbol text (`as "sym"`, -1: the name)
 const K_BREAK = 36;     // leave the innermost loop
@@ -64,7 +65,7 @@ const T_REF = 52;       // a = inner
 const T_SLICE = 53;     // a = inner
 const T_ARRAY = 54;     // a = inner, b = length
 const T_TUPLE = 55;     // a = element types
-const T_CUSTOM = 56;    // a = name
+const T_CUSTOM = 56;    // a = name, b = type arguments (-1)
 
 const PRIM_U8 = 1;
 const PRIM_I8 = 2;

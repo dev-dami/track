@@ -203,6 +203,264 @@ fn collect_symbols_from(c: i64, from: i64) -> i64 {
         }
         j = j + 1;
     }
+    if vget(c, CX_GINST) != 0 {
+        resolve_generics(c);
+    }
+    return 0;
+}
+
+// ------------------------------------------------------- generic structs
+//
+// `struct Box<T>` is a template. Every `Box<X>` is the name of an ordinary
+// struct declaration made here, with X written for T in its fields, so the
+// checker, life analysis and ngen need nothing generic. Inside a generic
+// function `Box<T>` is such an instance too, its field typed `T`. Instances
+// are not items: they share the template's runtime tag (struct_tag).
+
+fn is_struct_template(c: i64, n: i64) -> bool {
+    return nk(c, n) == K_STRUCT && nc(c, n) >= 0 && nd(c, n) < 0;
+}
+
+// The template an instance or template struct node belongs to, or -1.
+fn template_of(c: i64, s: i64) -> i64 {
+    if s < 0 || nk(c, s) != K_STRUCT || nc(c, s) < 0 {
+        return -1;
+    }
+    if nd(c, s) >= 0 {
+        return nd(c, s);
+    }
+    return s;
+}
+
+// The instance struct node `t` names, or -1.
+fn instance_of(c: i64, t: i64) -> i64 {
+    if t < 0 || nk(c, t) != T_CUSTOM {
+        return -1;
+    }
+    let s = struct_def(c, na(c, t));
+    if s < 0 || nd(c, s) < 0 {
+        return -1;
+    }
+    return s;
+}
+
+fn type_key(c: i64, t: i64) -> i64 {
+    let k = nk(c, t);
+    if k == T_CUSTOM {
+        return name_text(c, na(c, t));
+    }
+    if k == T_REF { return text_cat("&", type_key(c, na(c, t))); }
+    if k == T_SLICE { return text_cat("[]", type_key(c, na(c, t))); }
+    if k == T_PTR { return text_cat3("ptr<", type_key(c, na(c, t)), ">"); }
+    if k == T_ARRAY {
+        return text_cat3(text_cat("[", type_key(c, na(c, t))), "; ", text_cat(text_of_int(nb(c, t)), "]"));
+    }
+    if k == T_TUPLE {
+        let mut out = "(";
+        let elems = na(c, t);
+        let mut i: i64 = 0;
+        while i < list_len(c, elems) {
+            if i > 0 { out = text_cat(out, ", "); }
+            out = text_cat(out, type_key(c, list_at(c, elems, i)));
+            i = i + 1;
+        }
+        return text_cat(out, ")");
+    }
+    let p = na(c, t);
+    if p == PRIM_U8 { return "u8"; }
+    if p == PRIM_I8 { return "i8"; }
+    if p == PRIM_I32 { return "i32"; }
+    if p == PRIM_U32 { return "u32"; }
+    if p == PRIM_I64 { return "i64"; }
+    if p == PRIM_U64 { return "u64"; }
+    if p == PRIM_BOOL { return "bool"; }
+    return "void";
+}
+
+// The name of template `tmpl` applied to the type nodes of list `args`,
+// declaring the instance the first time.
+fn generic_instance(c: i64, tmpl: i64, args: i64, depth: i64) -> i64 {
+    let params = nc(c, tmpl);
+    let mut text = text_cat(name_text(c, na(c, tmpl)), "<");
+    let mut i: i64 = 0;
+    while i < list_len(c, args) {
+        if i > 0 { text = text_cat(text, ", "); }
+        text = text_cat(text, type_key(c, list_at(c, args, i)));
+        i = i + 1;
+    }
+    let name = intern(c, text_cat(text, ">"));
+    vset(cx(c, CX_QUAL), name, 0);
+    let old = ni(c, name, NI_TYPENODE);
+    if ni(c, name, NI_TYPEKIND) == 3 && old < node_count(c) && nk(c, old) == K_STRUCT && na(c, old) == name && nd(c, old) == tmpl {
+        return name;
+    }
+    if depth > 16 {
+        fail_at(c, npos(c, tmpl), "E0200", text_cat3("Generic struct '", source_name(c, na(c, tmpl)), "' expands without end."));
+    }
+    let node = node3(c, K_STRUCT, name, -1, args, npos(c, tmpl));
+    vset(cx(c, CX_NODES), node * N_WIDTH + 4, tmpl);
+    ni_set(c, name, NI_TYPEKIND, 3);
+    ni_set(c, name, NI_TYPENODE, node);
+    vpush(vget(c, CX_GINST), node);
+    let fields = nb(c, tmpl);
+    let out = vnew();
+    let mut f: i64 = 0;
+    while f < list_len(c, fields) {
+        vpush(out, list_at(c, fields, f));
+        vpush(out, subst_params(c, list_at(c, fields, f + 1), params, args, depth + 1));
+        f = f + 2;
+    }
+    let mark = list_begin(c);
+    let mut j: i64 = 0;
+    while j < vlen(out) {
+        list_item(c, vget(out, j));
+        j = j + 1;
+    }
+    node_set_b(c, node, list_end(c, mark));
+    return name;
+}
+
+// Type `t` with the parameter names of list `params` replaced by `args`.
+fn subst_params(c: i64, t: i64, params: i64, args: i64, depth: i64) -> i64 {
+    let k = nk(c, t);
+    if k == T_CUSTOM && nb(c, t) < 0 {
+        let mut i: i64 = 0;
+        while i < list_len(c, params) && i < list_len(c, args) {
+            if list_at(c, params, i) == na(c, t) {
+                return list_at(c, args, i);
+            }
+            i = i + 1;
+        }
+        return t;
+    }
+    if k == T_CUSTOM {
+        let tmpl = template_of(c, struct_def(c, na(c, t)));
+        if tmpl < 0 {
+            return t;
+        }
+        let inner = subst_list(c, nb(c, t), params, args, depth);
+        return node2(c, T_CUSTOM, generic_instance(c, tmpl, inner, depth), inner, npos(c, t));
+    }
+    if k == T_TUPLE {
+        return node1(c, T_TUPLE, subst_list(c, na(c, t), params, args, depth), npos(c, t));
+    }
+    if k == T_REF || k == T_SLICE || k == T_PTR || k == T_ARRAY {
+        return node2(c, k, subst_params(c, na(c, t), params, args, depth), nb(c, t), npos(c, t));
+    }
+    return t;
+}
+
+fn subst_list(c: i64, l: i64, params: i64, args: i64, depth: i64) -> i64 {
+    let out = vnew();
+    let mut i: i64 = 0;
+    while i < list_len(c, l) {
+        vpush(out, subst_params(c, list_at(c, l, i), params, args, depth));
+        i = i + 1;
+    }
+    let mark = list_begin(c);
+    let mut j: i64 = 0;
+    while j < vlen(out) {
+        list_item(c, vget(out, j));
+        j = j + 1;
+    }
+    return list_end(c, mark);
+}
+
+// True when `name` may be written as a type inside item `owner`.
+fn is_type_name(c: i64, name: i64, owner: i64) -> bool {
+    if ni(c, name, NI_TYPEKIND) != 0 {
+        return true;
+    }
+    let text = name_text(c, name);
+    if text_eq(text, "Str") || text_eq(text, "Vec") || text_eq(text, "Map") || text_eq(text, "File") {
+        return true;
+    }
+    let mut params: i64 = -1;
+    if owner >= 0 && nk(c, owner) == K_FN { params = nb(c, owner); }
+    if owner >= 0 && nk(c, owner) == K_STRUCT { params = nc(c, owner); }
+    let mut i: i64 = 0;
+    while params >= 0 && i < list_len(c, params) {
+        if list_at(c, params, i) == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn check_known_type(c: i64, t: i64, owner: i64) -> i64 {
+    if nk(c, t) == T_CUSTOM && nb(c, t) < 0 && !is_type_name(c, na(c, t), owner) {
+        fail_at(c, npos(c, t), "E0200", text_cat3("Unknown type '", source_name(c, na(c, t)), "'."));
+    }
+    return 0;
+}
+
+// Arity of every `Name<..>` and bare template name, the names written as
+// type arguments and template field types, then the instance each written
+// type stands for.
+fn resolve_generics(c: i64) -> i64 {
+    let count = node_count(c);
+    let owner = vfill(vnew_cap(count + 1), count, -1);
+    let items = cx(c, CX_ITEMS);
+    let mut i: i64 = 0;
+    while i < vlen(items) {
+        vset(owner, vget(items, i), vget(items, i));
+        i = i + 1;
+    }
+    // an item's nodes end at its own, so walk down
+    let mut cur: i64 = -1;
+    let mut n = count - 1;
+    while n >= 0 {
+        if vget(owner, n) >= 0 {
+            cur = n;
+        }
+        let k = nk(c, n);
+        if k == T_CUSTOM {
+            let mut tmpl: i64 = -1;
+            if ni(c, na(c, n), NI_TYPEKIND) == 3 {
+                tmpl = template_of(c, ni(c, na(c, n), NI_TYPENODE));
+            }
+            let args = nb(c, n);
+            let mut got: i64 = 0;
+            if args >= 0 {
+                got = list_len(c, args);
+            }
+            let mut want: i64 = 0;
+            if tmpl >= 0 && (args >= 0 || nd(c, struct_def(c, na(c, n))) < 0) {
+                want = list_len(c, nc(c, tmpl));
+            } else if tmpl >= 0 {
+                want = got;
+            }
+            if got != want {
+                fail_at(c, npos(c, n), "E0200", text_cat3(text_cat3("Type '", source_name(c, na(c, n)), "' expects "), text_of_int(want), text_cat3(" type argument(s) but got ", text_of_int(got), ".")));
+            }
+            let mut a: i64 = 0;
+            while a < got {
+                check_known_type(c, list_at(c, args, a), cur);
+                a = a + 1;
+            }
+        } else if is_struct_template(c, n) {
+            let fields = nb(c, n);
+            let mut f: i64 = 1;
+            while f < list_len(c, fields) {
+                check_known_type(c, list_at(c, fields, f), n);
+                f = f + 2;
+            }
+        }
+        n = n - 1;
+    }
+    // inner arguments come before the types holding them
+    let mut m: i64 = 0;
+    while m < count {
+        let k = nk(c, m);
+        if k == T_CUSTOM && nb(c, m) >= 0 {
+            let tmpl = template_of(c, struct_def(c, na(c, m)));
+            node_set_a(c, m, generic_instance(c, tmpl, nb(c, m), 0));
+        } else if k == K_SINIT && nc(c, m) >= 0 {
+            node_set_a(c, m, na(c, nc(c, m)));
+        }
+        m = m + 1;
+    }
     return 0;
 }
 
@@ -228,14 +486,25 @@ fn scope_type(c: i64, name: i64, decl: i64, first: i64, last: i64) -> i64 {
 fn source_name(c: i64, name: i64) -> i64 {
     let text = name_text(c, name);
     let bytes = text_bytes(text);
+    let mut out = "";
+    let mut from: i64 = 0;
     let mut i: i64 = 0;
     while i < vlen(bytes) {
         if vget(bytes, i) == 35 {
-            return str_substr(text, 0, i);
+            out = text_cat(out, str_substr(text, from, i - from));
+            i = i + 1;
+            while i < vlen(bytes) && is_digit_byte(vget(bytes, i)) {
+                i = i + 1;
+            }
+            from = i;
+        } else {
+            i = i + 1;
         }
-        i = i + 1;
     }
-    return text;
+    if from == 0 {
+        return text;
+    }
+    return text_cat(out, str_substr(text, from, vlen(bytes) - from));
 }
 
 // A type parameter of `f` shadows a type alias of the same name.
@@ -321,6 +590,10 @@ fn isolate_runtime(c: i64, from: i64, node_from: i64) -> i64 {
 
 fn node_set_a(c: i64, n: i64, v: i64) -> i64 {
     return vset(cx(c, CX_NODES), n * N_WIDTH + 1, v);
+}
+
+fn node_set_b(c: i64, n: i64, v: i64) -> i64 {
+    return vset(cx(c, CX_NODES), n * N_WIDTH + 2, v);
 }
 
 fn index_of(v: i64, x: i64) -> i64 {
@@ -433,7 +706,14 @@ fn last_segment(c: i64, name: i64) -> i64 {
 
 // Runtime tag in word 0 of a struct value (same hash as the Rust compiler).
 fn struct_tag(c: i64, name: i64) -> i64 {
-    return text_hash(name_text(c, type_canon(c, name)));
+    let mut s = type_canon(c, name);
+    if vget(c, CX_GINST) != 0 {
+        let def = struct_def(c, s);
+        if def >= 0 && nd(c, def) >= 0 {
+            s = na(c, nd(c, def));
+        }
+    }
+    return text_hash(name_text(c, s));
 }
 
 // The K_STRUCT node declaring `name`, or -1.

@@ -4705,6 +4705,12 @@ fn sf_program(c: i64) -> i64 {
         any = nk(c, s) == K_STRUCT && sf_all(c, s) != 0;
         i = i + 1;
     }
+    let inst = vget(c, CX_GINST);
+    let mut g: i64 = 0;
+    while inst != 0 && g < vlen(inst) && !any {
+        any = sf_all(c, vget(inst, g)) != 0;
+        g = g + 1;
+    }
     if !any {
         return 0;
     }

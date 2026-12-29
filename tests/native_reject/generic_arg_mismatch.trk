@@ -1,0 +1,11 @@
+// A `Box<i64>` is no `Box<Str>`.
+struct Box<T> { val: T }
+
+fn show(b: &Box<Str>) {
+    print(b.val);
+}
+
+fn main() {
+    let b = Box { val: 1 };
+    show(&b);
+}
