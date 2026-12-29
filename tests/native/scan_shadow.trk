@@ -1,0 +1,21 @@
+// A `let` inside the while condition, or inside an expression in the body,
+// rebinds a name: the outer binding's string length is not hoisted.
+fn main() -> void {
+    let v: i64 = track_i64_collection_new(1);
+    track_i64_collection_push(v, "abc");
+    let t: i64 = track_i64_collection_get(v, 0);
+    let s: i64 = 42;
+    let mut i: i64 = 0;
+    while (if i < 1 { let s: i64 = t; str_char_at(s, i) > 0 } else { false }) {
+        i = i + 1;
+    }
+    print(i);
+    let mut j: i64 = 0;
+    let mut acc: i64 = 0;
+    while j < 3 {
+        acc = acc * 1000 + (if j >= 0 { let s: i64 = t; str_char_at(s, j) } else { 0 });
+        j = j + 1;
+    }
+    print(acc);
+    print(s);
+}
