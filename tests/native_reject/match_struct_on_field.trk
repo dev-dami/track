@@ -1,0 +1,4 @@
+// A field sub-pattern is checked against the declared field type.
+struct P { x: i64 }
+struct Q { n: i64 }
+fn main() -> void { let q = Q { n: 4 }; match q { Q { n: P { x: 1 } } => print(1), _ => print(0) } }

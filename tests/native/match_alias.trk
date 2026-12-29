@@ -1,0 +1,82 @@
+// Struct literals, patterns and field access through type aliases. An alias
+// is only another name: every value below is a Point or a Trip, whatever
+// name built it, so each pattern of the same struct matches it. Expected
+// values are worked out from that rule (the old C backend had the bugs).
+struct Point { x: i64, y: i64 }
+struct Trip { a: i64, b: i64, c: i64 }
+type P = Point;
+type Q = P;
+type T = Trip;
+union Wrap { At(P), None }
+
+// 10 * y for x == 0, else 0 for "not a Point"
+fn by_name(p: Point) -> i64 {
+    match p {
+        Point { x: 0, y } => return 10 * y,
+        _ => return 0
+    }
+}
+
+fn by_alias(p: &Q) -> i64 {
+    match p {
+        Q { x: 0, y } => return 10 * y,
+        _ => return 0
+    }
+}
+
+// fields are placed by declaration: a, b, c = 1, 2, 3 gives 123
+fn digits(t: Trip) -> i64 {
+    match t {
+        T { a: 1, b, c } => return 100 + 10 * b + c,
+        _ => return 0
+    }
+}
+
+fn payload(w: Wrap) -> i64 {
+    match w {
+        Wrap::At(Point { x: 1, y }) => return y,
+        Wrap::At(Q { x, y }) => return 100 * x + y,
+        Wrap::None => return -1
+    }
+}
+
+fn main() -> void {
+    // literal through an alias, tested by the struct's own name
+    print(by_name(P { x: 0, y: 7 }));      // 70
+    print(by_name(Q { y: 8, x: 0 }));      // 80: alias of alias, fields swapped
+    // literal by the struct's name, tested through an alias
+    let a = Point { x: 0, y: 9 };
+    print(by_alias(&a));                   // 90
+    let b = P { x: 3, y: 9 };
+    print(by_alias(&b));                   // 0: x is not 0
+
+    // every field order builds the same struct
+    print(digits(T { a: 1, b: 2, c: 3 }));  // 123
+    print(digits(T { a: 1, c: 3, b: 2 }));  // 123
+    print(digits(T { b: 2, a: 1, c: 3 }));  // 123
+    print(digits(T { b: 2, c: 3, a: 1 }));  // 123
+    print(digits(T { c: 3, a: 1, b: 2 }));  // 123
+    print(digits(T { c: 3, b: 2, a: 1 }));  // 123
+
+    // alias in a union payload
+    print(payload(Wrap::At(P { x: 1, y: 7 })));      // 7
+    print(payload(Wrap::At(Q { y: 7, x: 1 })));      // 7
+    print(payload(Wrap::At(Point { x: 2, y: 4 })));  // 204
+    print(payload(Wrap::None));                      // -1
+
+    // field read and write on alias-typed values
+    let mut c: Q = Q { y: 2, x: 1 };
+    c.y = c.y + 40;
+    c.x = c.x + 5;
+    print(c.x);        // 6
+    print(c.y);        // 42
+    print(by_name(P { x: 0, y: c.y }));    // 420
+
+    // an integer may hold a struct handle: the pattern stays accepted
+    let v: i64 = vec_init(4);
+    vec_push(v, P { x: 0, y: 5 });
+    match vec_get(v, 0) {
+        Point { x: 0, y } => print(y),     // 5
+        _ => print(0)
+    }
+}

@@ -1,0 +1,60 @@
+// Match patterns whose subject type the checker proves: through aliases,
+// reference aliases, declared payload and field types, and names that a type
+// parameter or a local type shadows. Expected values are worked out by hand
+// (the old compiler skipped alias tags and payload sub-patterns).
+struct P { x: i64, y: i64 }
+struct Q { y: i64 }
+type A = P;
+type R = &P;
+type RR = R;
+type T = P;
+type S = P;
+union W { V(P), S(Str), B(bool), T((i64, P)), N(i64), E }
+struct Box { p: P, w: W, n: i64 }
+fn id<T>(v: T) -> T { return v; }
+fn two<T>(a: T, b: T) -> i64 { let c = a; match c { P { x: 1, y } => return y, _ => return -5 } }
+fn mk() -> P { return A { x: 1, y: 30 }; }
+fn viaref(r: R) -> i64 { match r { R { x: 1, y } => return y, RR { x, y } => return x + y, _ => return -1 } }
+fn local() -> i64 {
+    type T = Q;
+    let t = T { y: 9 };
+    match t { T { y: 1 } => return 1, T { y } => return y, _ => return 0 }
+}
+fn w(v: &W) -> i64 {
+    match v {
+        W::V(A { x: 1, y }) => return y,
+        W::V(R { x: 2, y }) => return 100 + y,
+        W::V(p) => match p { A { x: 3, y } => return 200 + y, _ => return 300 },
+        W::S("hi") => return 1,
+        W::S(s) => return 2,
+        W::B(true) => return 3,
+        W::B(false) => return 4,
+        W::T((1, A { x: 7, y })) => return 500 + y,
+        W::T((n, P { x, y })) => return 1000 * n + 10 * x + y,
+        W::N(5) => return 5,
+        W::N(k) => return 10 + k,
+        W::E => return -1
+    }
+}
+fn main() -> void {
+    let q = id(Q { y: 7 });
+    print(q.y);
+    print(two(P { x: 1, y: 4 }, P { x: 1, y: 4 }));
+    let a = P { x: 2, y: 5 };
+    print(viaref(&a));
+    match mk() { A { x: 1, y } => print(y), _ => print(0) }
+    print(local());
+    print(w(&W::V(P { x: 1, y: 8 }))); print(w(&W::V(P { x: 2, y: 8 }))); print(w(&W::V(P { x: 3, y: 8 }))); print(w(&W::V(P { x: 4, y: 8 })));
+    print(w(&W::S("hi"))); print(w(&W::S("ho"))); print(w(&W::B(true))); print(w(&W::B(false)));
+    print(w(&W::T((1, P { x: 7, y: 3 })))); print(w(&W::T((2, P { x: 7, y: 3 }))));
+    print(w(&W::N(5))); print(w(&W::N(6))); print(w(&W::E));
+    let b = Box { p: P { x: 1, y: 2 }, w: W::V(P { x: 5, y: 6 }), n: 3 };
+    match b { Box { p: A { x: 9, y }, w, n } => print(1), Box { p: A { x: 1, y }, w: W::V(A { x: 5, y: z }), n: 3 } => print(10 * y + z), _ => print(0) }
+    let mut h = 0;
+    let v: i64 = vec_init(4);
+    vec_push(v, P { x: 0, y: 5 });
+    let mut i = 0;
+    while i < 2 { if i == 1 { match h { P { x: 0, y } => print(y), _ => print(0) } } h = vec_get(v, 0); i = i + 1; }
+    let g = id(vec_get(v, 0));
+    match g { P { x: 0, y } => print(y + 1), _ => print(0) }
+}

@@ -314,7 +314,7 @@ fn walk_block(c: i64, s: i64, body: i64) -> i64 {
 // Bind a pattern's names as `bind_pattern` does, all sharing origin `o`.
 fn bind_origin(c: i64, p: i64, ty: i64, mutable: i64, o: i64) -> i64 {
     let first = var_count(c);
-    bind_pattern(c, p, ty, mutable);
+    bind_pattern(c, p, ty, -1, mutable, false);
     let mut slot = first;
     while slot < var_count(c) {
         if life_tracked(c, vf(c, slot, V_TYPE)) {
@@ -2884,7 +2884,7 @@ fn wk(c: i64, w: i64, n: i64, used: bool) -> i64 {
         let mut i: i64 = 0;
         while i < list_len(c, arms) {
             let count = var_count(c);
-            bind_pattern(c, list_at(c, arms, i), tt, 0);
+            bind_pattern(c, list_at(c, arms, i), tt, -1, 0, false);
             wsync(c, w);
             wk(c, w, list_at(c, arms, i + 1), true);
             wk(c, w, list_at(c, arms, i + 2), used);
@@ -2934,40 +2934,10 @@ fn wk(c: i64, w: i64, n: i64, used: bool) -> i64 {
         if ty < 0 {
             ty = ck(c, CK_TY_UNK);
         }
-        bind_pattern(c, na(c, n), ty, nb(c, n));
+        bind_pattern(c, na(c, n), ty, -1, nb(c, n), false);
         return wsync(c, w);
     }
     return 0;
-}
-
-fn type_text(c: i64, t: i64) -> i64 {
-    let k = nk(c, t);
-    if k == T_CUSTOM {
-        return name_text(c, na(c, t));
-    }
-    if k == T_REF {
-        return text_cat("&", type_text(c, na(c, t)));
-    }
-    if k == T_SLICE {
-        return text_cat("[]", type_text(c, na(c, t)));
-    }
-    if k == T_ARRAY {
-        return text_cat3(text_cat("[", type_text(c, na(c, t))), "; ", text_cat(text_of_int(nb(c, t)), "]"));
-    }
-    if k == T_PTR {
-        return text_cat3("ptr<", type_text(c, na(c, t)), ">");
-    }
-    if k == T_PRIM {
-        let p = na(c, t);
-        if p == PRIM_U8 { return "u8"; }
-        if p == PRIM_I8 { return "i8"; }
-        if p == PRIM_I32 { return "i32"; }
-        if p == PRIM_U32 { return "u32"; }
-        if p == PRIM_U64 { return "u64"; }
-        if p == PRIM_BOOL { return "bool"; }
-        return "i64";
-    }
-    return "_";
 }
 
 // W0305: a by-value, non-copy parameter the function only reads and lets
@@ -5216,7 +5186,7 @@ fn pl_bind_pattern(c: i64, p: i64, pat: i64) -> i64 {
         return 0;
     }
     if k == P_STRUCT {
-        let decl = struct_def(c, na(c, pat));
+        let decl = pattern_struct_def(c, pat);
         if decl < 0 {
             return 0;
         }

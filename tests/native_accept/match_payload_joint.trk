@@ -1,5 +1,4 @@
-// Payload patterns that cover their variant together. Check only: ngen tests a
-// variant's tag but not its payload patterns, so the second arm never runs.
+// Payload patterns that cover their variant together.
 union Wrap { Flip(bool), Empty }
 
 fn code(w: &Wrap) -> i64 {

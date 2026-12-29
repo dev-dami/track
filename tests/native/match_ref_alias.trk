@@ -1,0 +1,10 @@
+struct P { x: i64 }
+type R = &P;
+fn main() -> void {
+    let a = P { x: 1 };
+    let r: R = &a;
+    match r {
+        R { x: 2 } => print(1),
+        _ => print(0)
+    }
+}

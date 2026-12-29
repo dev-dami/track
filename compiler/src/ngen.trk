@@ -6703,7 +6703,7 @@ fn ng_bind_pattern(c: i64, p: i64, k: i64) -> i64 {
         return 0;
     }
     if pk == P_STRUCT {
-        let decl = struct_def(c, na(c, p));
+        let decl = pattern_struct_def(c, p);
         if decl < 0 {
             return 0;
         }
@@ -6723,6 +6723,75 @@ fn ng_bind_pattern(c: i64, p: i64, k: i64) -> i64 {
 fn ng_trivial_pattern(c: i64, p: i64) -> bool {
     let pk = nk(c, p);
     return pk == P_IDENT || pk == P_WILD;
+}
+
+// Whether a payload sub-pattern `p` needs a test and may have one: it can
+// fail, and what the test reads through is proven to be of the type `p`
+// names. An integer or bool literal only compares the payload word.
+fn ng_testable(c: i64, p: i64) -> bool {
+    return ng_refutable(c, p) && ng_reads_proven(c, p);
+}
+
+// Whether testing pattern `p` can fail: a literal or a variant, on its own
+// or somewhere inside a tuple or struct pattern.
+fn ng_refutable(c: i64, p: i64) -> bool {
+    let pk = nk(c, p);
+    if pk == P_LIT || pk == P_VARIANT {
+        return true;
+    }
+    if pk == P_TUPLE {
+        let pats = na(c, p);
+        let mut i: i64 = 0;
+        while i < list_len(c, pats) {
+            if ng_refutable(c, list_at(c, pats, i)) {
+                return true;
+            }
+            i = i + 1;
+        }
+    }
+    if pk == P_STRUCT {
+        let fields = nb(c, p);
+        let mut i: i64 = 0;
+        while i < list_len(c, fields) {
+            if ng_refutable(c, list_at(c, fields, i + 1)) {
+                return true;
+            }
+            i = i + 2;
+        }
+    }
+    return false;
+}
+
+// Whether testing `p` reads memory only through proven patterns.
+fn ng_reads_proven(c: i64, p: i64) -> bool {
+    let pk = nk(c, p);
+    if pk == P_LIT {
+        return nk(c, na(c, p)) != K_STR || pattern_proven(c, p);
+    }
+    if ng_trivial_pattern(c, p) {
+        return true;
+    }
+    if !pattern_proven(c, p) {
+        return false;
+    }
+    let mut subs = na(c, p);
+    let mut i: i64 = 0;
+    let mut step: i64 = 1;
+    if pk == P_VARIANT {
+        return true; // its own sub-patterns are asked one by one
+    }
+    if pk == P_STRUCT {
+        subs = nb(c, p);
+        i = 1;
+        step = 2;
+    }
+    while i < list_len(c, subs) {
+        if !ng_reads_proven(c, list_at(c, subs, i)) {
+            return false;
+        }
+        i = i + step;
+    }
+    return true;
 }
 
 // rax == imm, else jump to a failure (rel32 position pushed on `fails`).
@@ -6766,10 +6835,24 @@ fn ng_pattern_test(c: i64, p: i64, k: i64, fails: i64) -> i64 {
             disc = variant_disc(c, vname);
         }
         ng_load(c, k);
-        if is_payload_union(c, na(c, p)) {
+        let payload = is_payload_union(c, na(c, p));
+        if payload {
             x_load_at(b, 0);
         }
-        return ng_expect_imm(c, disc, fails);
+        ng_expect_imm(c, disc, fails);
+        if payload && pattern_proven(c, p) {
+            // only the right tag says what the payload words hold
+            let subs = nc(c, p);
+            let mut i: i64 = 0;
+            while i < list_len(c, subs) {
+                let sub = list_at(c, subs, i);
+                if ng_testable(c, sub) {
+                    ng_pattern_test(c, sub, ng_elem(c, k, i + 1), fails);
+                }
+                i = i + 1;
+            }
+        }
+        return 0;
     }
     if pk == P_TUPLE {
         let pats = na(c, p);
@@ -6784,13 +6867,13 @@ fn ng_pattern_test(c: i64, p: i64, k: i64, fails: i64) -> i64 {
         return 0;
     }
     if pk == P_STRUCT {
-        let decl = struct_def(c, na(c, p));
+        let decl = pattern_struct_def(c, p);
         if decl < 0 {
             return 0;
         }
         ng_load(c, k);
         x_load_at(b, 0);
-        ng_expect_imm(c, struct_tag(c, na(c, p)), fails);
+        ng_expect_imm(c, struct_tag(c, na(c, decl)), fails);
         let fields = nb(c, p);
         let mut i: i64 = 0;
         while i < list_len(c, fields) {
