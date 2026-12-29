@@ -145,7 +145,11 @@ match response {
 
 ## Rules
 
-- **Exhaustive**: Compiler errors if cases are missing
+- **Exhaustive**: Compiler errors if a value can reach no unguarded arm: an
+  enum or union needs every declared variant with its payloads covered, a bool
+  both `true` and `false`, and integers and strings a `_` or binding arm. A
+  struct or tuple pattern whose parts all bind or ignore covers its type
+- **Complete literals**: A struct literal must name every declared field exactly once
 - **No fallthrough**: Each arm is independent
 - **No hidden control flow**: Compiles to jump table or branches
 - **Linear safety**: Matched union and tuple values are safely bound or moved

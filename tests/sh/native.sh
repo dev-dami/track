@@ -51,6 +51,15 @@ t_native_build_rejects_what_check_rejects() {
     [ "$n" -ge 12 ] || fail "only $n inputs"
 }
 
+# Exhaustive matches that cannot run as written are checked only.
+t_native_check_accepts_exhaustive_matches() {
+    local p
+    for p in $(trk_files "$ROOT/tests/native_accept"); do
+        in_repo "$TRACKC" check "$p"
+        rc_ok "$p: check rejected it"
+    done
+}
+
 # Tuples stored in a struct, array, union or tuple, returned, or built in a
 # loop outlive the frame that made them.
 t_native_tuples_outlive_their_frame() {

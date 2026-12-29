@@ -1,0 +1,7 @@
+// A match with no arms covers no variant.
+enum Color { Red, Green }
+
+fn main() -> void {
+    let c = Color::Red;
+    match c {}
+}

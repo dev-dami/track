@@ -1,0 +1,214 @@
+// Every exhaustive match form `trackc check` accepts: all enum variants, all
+// union variants, both bools, a guard plus '_', a binding arm, a wildcard on a
+// scalar, a string or a tuple, a nested tuple pattern inside a variant, struct
+// patterns that bind every field, subjects typed through an alias or a
+// reference, a payload binding of unknown type, and tuple patterns that cover
+// their type together.
+enum Color { Red, Green, Blue }
+union Shape { Circle(i64), Square(i64), Dot }
+union Pair { Both((i64, i64)), None }
+struct Point { x: i64, y: i64 }
+struct Line { from: Point, to: i64 }
+union Wrap { One(Color), Empty }
+type Hue = Color;
+type Flag = bool;
+
+fn paint(c: Color) -> i64 {
+    let mut n: i64 = 0;
+    match c {
+        Color::Red => n = 10,
+        Color::Green => n = 20,
+        Color::Blue => n = 30,
+    }
+    return n;
+}
+
+fn area(s: Shape) -> i64 {
+    let mut a: i64 = 0;
+    match s {
+        Shape::Circle(r) => a = 3 * r * r,
+        Shape::Square(w) => a = w * w,
+        Shape::Dot => a = 1,
+    }
+    return a;
+}
+
+fn both(b: bool) -> i64 {
+    let mut n: i64 = 0;
+    match b {
+        true => n = 1,
+        false => n = 0,
+    }
+    return n;
+}
+
+fn small(n: i64) -> i64 {
+    let mut out: i64 = 0;
+    match n {
+        0 => out = 100,
+        1 => out = 101,
+        _ => out = 200,
+    }
+    return out;
+}
+
+fn word(s: Str) -> i64 {
+    let mut out: i64 = 0;
+    match s {
+        "a" => out = 1,
+        "bb" => out = 2,
+        _ => out = 3,
+    }
+    return out;
+}
+
+fn bind(n: i64) -> i64 {
+    let mut out: i64 = 0;
+    match n {
+        0 => out = 7,
+        k => out = k + 7,
+    }
+    return out;
+}
+
+fn tuple_of(t: (i64, i64)) -> i64 {
+    let mut out: i64 = 0;
+    match t {
+        (0, _) => out = 1,
+        (a, b) => out = a * 10 + b,
+    }
+    return out;
+}
+
+fn guarded(n: i64) -> i64 {
+    let mut out: i64 = 0;
+    match n {
+        k if k < 0 => out = -1,
+        k if k == 0 => out = 0,
+        _ => out = 1,
+    }
+    return out;
+}
+
+fn nested(p: Pair) -> i64 {
+    let mut out: i64 = 0;
+    match p {
+        Pair::Both((a, b)) => out = a * 100 + b,
+        Pair::None => out = -1,
+    }
+    return out;
+}
+
+fn point(p: Point) -> i64 {
+    let mut out: i64 = 0;
+    match p {
+        Point { x: 0, y: 0 } => out = 0,
+        Point { x, y } if x > 0 => out = x * 10 + y,
+        _ => out = -1,
+    }
+    return out;
+}
+
+fn as_expr(n: i64) -> i64 {
+    let v = match n { 1 => 100, 2 => 200, _ => 300 };
+    return v;
+}
+
+fn split(p: Point) -> i64 {
+    let mut out: i64 = 0;
+    match p {
+        Point { x: 0, y } => out = y,
+        Point { x, y } => out = x + y,
+    }
+    return out;
+}
+
+fn nested_struct(l: Line) -> i64 {
+    let mut out: i64 = 0;
+    match l {
+        Line { from: Point { x, y }, to } => out = x * 100 + y * 10 + to,
+    }
+    return out;
+}
+
+fn hue(c: Hue) -> i64 {
+    match c {
+        Color::Red => return 1,
+        Color::Green => return 2,
+        Color::Blue => return 3,
+    }
+}
+
+fn flag(f: Flag) -> i64 {
+    match f {
+        true => return 1,
+        false => return 0,
+    }
+}
+
+fn borrowed(b: &bool) -> i64 {
+    match b {
+        true => return 1,
+        false => return 0,
+    }
+}
+
+fn unwrap(w: Wrap) -> i64 {
+    match w {
+        Wrap::One(c) => match c {
+            Color::Red => return 1,
+            Color::Green => return 2,
+            Color::Blue => return 3,
+        },
+        Wrap::Empty => return 0,
+    }
+}
+
+fn truth(a: bool, b: bool) -> i64 {
+    let mut out: i64 = 0;
+    match (a, b) {
+        (true, true) => out = 3,
+        (true, false) => out = 2,
+        (false, _) => out = 1,
+    }
+    return out;
+}
+
+fn main() -> void {
+    print(split(Point { x: 0, y: 2 }));
+    print(split(Point { x: 3, y: 4 }));
+    print(nested_struct(Line { from: Point { x: 1, y: 2 }, to: 3 }));
+    print(hue(Color::Green));
+    print(flag(true));
+    let t = false;
+    print(borrowed(&t));
+    print(unwrap(Wrap::One(Color::Blue)));
+    print(unwrap(Wrap::Empty));
+    print(truth(true, false));
+    print(truth(false, true));
+    print(paint(Color::Red));
+    print(paint(Color::Blue));
+    print(area(Shape::Circle(2)));
+    print(area(Shape::Square(3)));
+    print(area(Shape::Dot));
+    print(both(true));
+    print(both(false));
+    print(small(0));
+    print(small(1));
+    print(small(7));
+    print(word("a"));
+    print(word("bb"));
+    print(word("zzz"));
+    print(bind(0));
+    print(bind(5));
+    print(tuple_of((0, 9)));
+    print(tuple_of((2, 3)));
+    print(guarded(-4));
+    print(guarded(0));
+    print(guarded(9));
+    print(nested(Pair::Both((1, 2))));
+    print(nested(Pair::None));
+    print(point(Point { x: 0, y: 0 }));
+    print(point(Point { x: 3, y: 4 }));
+    print(as_expr(2));
+}
