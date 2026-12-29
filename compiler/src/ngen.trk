@@ -100,7 +100,7 @@ const NG_PRELUDE = 72; // prelude node list of the function being generated (-1:
 const NG_MUT = 73;     // (let node, bound) pairs: the current function's ranged `let mut`s
 const NG_MUTDONE = 74; // NG_MUT holds the current function's pairs
 const NG_DISCARD = 75; // 1: the collection set being generated has no reader
-const NG_IBND = 76;    // slot -> slot of the array its value is under the length of
+const NG_IBND = 76;    // slot -> slot of the array whose length bounds its value
 const NG_SLOTS = 77;
 
 // Tags of the runtime and builtin names the backend lowers at the call
@@ -1979,6 +1979,7 @@ fn ng_inline_begin(c: i64, f: i64, args: i64) -> i64 {
     if e < 0 || ng(c, NG_INLDEPTH) >= 4 {
         return -1;
     }
+    // a body inlined for something else is not the flagged call
     ng_set(c, NG_DISCARD, 0);
     let params = nc(c, f);
     let count = list_len(c, args);
@@ -5255,13 +5256,13 @@ fn ng_call_tag(c: i64, n: i64) -> i64 {
     return ng_tag(c, last);
 }
 
-// Slot of the array whose length bounds `for` counter `var` all through the
-// body of `iter`'s loop, else -1: a range that starts at or above zero and
-// ends at array_len of a local or parameter `a` that no assignment in the
-// function touches. An array's length never changes, so the counter the
-// loop's own guard keeps under that length indexes it in range. Only when
-// the loop counter's name is assigned nowhere does the fact hold: the
-// binding is then written by the loop alone.
+// Slot of the array whose length bounds the `for` counter `name` through
+// the whole body of `iter`'s loop, else -1. The range must start at or above
+// zero (ng_range) and end at array_len of a local or parameter `a` that no
+// assignment in the function touches. An array's length never changes, so
+// the counter the loop's own guard keeps under that length indexes `a` in
+// range. The fact holds only while no assignment names the counter itself:
+// the binding is then written by the loop alone.
 fn ng_for_bounds(c: i64, iter: i64, name: i64) -> i64 {
     if nk(c, iter) != K_RANGE {
         return -1;
