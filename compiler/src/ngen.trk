@@ -105,7 +105,9 @@ const NG_SRMAP = 77;     // slot -> struct node of a scalarized struct whose fir
 const NG_SRCAND = 78;    // `let` nodes of the current function to scalarize (-1: not scanned)
 const NG_ARGREGS = 79; // 1 in the final pass when no slot uses an argument register
 const NG_ARGOP = 80;   // stack of (kind, value) pairs for nested direct calls
-const NG_SLOTS = 81;
+const NG_TOPNAMES = 81; // names of the top-level `let`s
+const NG_TOPSLOTS = 82; // (name, slot) of those the current `main` has bound
+const NG_SLOTS = 83;
 const NG_SR_TARGET = 1000000; // a ret-slot target `-NG_SR_TARGET - slot` is a scalarized struct
 
 // Tags of the runtime and builtin names the backend lowers at the call
@@ -2925,6 +2927,43 @@ fn ng_assigns(c: i64, l: i64, out: i64) -> i64 {
     return 0;
 }
 
+// Some name of `assigned` is a top-level variable's and here names another
+// local: a body assigning it before its own `let` would write that local.
+fn ng_shadows_top(c: i64, params: i64, assigned: i64) -> bool {
+    let top = ng(c, NG_TOPNAMES);
+    if vlen(top) == 0 {
+        return false;
+    }
+    let slots = ng(c, NG_TOPSLOTS);
+    let mut i: i64 = 0;
+    while i < vlen(assigned) {
+        let name = vget(assigned, i);
+        let here = ni(c, name, NI_CVAR);
+        if here != -1 && ng_vhas(top, name) {
+            let mut own = true;
+            let mut s: i64 = 0;
+            while s < vlen(slots) {
+                if vget(slots, s) == name && vget(slots, s + 1) == here {
+                    own = false;
+                }
+                s = s + 2;
+            }
+            let mut p: i64 = 0;
+            while p < list_len(c, params) {
+                if list_at(c, params, p) == name {
+                    own = false;
+                }
+                p = p + 2;
+            }
+            if own {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
 // Inline the whole body of `f` at a call with `args`; false if not done.
 fn ng_inline_full(c: i64, f: i64, args: i64) -> bool {
     let names = ng_body_names(c, f);
@@ -2944,6 +2983,9 @@ fn ng_inline_full(c: i64, f: i64, args: i64) -> bool {
     }
     let assigned = vnew();
     ng_assigns(c, ne(c, f), assigned);
+    if ng_shadows_top(c, params, assigned) {
+        return false;
+    }
     if accmode {
         let mut q: i64 = 0;
         while q < count {
@@ -3233,7 +3275,7 @@ fn ng_mem_builtin(c: i64, name: i64, args: i64) -> bool {
     }
     // a value that assigns may change the address's locals: take the path
     // that computes the address first
-    if nargs >= 1 && !(nargs == 2 && ng_writes(c, list_at(c, args, 1))) && ng_pure_addr(c, list_at(c, args, 0)) {
+    if nargs >= 1 && !(nargs == 2 && ng_may_write(c, list_at(c, args, 1))) && ng_pure_addr(c, list_at(c, args, 0)) {
         if nargs == 1 && tag == NGT_LOAD64 {
             ng_amode_op(c, 0, 139, 0);
             return true;
@@ -4502,12 +4544,23 @@ fn ng_clobbers(c: i64, x: i64, y: i64) -> bool {
         return false;
     }
     if k == K_FIELD {
-        return ng_writes(c, y);
+        return ng_may_write(c, y);
     }
     // Parameters are immutable (slots 0..NG_NPARAM-1). An owned heap local
     // is not copied either: the assignment frees its cell, so it is read late.
     let slot = ni(c, na(c, x), NI_CVAR);
-    return slot >= ng(c, NG_NPARAM) && ng_writes(c, y) && ng_auto_entry(c, slot) < 0;
+    return slot >= ng(c, NG_NPARAM) && ng_may_write(c, y) && ng_auto_entry(c, slot) < 0;
+}
+
+// Evaluating `n` may write a local of the function being generated. Where
+// top-level statements run (`main`'s prelude), an inlined callee may also
+// assign a top-level variable, so anything but arithmetic on operands counts.
+fn ng_may_write(c: i64, n: i64) -> bool {
+    let prelude = ng(c, NG_PRELUDE);
+    if prelude >= 0 && vlen(prelude) > 0 {
+        return !ng_arith(c, n, 8);
+    }
+    return ng_writes(c, n);
 }
 
 // Expression `n` holds an assignment. Every
@@ -4575,14 +4628,14 @@ fn ng_writes_list(c: i64, l: i64, from: i64, step: i64) -> bool {
     return false;
 }
 
-// The last argument holding an assignment (0 if none): only a local passed
+// The last argument that may write a local (0 if none): only a local passed
 // before it can be written. Most arguments are leaves.
 fn ng_last_writer(c: i64, args: i64) -> i64 {
     let mut j = list_len(c, args) - 1;
     while j > 0 {
         let a = list_at(c, args, j);
         let k = nk(c, a);
-        if k != K_VAR && k != K_INT && ng_writes(c, a) {
+        if k != K_VAR && k != K_INT && ng_may_write(c, a) {
             return j;
         }
         j = j - 1;
@@ -7197,7 +7250,7 @@ fn ng_gen(c: i64, n: i64) -> i64 {
     }
     if k == K_SINIT { return ng_struct_init(c, n); }
     if k == K_RANGE {
-        if !ng_arith(c, na(c, n), 4) && !ng_arith(c, nb(c, n), 4) {
+        if !ng_arith(c, na(c, n), 4) || !ng_arith(c, nb(c, n), 4) {
             // either side may call or assign: start first
             ng_gen(c, na(c, n));
             x_push_rax(b);
@@ -7414,6 +7467,7 @@ fn ng_function_pass(c: i64, f: i64, prelude: i64) -> i64 {
     ng_set(c, NG_CURFN, f);
     ng_set(c, NG_NOSTACK, ng(c, NG_BARS));
     vtrunc(ng(c, NG_SRMAP), 0);
+    vtrunc(ng(c, NG_TOPSLOTS), 0);
     vtrunc(ng(c, NG_AUTO), 0);
     vtrunc(ng(c, NG_AUTOBASE), 0);
     vtrunc(ng(c, NG_TEMPS), 0);
@@ -7446,7 +7500,12 @@ fn ng_function_pass(c: i64, f: i64, prelude: i64) -> i64 {
         if prelude >= 0 {
             let mut p: i64 = 0;
             while p < vlen(prelude) {
-                ng_stmt(c, vget(prelude, p));
+                let st = vget(prelude, p);
+                ng_stmt(c, st);
+                if nk(c, st) == K_LET {
+                    vpush(ng(c, NG_TOPSLOTS), na(c, st));
+                    vpush(ng(c, NG_TOPSLOTS), ni(c, na(c, st), NI_CVAR));
+                }
                 p = p + 1;
             }
             // a prelude `let mut` ran ng_ml_run before the later bindings
@@ -7828,6 +7887,8 @@ fn generate_native_for(c: i64, target: i64) -> i64 {
     ng_set(c, NG_FWD, vnew());
     ng_set(c, NG_FREEV, vnew());
     ng_set(c, NG_BINDSTK, vnew());
+    ng_set(c, NG_TOPNAMES, vnew());
+    ng_set(c, NG_TOPSLOTS, vnew());
     ng_set(c, NG_NAMESV, vnew());
     ng_set(c, NG_EXITS, vnew());
     ng_set(c, NG_NONE, vnew());
@@ -7881,6 +7942,13 @@ fn generate_native_for(c: i64, target: i64) -> i64 {
             main_fn = n;
         }
         i = i + 1;
+    }
+    let mut t: i64 = 0;
+    while t < vlen(prelude) {
+        if nk(c, vget(prelude, t)) == K_LET {
+            vpush(ng(c, NG_TOPNAMES), na(c, vget(prelude, t)));
+        }
+        t = t + 1;
     }
     // No `main`: an empty one runs the top-level statements, as in the C
     // backend. Registered first so calls to it (rt_start) resolve.
