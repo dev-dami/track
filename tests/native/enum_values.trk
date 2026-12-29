@@ -1,0 +1,55 @@
+// Enum discriminants. An explicit value sets the variant's value; every later
+// variant without one is the previous variant's value + 1. That rule is
+// arithmetic on i64, so it crosses zero and applies to negative values exactly
+// as it does to positive ones.
+//
+// The golden tests/cases/native_runs/enum_values.out is written by hand from
+// this rule and the arithmetic in the comments below, not recorded: the
+// reference compiler (stage3 of f7eae8c) treats a negative discriminant as
+// "not a variant" and lowers it to 0, so its output for this program is wrong.
+enum Signed : i64 { A = -3, B, C, D }        // -3, -2, -1, 0
+enum Wrapped { X = 2, Y = -1, Z }            // 2, -1, 0
+enum Straddle { NEG = -1, ZERO, POS = 1 }    // -1, 0 (ZERO = NEG + 1), 1
+
+// Constant expressions fold the same way in a discriminant: unary minus binds
+// tighter than `^`, so -8 ^ 5 is (-8) ^ 5 = 0x...F8 ^ 5 = 0x...FD = -3.
+enum Edge : i64 {
+    LOW = -9223372036854775807 - 1,          // i64 min, without overflowing a literal
+    XOR = -8 ^ 5,                            // -3
+    HEXNEG = -0x10,                          // -16
+    HEXPOS = 0x10,                           // 16
+    HIGH = 0x7fffffffffffffff,               // i64 max
+}
+
+fn pick(s: &Straddle) -> i64 {
+    let mut r: i64 = 0;
+    match s {
+        Straddle::NEG => r = 11,
+        Straddle::ZERO => r = 22,
+        Straddle::POS => r = 33,
+    }
+    return r;
+}
+
+fn main() -> i64 {
+    print(Signed::A); print(Signed::B); print(Signed::C); print(Signed::D);
+    print(Wrapped::X); print(Wrapped::Y); print(Wrapped::Z);
+    print(Edge::LOW); print(Edge::XOR);
+    print(Edge::HEXNEG); print(Edge::HEXPOS); print(Edge::HIGH);
+    print(Straddle::NEG); print(Straddle::ZERO); print(Straddle::POS);
+    // A match on negative-valued variants compares the value, not "any
+    // variant": each arm here has a distinct value.
+    print(pick(Straddle::NEG)); print(pick(Straddle::ZERO)); print(pick(Straddle::POS));
+    print(Signed::A < Signed::D);            // -3 < 0
+    print(Signed::D > Signed::C);            // 0 > -1
+    print(Signed::B == Signed::B);           // -2 == -2
+    print(Edge::LOW < Edge::HIGH);
+    print(Edge::HEXNEG < Edge::XOR);         // -16 < -3
+    print(Edge::HIGH == 9223372036854775807);
+    print(Signed::D - Signed::A);            // 0 - (-3) = 3
+    let mut s: Signed = Signed::A;
+    print(s + 10);                           // -3 + 10 = 7
+    s = Signed::D;
+    print(s);                                // 0
+    return 0;
+}

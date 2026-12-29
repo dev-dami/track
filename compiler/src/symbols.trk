@@ -26,7 +26,7 @@ fn const_eval(c: i64, n: i64) -> (i64, i64) {
             return (1, ni(c, name, NI_CONSTVAL));
         }
         let disc = variant_disc(c, name);
-        if disc >= 0 && !is_payload_variant(c, name) {
+        if is_variant(c, name) && !is_payload_variant(c, name) {
             return (1, disc);
         }
         return (0, 0);
@@ -192,13 +192,72 @@ fn collect_symbols_from(c: i64, from: i64) -> i64 {
     }
     // Constants are evaluated after every declaration is known, so a
     // constant may refer to one declared later.
-    let mut j: i64 = 0;
+    let mut j: i64 = from;
     while j < vlen(items) {
         let n = vget(items, j);
+        if nk(c, n) == K_FN && list_len(c, nb(c, n)) > 0 {
+            isolate_type_params(c, n);
+        }
         if nk(c, n) == K_CONST && ni(c, na(c, n), NI_CONST) == n {
             eval_const_item(c, n);
         }
         j = j + 1;
+    }
+    return 0;
+}
+
+// Type names are interned globally. A declaration that shadows an alias gets
+// an id of its own, `name#node`, written into every type position of nodes
+// `first`..`last` (the parser appends a construct's nodes contiguously), so
+// the checker, life analysis and ngen all see the same scope. No source name
+// contains `#`; messages cut it off (`source_name`).
+fn scope_type(c: i64, name: i64, decl: i64, first: i64, last: i64) -> i64 {
+    let fresh = intern(c, text_cat3(name_text(c, name), "#", text_of_int(decl)));
+    let mut i = first;
+    while i <= last {
+        let k = nk(c, i);
+        if (k == T_CUSTOM || k == K_SINIT || k == P_STRUCT || k == P_VARIANT || k == K_TYPEDEF || k == K_STRUCT) && na(c, i) == name {
+            node_set_a(c, i, fresh);
+        }
+        i = i + 1;
+    }
+    return fresh;
+}
+
+// `name` without the suffix scope_type gives a shadowing type name.
+fn source_name(c: i64, name: i64) -> i64 {
+    let text = name_text(c, name);
+    let bytes = text_bytes(text);
+    let mut i: i64 = 0;
+    while i < vlen(bytes) {
+        if vget(bytes, i) == 35 {
+            return str_substr(text, 0, i);
+        }
+        i = i + 1;
+    }
+    return text;
+}
+
+// A type parameter of `f` shadows a type alias of the same name.
+fn isolate_type_params(c: i64, f: i64) -> i64 {
+    let generics = nb(c, f);
+    let mut i: i64 = 0;
+    while i < list_len(c, generics) {
+        let name = list_at(c, generics, i);
+        if ni(c, name, NI_TYPEKIND) == 4 {
+            // f's nodes follow those of the item parsed before it
+            let items = cx(c, CX_ITEMS);
+            let mut first: i64 = 0;
+            let mut j: i64 = 0;
+            while j < vlen(items) {
+                if vget(items, j) < f && vget(items, j) >= first {
+                    first = vget(items, j) + 1;
+                }
+                j = j + 1;
+            }
+            vset(cx(c, CX_LISTS), generics + 1 + i, scope_type(c, name, f, first, f));
+        }
+        i = i + 1;
     }
     return 0;
 }
@@ -303,7 +362,14 @@ fn ng_layout_const(n: i64) -> bool {
         || text_eq(n, "RS_LIMIT") || text_eq(n, "RS_HEAP_END") || text_eq(n, "RS_FREE");
 }
 
-// Discriminant of `Type::Variant`, or -1 when it is not a known variant.
+// True when `name` is a `Type::Variant` name. A discriminant may be negative,
+// so "is a variant" must never be spelled `variant_disc(...) >= 0`.
+fn is_variant(c: i64, name: i64) -> bool {
+    return ni(c, name, NI_OWNER) >= 0;
+}
+
+// Discriminant of `Type::Variant`, or -1 when it is not a known variant (call
+// `is_variant` first: -1 is also a legal discriminant).
 fn variant_disc(c: i64, name: i64) -> i64 {
     if ni(c, name, NI_OWNER) < 0 {
         return -1;
@@ -367,11 +433,75 @@ fn last_segment(c: i64, name: i64) -> i64 {
 
 // Runtime tag in word 0 of a struct value (same hash as the Rust compiler).
 fn struct_tag(c: i64, name: i64) -> i64 {
-    return text_hash(name_text(c, name));
+    return text_hash(name_text(c, type_canon(c, name)));
 }
 
 // The K_STRUCT node declaring `name`, or -1.
 fn struct_def(c: i64, name: i64) -> i64 {
+    let s = type_canon(c, name);
+    if ni(c, s, NI_TYPEKIND) != 3 {
+        return -1;
+    }
+    return ni(c, s, NI_TYPENODE);
+}
+
+// The type name `name` stands for, through `type A = B;` aliases.
+fn type_canon(c: i64, name: i64) -> i64 {
+    let mut s = name;
+    let mut depth: i64 = 0;
+    while depth < 16 && ni(c, s, NI_TYPEKIND) == 4 {
+        let t = ni(c, s, NI_TYPENODE);
+        if nk(c, t) != T_CUSTOM {
+            return s;
+        }
+        s = na(c, t);
+        depth = depth + 1;
+    }
+    return s;
+}
+
+// `t` with references and type aliases removed, or -1 for an alias cycle.
+fn ty_unwrap(c: i64, t: i64) -> i64 {
+    let mut u = t;
+    let mut depth: i64 = 0;
+    while u >= 0 && depth < 32 {
+        if nk(c, u) == T_REF {
+            u = na(c, u);
+        } else if nk(c, u) == T_CUSTOM && ni(c, na(c, u), NI_TYPEKIND) == 4 {
+            u = ni(c, na(c, u), NI_TYPENODE);
+        } else {
+            return u;
+        }
+        depth = depth + 1;
+    }
+    return -1;
+}
+
+// The type name a pattern written with `name` tests for. References are
+// transparent to patterns, so an alias of `&P` names P here (not in
+// type_canon: a value of that alias is a borrow, not a P).
+fn pattern_canon(c: i64, name: i64) -> i64 {
+    if ni(c, name, NI_TYPEKIND) == 4 {
+        let t = ty_unwrap(c, ni(c, name, NI_TYPENODE));
+        if t >= 0 && nk(c, t) == T_CUSTOM {
+            return na(c, t);
+        }
+    }
+    return name;
+}
+
+// Operand e of a pattern node is 1 when the checker proved that every value
+// reaching it has the type the pattern names (`mark_proven`). Only then may
+// ngen emit reads the pattern's own name does not already ask for.
+fn pattern_proven(c: i64, p: i64) -> bool { return ne(c, p) == 1; }
+
+// The K_STRUCT node struct pattern `p` reads its fields by, or -1 (it then
+// tests and binds nothing). An alias is followed only on a proven subject.
+fn pattern_struct_def(c: i64, p: i64) -> i64 {
+    let mut name = na(c, p);
+    if pattern_proven(c, p) {
+        name = pattern_canon(c, name);
+    }
     if ni(c, name, NI_TYPEKIND) != 3 {
         return -1;
     }

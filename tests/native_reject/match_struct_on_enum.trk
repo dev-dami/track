@@ -1,0 +1,5 @@
+// A plain enum value is an integer, not a struct.
+struct P { x: i64 }
+enum C { Red, Blue }
+fn f(c: C) -> i64 { match c { P { x: 1 } => return 1, _ => return 0 } }
+fn main() -> void { print(f(C::Red)); }

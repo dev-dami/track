@@ -1,0 +1,11 @@
+// A pattern of another struct can never match.
+struct P { x: i64 }
+struct R { x: i64 }
+type A = P;
+fn f(r: &R) -> i64 {
+    match r {
+        A { x } => return x,
+        _ => return 0
+    }
+}
+fn main() -> void { print(f(&R { x: 1 })); }

@@ -314,7 +314,7 @@ fn walk_block(c: i64, s: i64, body: i64) -> i64 {
 // Bind a pattern's names as `bind_pattern` does, all sharing origin `o`.
 fn bind_origin(c: i64, p: i64, ty: i64, mutable: i64, o: i64) -> i64 {
     let first = var_count(c);
-    bind_pattern(c, p, ty, mutable);
+    bind_pattern(c, p, ty, -1, mutable, false);
     let mut slot = first;
     while slot < var_count(c) {
         if life_tracked(c, vf(c, slot, V_TYPE)) {
@@ -1231,6 +1231,11 @@ fn life_component(c: i64, g: i64, from: i64, to: i64) -> i64 {
 // Summaries for every function of the checked program: records in load
 // order, analysed callees first.
 fn life_program(c: i64) -> i64 {
+    life_tables(c);
+    return life_items(c, 0);
+}
+
+fn life_tables(c: i64) -> i64 {
     let nn = name_count(c);
     let table = vnew_cap(7);
     let recs = vnew_cap(4096);
@@ -1243,11 +1248,30 @@ fn life_program(c: i64) -> i64 {
     vpush(table, 0);
     life_errors_init(table);
     ck_set(c, CK_LIFE, table);
-    rt_summaries(c);
+    return rt_summaries(c);
+}
+
+fn life_grow(v: i64, n: i64, x: i64) -> i64 {
+    while vlen(v) < n {
+        vpush(v, x);
+    }
+    return 0;
+}
+
+// Summaries for the functions of the items from index `from` on; the
+// earlier ones keep theirs (lsp.trk).
+fn life_items(c: i64, from: i64) -> i64 {
+    let table = ck(c, CK_LIFE);
+    let recs = vget(table, LT_RECS);
+    let nn = name_count(c);
+    life_grow(vget(table, LT_BYNAME), nn, -1);
+    life_grow(vget(table, LT_RTBYNAME), nn, -1);
+    life_grow(vget(table, LT_CALLEE), nn, C_UNSET);
+    let done = vlen(recs);
     let byname = vget(table, LT_BYNAME);
     let items = cx(c, CX_ITEMS);
     let fns = vnew_cap(1024);
-    let mut i: i64 = 0;
+    let mut i: i64 = from;
     while i < vlen(items) {
         let n = vget(items, i);
         if nk(c, n) == K_FN {
@@ -1261,8 +1285,12 @@ fn life_program(c: i64) -> i64 {
     }
     // The call graph, indexed by record offset.
     let nr = vlen(recs);
-    vset(table, LT_READ, vfill(vnew_cap(nr + 1), nr, 0));
-    vset(table, LT_TWICE, vfill(vnew_cap(nr + 1), nr, 0));
+    if done == 0 {
+        vset(table, LT_READ, vfill(vnew_cap(nr + 1), nr, 0));
+        vset(table, LT_TWICE, vfill(vnew_cap(nr + 1), nr, 0));
+    }
+    life_grow(vget(table, LT_READ), nr, 0);
+    life_grow(vget(table, LT_TWICE), nr, 0);
     let adj = vfill(vnew_cap(nr + 1), nr, 0);
     i = 0;
     while i < vlen(fns) {
@@ -1280,6 +1308,12 @@ fn life_program(c: i64) -> i64 {
     vpush(g, vnew_cap(64));
     vpush(g, 0);
     vpush(g, vnew_cap(vlen(fns) * 2 + 1));
+    // earlier records are finished: visited, and on no stack
+    i = 0;
+    while i < done {
+        vset(vget(g, TG_INDEX), i, 0);
+        i = i + 1;
+    }
     i = 0;
     while i < vlen(fns) {
         let at = vget(fns, i);
@@ -2959,7 +2993,7 @@ fn wk(c: i64, w: i64, n: i64, used: bool) -> i64 {
         let mut i: i64 = 0;
         while i < list_len(c, arms) {
             let count = var_count(c);
-            bind_pattern(c, list_at(c, arms, i), tt, 0);
+            bind_pattern(c, list_at(c, arms, i), tt, -1, 0, false);
             wsync(c, w);
             wk(c, w, list_at(c, arms, i + 1), true);
             wk(c, w, list_at(c, arms, i + 2), used);
@@ -3009,40 +3043,10 @@ fn wk(c: i64, w: i64, n: i64, used: bool) -> i64 {
         if ty < 0 {
             ty = ck(c, CK_TY_UNK);
         }
-        bind_pattern(c, na(c, n), ty, nb(c, n));
+        bind_pattern(c, na(c, n), ty, -1, nb(c, n), false);
         return wsync(c, w);
     }
     return 0;
-}
-
-fn type_text(c: i64, t: i64) -> i64 {
-    let k = nk(c, t);
-    if k == T_CUSTOM {
-        return name_text(c, na(c, t));
-    }
-    if k == T_REF {
-        return text_cat("&", type_text(c, na(c, t)));
-    }
-    if k == T_SLICE {
-        return text_cat("[]", type_text(c, na(c, t)));
-    }
-    if k == T_ARRAY {
-        return text_cat3(text_cat("[", type_text(c, na(c, t))), "; ", text_cat(text_of_int(nb(c, t)), "]"));
-    }
-    if k == T_PTR {
-        return text_cat3("ptr<", type_text(c, na(c, t)), ">");
-    }
-    if k == T_PRIM {
-        let p = na(c, t);
-        if p == PRIM_U8 { return "u8"; }
-        if p == PRIM_I8 { return "i8"; }
-        if p == PRIM_I32 { return "i32"; }
-        if p == PRIM_U32 { return "u32"; }
-        if p == PRIM_U64 { return "u64"; }
-        if p == PRIM_BOOL { return "bool"; }
-        return "i64";
-    }
-    return "_";
 }
 
 // W0305: a by-value, non-copy parameter the function only reads and lets
@@ -3088,11 +3092,16 @@ fn warn_function(c: i64, w: i64, f: i64) -> i64 {
 
 // Lifecycle warnings for every program function (after `life_program`).
 fn life_warnings(c: i64) -> i64 {
+    return life_warnings_from(c, 0);
+}
+
+// The same for the records from offset `first` on.
+fn life_warnings_from(c: i64, first: i64) -> i64 {
     let recs = life_records(c);
     let w = vfill(vnew_cap(WS_WIDTH), WS_WIDTH, 0);
     vset(w, WS_ROWS, vnew_cap(256));
     vset(w, WS_PURE, vfill(vnew_cap(vlen(recs) + 1), vlen(recs), 0));
-    let mut at: i64 = 0;
+    let mut at: i64 = first;
     while at < vlen(recs) {
         warn_function(c, w, vget(recs, at + LR_FN));
         warn_consume_only_reads(c, at);
@@ -3650,7 +3659,7 @@ fn pl_site_kind(c: i64, n: i64) -> i64 {
         return 0;
     }
     let name = na(c, n);
-    if is_qualified(c, name) && variant_disc(c, name) >= 0 {
+    if is_qualified(c, name) && is_variant(c, name) {
         if is_payload_variant(c, name) {
             return 4;
         }
@@ -3850,7 +3859,7 @@ fn pl_place_text(place: i64) -> i64 {
 // it (`die`, so the caller ends it). Unknown callees never qualify.
 fn pl_arg_ok(c: i64, n: i64, i: i64, is_addr: bool, read_only: bool) -> bool {
     let name = na(c, n);
-    if is_qualified(c, name) && variant_disc(c, name) >= 0 {
+    if is_qualified(c, name) && is_variant(c, name) {
         return false;
     }
     let callee = life_callee(c, name);
@@ -4115,7 +4124,7 @@ fn hd_call_kind(c: i64, v: i64) -> i64 {
         return 0;
     }
     let name = na(c, v);
-    if is_qualified(c, name) && variant_disc(c, name) >= 0 {
+    if is_qualified(c, name) && is_variant(c, name) {
         return 0;
     }
     let table = ck(c, CK_LIFE);
@@ -4150,7 +4159,7 @@ fn hd_call_kind(c: i64, v: i64) -> i64 {
 // summary `pl_arg_ok` accepts.
 fn hd_arg_ok(c: i64, n: i64, i: i64, is_addr: bool) -> bool {
     let name = na(c, n);
-    if is_qualified(c, name) && variant_disc(c, name) >= 0 {
+    if is_qualified(c, name) && is_variant(c, name) {
         return false;
     }
     let callee = life_callee(c, name);
@@ -4486,7 +4495,7 @@ fn sf_moved(c: i64, v: i64) -> bool {
 fn sf_init_mask(c: i64, v: i64) -> i64 {
     if v >= 0 && nk(c, v) == K_CALL {
         let name = na(c, v);
-        if is_qualified(c, name) && variant_disc(c, name) >= 0 {
+        if is_qualified(c, name) && is_variant(c, name) {
             return 0;
         }
         let f = callee_fn(c, name);
@@ -4528,7 +4537,7 @@ fn sf_read_bit(c: i64, n: i64, name: i64, decl: i64) -> i64 {
 // `i`: a program function that lends that parameter's Str fields.
 fn sf_param_ok(c: i64, n: i64, i: i64) -> bool {
     let name = na(c, n);
-    if is_qualified(c, name) && variant_disc(c, name) >= 0 {
+    if is_qualified(c, name) && is_variant(c, name) {
         return false;
     }
     let f = callee_fn(c, name);
@@ -5525,7 +5534,7 @@ fn pl_bind_pattern(c: i64, p: i64, pat: i64) -> i64 {
         return 0;
     }
     if k == P_STRUCT {
-        let decl = struct_def(c, na(c, pat));
+        let decl = pattern_struct_def(c, pat);
         if decl < 0 {
             return 0;
         }

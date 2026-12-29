@@ -49,6 +49,15 @@ only. A checker crash becomes a diagnostic, never a dead server.
   import resolves, and the inode, size, mtime and ctime of every imported
   file; on any difference the zygote is replaced. The server keeps one
   zygote, for the last document checked. It exits when the server does.
+- **Reusing the imports' check.** A helper forked from the zygote runs
+  symbols, the checker and lifecycle inference over the imports once, then
+  checks only the buffer's items on top of that. It does so when the buffer
+  adds only functions and constants, all after its last file import, under
+  names the imports neither declare nor call (nor, for a function, within a
+  "did you mean" distance of a call they leave unresolved). Anything else,
+  and imports whose check fails or warns in the type checker (lifecycle
+  warnings are kept and replayed), takes the full check in the warm zygote.
+  Either way the diagnostics are those of `trackc check`.
 - **Cold check.** A markdown block, and any buffer the zygote cannot
   serve (an import that is missing, broken or raises warnings, an imported
   file that changes while it loads, a buffer of 16 MiB or more, a buffer
