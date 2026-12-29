@@ -10,8 +10,9 @@
 #   *.sh, *.md, LICENSE, .gitignore, .gitattributes  the tooling and the docs
 #   .github/workflows/*.yml, compiler/Track.toml     CI and the package manifest
 #   scripts/*.ps1, tests/windows/*.ps1               the Windows bootstrap
-#   editor/**                                        editors load Lua, Vim, JSON
-#   grammars/*.json, bootstrap/seed/*                syntax data, the native seed
+#   editor/**  with .lua .vim .json .md .png .svg    editors load Lua, Vim, JSON
+#   grammars/*.json                                  syntax data
+#   bootstrap/seed/{trackc,trackc.exe,README.md}     the native seed
 #   assets/*.svg, assets/*.png                       the logo
 #   *.out *.code *.place *.want *.life *.in *.tokens *.path *.txt *.tsv *.json
 #       under a tests/ directory                     golden output and test data
@@ -23,6 +24,9 @@ cd "$(dirname "$0")/.." || exit 1
 
 git rev-parse --git-dir >/dev/null 2>&1 || exit 0
 
+# `*` and `?` in a case pattern match `/` too, so a rule that does not pin the
+# extension (or the whole name) lets any file through at any depth. That is why
+# `editor/` and `bootstrap/seed/` below name what they allow instead of a `*`.
 allowed() {
     case "$1" in
         *.trk|*.sh|*.md) return 0 ;;
@@ -31,9 +35,14 @@ allowed() {
         .github/workflows/*.yml) return 0 ;;
         compiler/Track.toml) return 0 ;;
         scripts/*.ps1|tests/windows/*.ps1) return 0 ;;
-        editor/*) return 0 ;;
+        editor/*)
+            case "$1" in
+                *.lua|*.vim|*.json|*.md|*.png|*.svg) return 0 ;;
+            esac
+            return 1 ;;
         grammars/*.json) return 0 ;;
-        bootstrap/seed/*) return 0 ;;
+        bootstrap/seed/trackc|bootstrap/seed/trackc.exe) return 0 ;;
+        bootstrap/seed/README.md) return 0 ;;
         assets/*.svg|assets/*.png) return 0 ;;
         tests/*|*/tests/*)
             case "$1" in
