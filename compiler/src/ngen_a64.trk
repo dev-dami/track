@@ -1207,9 +1207,12 @@ fn a64_sys_stub(w: i64) -> i64 {
     ax_sys_case(w, done, 83, 34, 1);   // mkdir -> mkdirat
     ax_sys_case(w, done, 87, 35, 5);   // unlink -> unlinkat(.., 0)
     ax_sys_case(w, done, 91, 52, 0);   // fchmod
+    ax_sys_case(w, done, 110, 173, 0); // getppid
+    ax_sys_case(w, done, 157, 167, 0); // prctl
     ax_sys_case(w, done, 217, 61, 0);  // getdents64
     ax_sys_case(w, done, 228, 113, 0); // clock_gettime
     ax_sys_case(w, done, 231, 94, 0);  // exit_group
+    ax_sys_case(w, done, 271, 73, 0);  // ppoll
     ax_sys_case(w, done, 318, 278, 0); // getrandom
     a_movn(w, 1, 0, 37, 0);         // -ENOSYS
     let mut i: i64 = 0;

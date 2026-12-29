@@ -60,12 +60,12 @@ only. A checker crash becomes a diagnostic, never a dead server.
   cold fallback share one deadline. A check that runs out of time publishes
   one diagnostic, `trackc: check timed out after <secs>s`, and the server
   keeps answering.
-- **Processes.** Each timed job (a cold check, a warm check, the zygote)
-  has a supervisor with two children, the job and a sleeper that exits at
-  the deadline. Whichever exits first, the supervisor kills the other and
-  reaps both, so no timer outlives its job. If the server is killed
-  mid-check, the supervisor still ends the check at the deadline, and the
-  idle zygote exits when its command pipe closes.
+- **Processes.** The server waits with `ppoll` for the zygote's reply or
+  for a cold checker to exit. If the deadline expires, the server kills
+  and reaps its own child. Each forked helper closes the editor's input
+  and output and asks Linux to send it `SIGKILL` if its parent dies.
+  Killing the server also stops an idle or loading zygote, a warm check
+  running under it, and any cold check.
 - **Redirect failures.** A checker that cannot open its output files (the
   scratch directory was removed) does not run; the server publishes
   `trackc: cannot write to the scratch directory`.
@@ -101,7 +101,8 @@ Any LSP client: run the command `trackc` with the argument `lsp`, for
 tests/lsp/run.sh path/to/trackc
 ```
 
-replays the recorded sessions in `tests/lsp/cases/`.
+replays the recorded sessions in `tests/lsp/cases/`. With Python 3 it
+also checks signal handling while an import is blocked on a FIFO.
 `--update` re-records them.
 
 ## Syntax Highlighting

@@ -499,7 +499,7 @@ fn lsp_timeout() -> i64 {
 const LSP_MISS = 200;
 // Exit status of a checker that could not redirect its stdio.
 const LSP_NOIO = 201;
-// Status of a job its sleeper stopped at the deadline.
+// Status of a job stopped at the deadline.
 const LSP_TIMEOUT = 142;
 // Global positions reserved for the root buffer in the zygote, so that it
 // sorts before its imports, as in a cold load.
@@ -507,12 +507,22 @@ const LSP_ROOT_SPAN = 16777216;
 
 fn lsp_sys(nr: i64, a: i64, b: i64, c: i64) -> i64 { return syscall6(nr, a, b, c, 0, 0, 0); }
 fn lsp_close(fd: i64) -> i64 { return lsp_sys(3, fd, 0, 0); }
-fn lsp_kill(pid: i64) -> i64 { return lsp_sys(62, pid, 9, 0); }
 
-// fork with stdout flushed first, so no child repeats a pending reply.
+// Flush before forking. Every child dies with its parent, including a
+// checker whose zygote is killed. Check getppid after PR_SET_PDEATHSIG
+// in case the parent died before the child could arm the signal.
 fn lsp_fork() -> i64 {
     track_stdin_read(0);
-    return lsp_sys(57, 0, 0, 0);
+    let parent = lsp_sys(39, 0, 0, 0);
+    let pid = lsp_sys(57, 0, 0, 0);
+    if pid == 0 {
+        if lsp_sys(157, 1, 9, 0) != 0 || lsp_sys(110, 0, 0, 0) != parent {
+            return quit(127);
+        }
+        lsp_close(0);
+        lsp_close(1);
+    }
+    return pid;
 }
 
 // 0, or -1 when `fd` does not now refer to `path`.
@@ -563,63 +573,30 @@ fn lsp_status(word: i64) -> i64 {
     return 128 + (status & 127);
 }
 
-// Time limits. A job runs under a supervisor process with exactly two
-// children: a sleeper, which exits at `deadline` (a clock_ms time), and the
-// job. Whichever exits first, the supervisor kills the other and reaps
-// both, so no sleeper outlives its job and no PID is signalled once reaped.
-// A supervisor outlives a killed server, so an orphaned check still ends at
-// its deadline.
-
-// A sleeper; `a` and `b` are pipe ends it must not hold open, or -1.
-fn lsp_sleeper(deadline: i64, a: i64, b: i64) -> i64 {
-    let w = lsp_fork();
-    if w == 0 {
-        lsp_close(a);
-        lsp_close(b);
-        lsp_silence();
+// The server waits for a zygote reply or a cold checker's pipe to
+// close. ppoll bounds the wait even if loading blocks before the first
+// command. Only the server signals its own, still unreaped child. The
+// caller reaps it on timeout or error, and on EOF.
+fn lsp_await(pid: i64, fd: i64, deadline: i64) -> i64 {
+    let pollfd: i64 = alloc(8);
+    store64(pollfd, fd | (1 << 32)); // fd, POLLIN, zero revents
+    let ts: i64 = alloc(16);
+    let mut r: i64 = -4;
+    while r == -4 {
         let mut left = deadline - clock_ms();
         if left < 0 {
             left = 0;
         }
-        let ts: i64 = alloc(16);
         store64(ts, left / 1000);
         store64(ts + 8, (left % 1000) * 1000000);
-        lsp_sys(35, ts, ts, 0);
-        quit(0);
+        r = lsp_sys(271, pollfd, 1, ts);
     }
-    return w;
-}
-
-// The status of child `job`, or LSP_TIMEOUT when `sleeper` ran out first.
-// A sleeper that was killed instead (the job disarmed it) is only reaped.
-fn lsp_supervise(job: i64, sleeper: i64) -> i64 {
-    let at: i64 = alloc(8);
-    let mut guard = sleeper;
-    while job > 0 {
-        store64(at, 0);
-        let r = lsp_sys(61, -1, at, 0);
-        let status = lsp_status(load64(at));
-        if r == job {
-            if guard > 0 {
-                lsp_kill(guard);
-                lsp_wait(guard);
-            }
-            return status;
-        }
-        if r == guard {
-            guard = 0;
-            if status == 0 {
-                lsp_kill(job);
-                lsp_wait(job);
-                return LSP_TIMEOUT;
-            }
-        } else if r < 0 && r != -4 {
-            return 127;
-        }
+    if r > 0 {
+        return 0;
     }
-    if guard > 0 {
-        lsp_kill(guard);
-        lsp_wait(guard);
+    lsp_sys(62, pid, 9, 0);
+    if r == 0 {
+        return LSP_TIMEOUT;
     }
     return 127;
 }
@@ -644,16 +621,15 @@ fn lsp_zygote_close(s: i64) -> i64 {
     return 0;
 }
 
-// The zygote is idle or already gone here: closing its command pipe ends
-// it, and its supervisor exits once it is reaped. Returns that status.
+// The zygote is idle or already gone here. Closing its command pipe
+// ends an idle zygote.
 fn lsp_zygote_stop(s: i64) -> i64 {
-    let mut status: i64 = 0;
     if vget(s, LS_ZPID) != 0 {
         lsp_zygote_close(s);
-        status = lsp_wait(vget(s, LS_ZPID));
+        lsp_wait(vget(s, LS_ZPID));
         vset(s, LS_ZPID, 0);
     }
-    return status;
+    return 0;
 }
 
 // ------------------------------------------------------------- zygote
@@ -702,19 +678,20 @@ fn lsp_stamp_same(a: i64, b: i64) -> bool {
     return true;
 }
 
-// A grandchild of the zygote: add the buffer as the root file (id 0) to the
+// A child of the zygote: add the buffer as the root file (id 0) to the
 // loaded imports, put the items in the order a cold load gives them, and
 // check. Exits with LSP_MISS when the imports are no longer what was
 // loaded: z = [root imports, item count after each, (dir, module path,
 // file) of every import resolved, (file, stamp) of every file read].
 fn lsp_warm_check(c: i64, z: i64, tag: i64) -> i64 {
     let text = read_text(lsp_dir(tag, "/buffer.trk"));
-    if text_len(text) >= LSP_ROOT_SPAN - 1 {
+    let size = text_len(text);
+    if size >= LSP_ROOT_SPAN - 1 {
         return quit(LSP_MISS);
     }
     let path = read_text(lsp_dir(tag, "/path"));
     vset(cx(c, CX_SRCS), 0, text);
-    vset(cx(c, CX_BYTES), 0, text_len(text));
+    vset(cx(c, CX_BYTES), 0, size);
     let first = lex_file(c, 0);
     let root = parse_file(c, first);
     vtrunc(cx(c, CX_TOKS), first * TK_WIDTH);
@@ -779,11 +756,10 @@ fn lsp_warm_check(c: i64, z: i64, tag: i64) -> i64 {
 
 // The warm process: lex and parse the imports of the buffer once, then fork
 // one checker for every byte read from `cmd` and answer its status on
-// `reply`; each command is that check's deadline. `guard` is the sleeper
-// bounding the load, disarmed once it is done. Anything unusual (an import that fails to load or warns, a file
+// `reply`. Anything unusual (an import that fails to load or warns, a file
 // changed while loading, a root that does not parse) just ends it, and the
 // server checks cold.
-fn lsp_zygote(tag: i64, cmd: i64, reply: i64, guard: i64) -> i64 {
+fn lsp_zygote(tag: i64, cmd: i64, reply: i64) -> i64 {
     let path = read_text(lsp_dir(tag, "/path"));
     let probe = cx_new();
     lex_init(probe);
@@ -845,7 +821,6 @@ fn lsp_zygote(tag: i64, cmd: i64, reply: i64, guard: i64) -> i64 {
         vpush(files, stamp);
         i = i + 1;
     }
-    lsp_kill(guard);
     let z = vnew_cap(4);
     vpush(z, want);
     vpush(z, ends);
@@ -853,25 +828,24 @@ fn lsp_zygote(tag: i64, cmd: i64, reply: i64, guard: i64) -> i64 {
     vpush(z, files);
     let buf: i64 = alloc(8);
     while true {
-        let mut r = lsp_sys(0, cmd, buf, 8);
+        let mut r = lsp_sys(0, cmd, buf, 1);
         while r == -4 {
-            r = lsp_sys(0, cmd, buf, 8);
+            r = lsp_sys(0, cmd, buf, 1);
         }
-        if r != 8 {
+        if r != 1 {
             return quit(0); // the server is done with us
         }
-        let sleeper = lsp_sleeper(load64(buf), cmd, reply);
+        let pid = lsp_fork();
+        if pid == 0 {
+            lsp_close(cmd);
+            lsp_close(reply);
+            lsp_check_io(tag);
+            lsp_warm_check(c, z, tag);
+            return quit(0);
+        }
         let mut status: i64 = 127;
-        if sleeper > 0 {
-            let pid = lsp_fork();
-            if pid == 0 {
-                lsp_close(cmd);
-                lsp_close(reply);
-                lsp_check_io(tag);
-                lsp_warm_check(c, z, tag);
-                return quit(0);
-            }
-            status = lsp_supervise(pid, sleeper);
+        if pid > 0 {
+            status = lsp_wait(pid);
         }
         store8(buf, status);
         lsp_sys(1, reply, buf, 1);
@@ -879,7 +853,7 @@ fn lsp_zygote(tag: i64, cmd: i64, reply: i64, guard: i64) -> i64 {
     return 0;
 }
 
-fn lsp_zygote_start(s: i64, tag: i64, path: i64, deadline: i64) -> bool {
+fn lsp_zygote_start(s: i64, tag: i64, path: i64) -> bool {
     let fds: i64 = alloc(16);
     if lsp_sys(22, fds, 0, 0) != 0 {
         return false;
@@ -897,21 +871,10 @@ fn lsp_zygote_start(s: i64, tag: i64, path: i64, deadline: i64) -> bool {
     if pid == 0 {
         lsp_close(cmd_w);
         lsp_close(rep_r);
-        let mut sleeper: i64 = -1;
-        if lsp_silence() == 0 {
-            sleeper = lsp_sleeper(deadline, cmd_r, rep_w);
-        }
-        if sleeper < 0 {
+        if lsp_silence() != 0 {
             return quit(1) == 0;
         }
-        let job = lsp_fork();
-        if job == 0 {
-            lsp_zygote(tag, cmd_r, rep_w, sleeper);
-            return quit(1) == 0;
-        }
-        lsp_close(cmd_r);
-        lsp_close(rep_w);
-        return quit(lsp_supervise(job, sleeper)) == 0;
+        return lsp_zygote(tag, cmd_r, rep_w) == 0;
     }
     lsp_close(rep_w);
     if pid < 0 {
@@ -937,21 +900,27 @@ fn lsp_check_warm(s: i64, tag: i64, path: i64, deadline: i64) -> i64 {
         if vget(s, LS_ZPID) != 0 && !text_eq(vget(s, LS_ZPATH), path) {
             lsp_zygote_stop(s);
         }
-        if vget(s, LS_ZPID) == 0 && !lsp_zygote_start(s, tag, path, deadline) {
+        if vget(s, LS_ZPID) == 0 && !lsp_zygote_start(s, tag, path) {
             return -1;
         }
-        store64(buf, deadline);
-        let mut r = lsp_sys(1, vget(s, LS_ZCMD), buf, 8);
-        if r == 8 {
+        store8(buf, 1);
+        let mut r = lsp_sys(1, vget(s, LS_ZCMD), buf, 1);
+        while r == -4 {
+            r = lsp_sys(1, vget(s, LS_ZCMD), buf, 1);
+        }
+        if r == 1 {
+            let ready = lsp_await(vget(s, LS_ZPID), vget(s, LS_ZREPLY), deadline);
+            if ready != 0 {
+                lsp_zygote_stop(s);
+                return ready;
+            }
             r = lsp_sys(0, vget(s, LS_ZREPLY), buf, 1);
             while r == -4 {
                 r = lsp_sys(0, vget(s, LS_ZREPLY), buf, 1);
             }
         }
         if r != 1 {
-            if lsp_zygote_stop(s) == LSP_TIMEOUT {
-                return LSP_TIMEOUT;
-            }
+            lsp_zygote_stop(s);
             return -1;
         }
         let status = load8(buf) & 255;
@@ -969,25 +938,34 @@ fn lsp_check_cold(s: i64, tag: i64, deadline: i64) -> i64 {
     if clock_ms() >= deadline {
         return LSP_TIMEOUT;
     }
-    let pid = lsp_fork();
-    if pid == 0 {
-        lsp_zygote_close(s);
-        let sleeper = lsp_sleeper(deadline, -1, -1);
-        if sleeper < 0 {
-            return quit(127);
-        }
-        let job = lsp_fork();
-        if job == 0 {
-            lsp_check_io(tag);
-            lsp_check_child(tag);
-            return quit(0);
-        }
-        return quit(lsp_supervise(job, sleeper));
-    }
-    if pid < 0 {
+    // The checker holds the only write end until exit. Even a crash
+    // wakes ppoll with POLLHUP, then wait4 gives the actual status.
+    let fds: i64 = alloc(8);
+    if lsp_sys(22, fds, 0, 0) != 0 {
         return 127;
     }
-    return lsp_wait(pid);
+    let rd = load64(fds) & 4294967295;
+    let wr = load64(fds) >> 32;
+    let pid = lsp_fork();
+    if pid == 0 {
+        lsp_close(rd);
+        lsp_zygote_close(s);
+        lsp_check_io(tag);
+        lsp_check_child(tag);
+        return quit(0);
+    }
+    lsp_close(wr);
+    if pid < 0 {
+        lsp_close(rd);
+        return 127;
+    }
+    let ready = lsp_await(pid, rd, deadline);
+    lsp_close(rd);
+    let status = lsp_wait(pid);
+    if ready != 0 {
+        return ready;
+    }
+    return status;
 }
 
 // ----------------------------------------------------------- diagnostics
