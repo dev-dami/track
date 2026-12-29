@@ -175,6 +175,12 @@ destructuring pattern). Mutability belongs to the binding: a later
 out of scope at the end of its block. Parameters, `for` loop variables, and
 lens aliases are immutable. Assigning to an undeclared name is an error.
 
+A top-level `let` binds a local visible only to subsequent top-level
+statements. These statements run before the body of `fn main`. Functions,
+including `main` and generic functions, cannot access those locals. Pass a
+value as an argument or declare a top-level `const`, which is visible in
+functions too.
+
 `for x in a..b { ... }` binds `x` to `a`, `a + 1`, ..., `b - 1`.
 `for x in arr { ... }` binds `x` to each element of the array (or slice)
 `arr` in order; `arr` moves into the loop, so iterate `&arr` to keep using

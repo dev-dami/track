@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   generic functions over `Box<T>`, and arity / argument-mismatch errors.
 
 ### Fixed
+- A function naming a top-level `let` was accepted and could read 0 or lose
+  writes. The checker now reports E0200.
 - Operands and arguments evaluate left to right; before, inlining could change
   a program's output.
 

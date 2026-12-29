@@ -72,7 +72,8 @@ const CK_REUSED = 31;    // per name: 1 when some assignment may store a handle 
 const CK_LOOP = 32;      // the innermost loop being checked (LP_*), -1 outside one
 const CK_JUMPS = 33;     // `break`/`continue` nodes standing as statements of a loop body
 const CK_LIFELOOP = 34;  // life.trk: the innermost loop being walked (LL_*), -1 outside one
-const CK_SLOTS = 35;
+const CK_TOPLETS = 35;   // names of script locals, for diagnostics after their scope closes
+const CK_SLOTS = 36;
 
 fn ck(c: i64, slot: i64) -> i64 { return vget(cx(c, CX_CHK), slot); }
 fn ck_set(c: i64, slot: i64, v: i64) -> i64 { return vset(cx(c, CX_CHK), slot, v); }
@@ -730,10 +731,21 @@ fn is_copy_name(c: i64, name: i64, slot: i64) -> bool {
     return ty_is_copy(c, vf(c, slot, V_TYPE));
 }
 
+fn top_let_error(c: i64, n: i64, name: i64) -> i64 {
+    return cfail(c, n, text_cat(quoted(c, name), " is a top-level variable; functions can't use it (pass it as a parameter or make it a const)"));
+}
+
+fn missing_variable(c: i64, n: i64, name: i64) -> i64 {
+    if set_has(ck(c, CK_TOPLETS), name) {
+        return top_let_error(c, n, name);
+    }
+    return cfail(c, n, text_cat3("Undeclared variable ", quoted(c, name), "."));
+}
+
 fn read_or_move(c: i64, n: i64, name: i64) -> i64 {
     let slot = lookup(c, name);
     if slot < 0 {
-        return cfail(c, n, text_cat3("Undeclared variable ", quoted(c, name), "."));
+        return missing_variable(c, n, name);
     }
     let st = vf(c, slot, V_STATE);
     if st == ST_SPENT {
@@ -1841,7 +1853,7 @@ fn check_borrow(c: i64, n: i64) -> i64 {
     let name = na(c, n);
     let slot = lookup(c, name);
     if slot < 0 {
-        return cfail(c, n, text_cat3("Undeclared variable ", quoted(c, name), "."));
+        return missing_variable(c, n, name);
     }
     let st = vf(c, slot, V_STATE);
     if st == ST_SPENT {
@@ -2609,6 +2621,9 @@ fn check_function(c: i64, n: i64, is_macro: bool) -> i64 {
 fn check_lens(c: i64, n: i64) -> i64 {
     let target = na(c, n);
     let slot = lookup(c, target);
+    if slot < 0 && set_has(ck(c, CK_TOPLETS), target) {
+        return top_let_error(c, n, target);
+    }
     if slot < 0 || vf(c, slot, V_STATE) != ST_ACTIVE {
         return cfail(c, n, text_cat3("Cannot create lens. ", quoted(c, target), " is not Active."));
     }
@@ -3309,7 +3324,7 @@ fn check_assign(c: i64, n: i64) -> i64 {
         let name = na(c, target);
         let slot = lookup(c, name);
         if slot < 0 {
-            return cfail(c, n, text_cat3("Undeclared variable ", quoted(c, name), "."));
+            return missing_variable(c, n, name);
         }
         if vf(c, slot, V_MUT) == 0 {
             return cfail(c, n, text_cat3("Cannot mutate immutable variable ", quoted(c, name), text_cat3(". Use 'let mut ", name_text(c, name), "' to declare a mutable variable.")));
@@ -3611,6 +3626,7 @@ fn checker_init(c: i64) -> i64 {
     ck_set(c, CK_VARS, vnew_cap(4096));
     ck_set(c, CK_LENSLOCK, vnew());
     ck_set(c, CK_PARAMS, vnew());
+    ck_set(c, CK_TOPLETS, vnew());
     ck_set(c, CK_FNNAMES, vnew_cap(1024));
     ck_set(c, CK_NOSUGGEST, vnew());
     ck_set(c, CK_LOOP, -1);
@@ -3767,11 +3783,38 @@ fn check_program(c: i64) -> i64 {
     return check_items(c, 0, 0);
 }
 
+fn script_statement(k: i64) -> bool {
+    return !(k == K_STRUCT || k == K_FN || k == K_CONST || k == K_USE || k == K_TYPEDEF || k == K_ENUM || k == K_UNION || k == K_MACRODEF || k == K_EXTERN);
+}
+
+// The statements run together before main's body. Close their scope before
+// checking functions, retaining only the names for diagnostics. Taking them
+// from the slots includes every binding of a destructuring pattern.
+fn check_script(c: i64, from: i64) -> i64 {
+    let pre = snapshot(c);
+    let items = cx(c, CX_ITEMS);
+    let mut i = from;
+    while i < vlen(items) {
+        let n = vget(items, i);
+        if script_statement(nk(c, n)) {
+            check_expr(c, n);
+        }
+        i = i + 1;
+    }
+    let mut slot = vget(pre, 0);
+    while slot < var_count(c) {
+        set_add(ck(c, CK_TOPLETS), vf(c, slot, V_NAME));
+        slot = slot + 1;
+    }
+    return restore(c, pre);
+}
+
 // check_program for the items at index `from` onwards, the earlier ones
 // already checked; `pend` is the length of CK_PENDING then (lsp.trk).
 fn check_items(c: i64, from: i64, pend: i64) -> i64 {
     let items = cx(c, CX_ITEMS);
     // Pass 1: declarations visible to every function.
+    let mut script = false;
     let mut i: i64 = from;
     while i < vlen(items) {
         let n = vget(items, i);
@@ -3788,13 +3831,21 @@ fn check_items(c: i64, from: i64, pend: i64) -> i64 {
                 ty = ck(c, CK_TY_VOID);
             }
             declare(c, na(c, n), ty, 0);
+        } else if k == K_LET || k == K_LETD {
+            script = true;
         }
         i = i + 1;
     }
-    // Pass 2: check every item in load order.
+    // Pass 2: isolate script locals, even from functions declared earlier.
+    if script {
+        check_script(c, from);
+    }
     let mut j: i64 = from;
     while j < vlen(items) {
-        check_expr(c, vget(items, j));
+        let n = vget(items, j);
+        if !script || !script_statement(nk(c, n)) {
+            check_expr(c, n);
+        }
         j = j + 1;
     }
     // Pass 3: generic function bodies, once per instantiation.

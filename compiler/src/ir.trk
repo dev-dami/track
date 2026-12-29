@@ -42,8 +42,7 @@ const IS_RETS = 9;   // the function returns a value
 const IS_NPARAM = 10;
 const IS_LOOPS = 11; // stack of (exit block, next block, IS_AUTO mark)
 const IS_JOWN = 12;  // (site, vreg) of locals some jump frees
-const IS_SCRIPT = 13; // `main` binding top-level variables
-const IS_SLOTS = 14;
+const IS_SLOTS = 13;
 
 fn ir_new_reg(s: i64) -> i64 {
     let r = vget(s, IS_NREG);
@@ -233,26 +232,6 @@ fn ir_may_assign(c: i64, n: i64) -> bool {
     return true;
 }
 
-// As ngen's ng_may_write: with top-level variables about, only arithmetic
-// is known not to write one.
-fn ir_may_write(c: i64, s: i64, n: i64) -> bool {
-    if vget(s, IS_SCRIPT) == 1 {
-        return !ir_arith(c, n);
-    }
-    return ir_may_assign(c, n);
-}
-
-fn ir_arith(c: i64, n: i64) -> bool {
-    let k = nk(c, n);
-    if k == K_INT || k == K_BOOL || k == K_VAR {
-        return true;
-    }
-    if k == K_BIN {
-        return ir_arith(c, nb(c, n)) && ir_arith(c, nc(c, n));
-    }
-    return k == K_UN && na(c, n) != OP_DEREF && ir_arith(c, nb(c, n));
-}
-
 // Register `v` is a heap-autofree local.
 fn ir_is_auto(s: i64, v: i64) -> bool {
     let auto = vget(s, IS_AUTO);
@@ -273,7 +252,7 @@ fn ir_operands(c: i64, s: i64, nodes: i64) -> i64 {
     while i < vlen(nodes) {
         let mut v = ir_expr(c, s, vget(nodes, i));
         let mut j = i + 1;
-        while j < vlen(nodes) && !ir_may_write(c, s, vget(nodes, j)) {
+        while j < vlen(nodes) && !ir_may_assign(c, vget(nodes, j)) {
             j = j + 1;
         }
         // (a heap-autofree local is read late, as in ngen's ng_clobbers:
@@ -1013,17 +992,6 @@ fn ir_function(c: i64, s: i64, f: i64, prelude: i64) -> i64 {
     vtrunc(vget(s, IS_JOWN), 0);
     vtrunc(vget(s, IS_TEMPS), 0);
     vset(s, IS_NREG, 0);
-    vset(s, IS_SCRIPT, 0);
-    if prelude >= 0 {
-        let mut q: i64 = 0;
-        while q < vlen(prelude) {
-            let k = nk(c, vget(prelude, q));
-            if k == K_LET || k == K_LETD {
-                vset(s, IS_SCRIPT, 1);
-            }
-            q = q + 1;
-        }
-    }
     let is_main = text_eq(name_text(c, na(c, f)), "main");
     let ret = nd(c, f);
     let returns = is_main || (ret >= 0 && !is_prim(c, ret, PRIM_VOID));
@@ -1041,11 +1009,13 @@ fn ir_function(c: i64, s: i64, f: i64, prelude: i64) -> i64 {
     }
     vset(s, IS_NPARAM, vget(s, IS_NREG));
     if prelude >= 0 {
+        let script = vlen(vget(s, IS_BOUND));
         let mut p: i64 = 0;
         while p < vlen(prelude) {
             ir_stmt(c, s, vget(prelude, p));
             p = p + 1;
         }
+        ir_scope_end(c, s, script);
     }
     let want = returns && !is_main;
     let v = ir_block(c, s, ne(c, f), want);
