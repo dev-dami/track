@@ -10,6 +10,8 @@ const HEX = 0x10 ^ 0x03;
 const ZERO = N - N;
 const ONE = 8 / N;
 
+struct Box<T> { value: T }
+
 fn total(a: &[i64; N]) -> i64 {
     let mut s: i64 = 0;
     let mut i: i64 = 0;
@@ -64,6 +66,10 @@ fn main() -> i64 {
     let nested: [u8; N * 2 + 1] = [N - 1; M + 1];
     print(nested[0]);
     print(nested[M]);
+
+    // Both sizes give 3, and the shift stays inside the type argument.
+    let boxed: Box<[i64; 1 + 2]> = Box<[i64; 6 >> 1]> { value: [6; 3] };
+    if boxed.value[2] != 6 { return 1; }
 
     // N = 0 and N = 1
     let empty: [i64; ZERO] = [];

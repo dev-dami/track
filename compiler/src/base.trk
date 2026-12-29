@@ -141,7 +141,9 @@ const CX_STRUCTS = 22;  // struct names in declaration order
 const CX_WARN = 23;     // pending warnings: (pos, code, message) per entry
 const CX_NWARN = 24;    // warnings already printed by flush_warnings
 const CX_QUAL = 25;     // name id -> 1 when the name contains `::`, else 0
-const CX_SLOTS = 26;
+const CX_GINST = 26;     // generics: 0 until a generic struct or type argument is
+                         // parsed, then the instance K_STRUCT nodes
+const CX_SLOTS = 27;
 
 fn cx_new() -> i64 {
     let c = vnew_cap(CX_SLOTS);

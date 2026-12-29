@@ -1,0 +1,4 @@
+// A `Pair<T, U>` parameter takes no integer.
+struct Pair<T, U> { a: T, b: U }
+fn first<T, U>(p: Pair<T, U>) -> T { return p.a; }
+fn main() { print(first(7)); }

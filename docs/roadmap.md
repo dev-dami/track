@@ -101,7 +101,7 @@ values that live on the call stack and are passed around explicitly.
   - `fn identity<T>(x: T) -> T` with inference at call sites.
   - Multi-param functions (`fn pair<T, U>(a: T, b: U) -> (T, U)`) and nested generic calls.
   - Compile-time monomorphization pass (`src/mono.rs`) producing per-site mangled concrete functions (`identity__Ti32`).
-- **Generic Structs** ⏳ — `struct Stack<T>` parses the `<T>` header; full field-generic substitution and `Stack<T>` as a type argument are planned as a follow-on (type `Stack<i32>` syntax).
+- **Generic Structs** ✅ — `struct Box<T>`, `Box<i64>`, `Box<Box<T>>` (added after v0.6.0; see docs/generics.md).
 
 ---
 
@@ -181,5 +181,4 @@ values that live on the call stack and are passed around explicitly.
   and bootstraps from a committed native seed binary (`bootstrap/seed/trackc`).
 
 ### Next
-- Generic structs (`struct Stack<T>`), and retiring the Rust compiler once
-  `yard` itself is ported.
+- Retiring the Rust compiler once `yard` itself is ported.

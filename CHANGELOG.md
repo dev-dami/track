@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Generic structs**: `struct Box<T>`, type arguments in types (`Box<i64>`,
+  `Box<Box<Str>>`), struct literals with inferred or written arguments,
+  generic functions over `Box<T>`, and arity / argument-mismatch errors.
+
 ### Removed
 - **All C code and the C backend.** `compiler/src/cgen.trk`,
   `runtime_c.trk`, `runtime/track_runtime.c`, the C seed

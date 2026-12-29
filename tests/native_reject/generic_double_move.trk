@@ -1,0 +1,14 @@
+// A `Box<Str>` is linear: passing it by value moves it, once.
+struct Box<T> { val: T }
+
+fn keep<T>(b: Box<T>) -> Box<T> {
+    return b;
+}
+
+fn main() {
+    let b = Box { val: str_concat("a", "b") };
+    let one = keep(b);
+    let two = keep(b);
+    print(one.val);
+    print(two.val);
+}
