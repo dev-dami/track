@@ -64,3 +64,117 @@ t_cli_build_and_run_generics() {
     observe "$T/gen"
     stdout_is '7\n' "run"
 }
+
+# `trackc ir`: every construct lowers and verifies; the dump is stable text.
+t_cli_ir_dump_lowers_and_verifies() {
+    write "$T/ir.trk" 'struct P { x: i64 }
+union S { Num(i64), None }
+fn pick(n: i64) -> S { if n > 0 && n < 9 { return S::Num(n); } return S::None; }
+fn main() -> i64 {
+    let a = [1, 2];
+    let mut p = P { x: 0 };
+    for i in 0..2 { p.x = p.x + a[i]; }
+    for v in a { p.x = p.x + v; }
+    let x = 1;
+    let x = if x > 0 { let x = 5; x } else { 0 };
+    match pick(p.x) { S::Num(k) if k > x => print(k), _ => print(x) }
+    return 0;
+}
+'
+    trackc_in "$T" ir ir.trk
+    rc_ok "ir"
+    has "$OUT" "fn pick(v0)" "parameters"
+    has "$OUT" "= alloc heap [" "alloc"
+    has "$OUT" "setfield " "field store"
+    lacks "$OUT$ERR" "unlowered" "unlowered"
+    local first=$OUT
+    trackc_in "$T" ir ir.trk
+    eq "$OUT" "$first" "stable"
+}
+
+# `trackc ir` lowers faithfully to ngen: the register each instruction reads.
+ir_of() {
+    write "$T/ir.trk" "$1"
+    trackc_in "$T" ir ir.trk
+    rc_ok "ir"
+}
+
+t_cli_ir_lens_block_yields_its_value() {
+    ir_of 'struct P { x: i64 }
+fn get_x(p: P) -> i64 { with p -> l { l.x } }
+fn main() -> i64 { let p = P { x: 42 }; print(get_x(p)); return 0; }
+'
+    has "$OUT" 'fn get_x(v0)
+b0:
+  v1 = field v0 .x
+  ret v1
+' "lens value is returned"
+}
+
+t_cli_ir_assign_keeps_the_value_from_before_the_index() {
+    ir_of 'fn main() -> i64 {
+    let mut a = [0, 0];
+    let mut x = 1;
+    a[if true { x = 99; 0 } else { 0 }] = x;
+    print(a[0]);
+    return 0;
+}
+'
+    has "$OUT" "v7 = copy v6" "snapshot of x"
+    has "$OUT" "setindex v4 v8 v7" "stores the snapshot"
+}
+
+t_cli_ir_binop_reads_a_left_local_after_the_right_side() {
+    ir_of 'fn main() -> i64 {
+    let mut x = 1;
+    print(x - if true { x = 10; 0 } else { 0 });
+    return 0;
+}
+'
+    has "$OUT" "= sub v1 v2" "x is v1, read after the if"
+}
+
+t_cli_ir_index_reads_a_local_array_after_the_index() {
+    ir_of 'fn main() -> i64 {
+    let mut a = [1, 2];
+    print(a[if true { a = [7, 8]; 0 } else { 0 }]);
+    return 0;
+}
+'
+    has "$OUT" "= index v4 v5" "a is v4, not a copy made before the index"
+}
+
+t_cli_ir_field_and_tuple_stores_take_a_copy() {
+    ir_of 'struct P { x: i64 }
+fn main() -> i64 {
+    let mut p = P { x: 1 };
+    let mut n = 3;
+    p.x = if true { n = 9; n } else { 0 };
+    let mut t = (1, 2);
+    t.1 = n;
+    print(p.x);
+    return 0;
+}
+'
+    has "$OUT" "setfield v3 .x v10" "field store"
+    has "$OUT" "v15 = copy v5" "tuple value copied"
+    has "$OUT" "store v14 1 v15" "tuple store"
+}
+
+t_cli_ir_let_ending_a_body_is_its_value() {
+    ir_of 'fn f() -> i64 { let a = 5; }
+fn main() -> i64 { print(f()); return 0; }
+'
+    has "$OUT" 'v1 = copy v0
+  ret v1
+' "the let value is returned"
+}
+
+t_cli_ir_lens_in_a_branch_is_the_branch_value() {
+    ir_of 'struct P { x: i64 }
+fn h(n: i64) -> i64 { let p = P { x: n }; if n > 0 { with p -> l { l.x + 1 } } else { 0 } }
+fn main() -> i64 { print(h(6)); return 0; }
+'
+    has "$OUT" "v9 = add v7 v8" "lens expression"
+    has "$OUT" "v4 = copy v9" "becomes the if value"
+}
