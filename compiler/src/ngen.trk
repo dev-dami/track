@@ -107,7 +107,8 @@ const NG_ARGREGS = 79; // 1 in the final pass when no slot uses an argument regi
 const NG_ARGOP = 80;   // stack of (kind, value) pairs for nested direct calls
 const NG_LOOPS = 81;     // stack of (breaks, continues, NG_AUTO mark): the loops being generated
 const NG_JOWN = 82;      // (site, slot) of locals some jump frees (`life_jump_frees`)
-const NG_SLOTS = 83;
+const NG_LENS = 83;    // promoted lens blocks being generated (`ng_lens`)
+const NG_SLOTS = 84;
 const NG_SR_TARGET = 1000000; // a ret-slot target `-NG_SR_TARGET - slot` is a scalarized struct
 
 // Tags of the runtime and builtin names the backend lowers at the call
@@ -518,6 +519,12 @@ fn ng_sr_slot(c: i64, n: i64) -> i64 {
     let local = ni(c, na(c, t), NI_CVAR);
     if local < 0 {
         return -1;
+    }
+    if vlen(ng(c, NG_LENS)) > 0 {
+        let at = ng_lens_slot(c, na(c, t), local, nb(c, n));
+        if at >= 0 {
+            return at;
+        }
     }
     let decl = ng_sr_decl(c, local);
     if decl < 0 {
@@ -3739,6 +3746,9 @@ fn ng_pure(c: i64, n: i64, depth: i64) -> bool {
     if k == K_BIN {
         return ng_pure(c, nb(c, n), depth) && ng_pure(c, nc(c, n), depth);
     }
+    if k == K_LENS {
+        return ng_pure_list(c, nc(c, n), depth);
+    }
     if k == K_UN {
         return ng_pure(c, nb(c, n), depth);
     }
@@ -6689,6 +6699,9 @@ fn ng_acc_flush_end(c: i64) -> i64 {
 fn ng_return(c: i64, n: i64) -> i64 {
     let b = ncode(c);
     let value = na(c, n);
+    if ng(c, NG_INLDEPTH) == 0 {
+        ng_lens_leave(c);
+    }
     let base = ng_auto_base(c);
     let live = vlen(ng(c, NG_AUTO)) > base;
     if ng(c, NG_ACC) >= 0 && vlen(ng(c, NG_EXITS)) == ng(c, NG_ACCLVL) && ng_is_acc_return(c, ng(c, NG_ACCFN), value) {
@@ -7067,13 +7080,368 @@ fn ng_letd(c: i64, n: i64) -> i64 {
     return x_mov_rax_imm(ncode(c), 0);
 }
 
+// ------------------------------------------------------------ lens fields
+//
+// `with s -> l { .. }` on a `let s = S { .. }` that the function only ever
+// uses as `s.f` or `with s -> x`, where each alias is only used as `x.f`:
+// no other reference to the cell exists, so inside the block the fields
+// change through `l` alone. Each hot integer or bool field gets a slot of its
+// own, loaded at entry; `l.f` reads and writes it (`ng_sr_slot`), and the
+// assigned ones are stored back on every way out of the block. Anything the
+// walk does not know keeps the plain alias.
+
+// A record: these, then (field name, slot, assigned, cell offset) quads
+// (`ng_lens_count` keeps the use count in the slot word).
+const LR_NAME = 0;
+const LR_TARGET = 1;
+const LR_HEAD = 2;
+const LR_STEP = 4;
+
+fn ng_lens_slot(c: i64, name: i64, local: i64, field: i64) -> i64 {
+    let recs = ng(c, NG_LENS);
+    let mut i = vlen(recs) - 1;
+    while i >= 0 {
+        let r = vget(recs, i);
+        if vget(r, LR_NAME) == name && vget(r, LR_TARGET) == local {
+            let mut j: i64 = LR_HEAD;
+            while j < vlen(r) {
+                if vget(r, j) == field {
+                    return vget(r, j + 1);
+                }
+                j = j + LR_STEP;
+            }
+            return -1;
+        }
+        i = i - 1;
+    }
+    return -1;
+}
+
+// Store the assigned fields of record `r` back into its cell. Uses rcx and
+// rdx only, so a value in rax survives.
+fn ng_lens_flush(c: i64, r: i64) -> i64 {
+    let b = ncode(c);
+    let mut j: i64 = LR_HEAD;
+    let mut based = false;
+    while j < vlen(r) {
+        if vget(r, j + 2) == 1 {
+            if !based {
+                ng_load_to(c, vget(r, LR_TARGET), 1);
+                based = true;
+            }
+            let slot = vget(r, j + 1);
+            let mut s = ng_reg(c, slot);
+            if s < 0 {
+                ng_load_to(c, slot, 2);
+                s = 2;
+            }
+            x_rm(b, 137, s, 1, vget(r, j + 3));
+        }
+        j = j + LR_STEP;
+    }
+    return 0;
+}
+
+// Every `return` leaves all the lens blocks being generated; the checker
+// keeps `break` and `continue` from leaving one (E0200).
+fn ng_lens_leave(c: i64) -> i64 {
+    let recs = ng(c, NG_LENS);
+    let mut i = vlen(recs) - 1;
+    while i >= 0 {
+        ng_lens_flush(c, vget(recs, i));
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn ng_lu_list(c: i64, l: i64, name: i64, decl: i64, alias: bool) -> bool {
+    let mut i: i64 = 0;
+    while i < list_len(c, l) {
+        if !ng_lu(c, list_at(c, l, i), name, decl, alias) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// True when `n` uses `name` only as `name.f` (and, unless it is a lens
+// `alias` itself, as the target of a lens whose alias passes this too), and
+// never rebinds it. `decl`: the one `let` allowed to bind it.
+fn ng_lu(c: i64, n: i64, name: i64, decl: i64, alias: bool) -> bool {
+    if n < 0 {
+        return true;
+    }
+    let k = nk(c, n);
+    if k == K_INT || k == K_BOOL || k == K_STR || k == K_BREAK || k == K_CONTINUE {
+        return true;
+    }
+    if k == K_VAR {
+        return na(c, n) != name;
+    }
+    if k == K_BIN {
+        return ng_lu(c, nb(c, n), name, decl, alias) && ng_lu(c, nc(c, n), name, decl, alias);
+    }
+    if k == K_UN {
+        return ng_lu(c, nb(c, n), name, decl, alias);
+    }
+    if k == K_TINDEX || k == K_RETURN {
+        return ng_lu(c, na(c, n), name, decl, alias);
+    }
+    if k == K_INDEX || k == K_RANGE {
+        return ng_lu(c, na(c, n), name, decl, alias) && ng_lu(c, nb(c, n), name, decl, alias);
+    }
+    if k == K_SLICE {
+        return ng_lu(c, na(c, n), name, decl, alias) && ng_lu(c, nb(c, n), name, decl, alias) && ng_lu(c, nc(c, n), name, decl, alias);
+    }
+    if k == K_ARRAY || k == K_TUPLE {
+        return ng_lu_list(c, na(c, n), name, decl, alias);
+    }
+    if k == K_SINIT {
+        let fields = nb(c, n);
+        let mut i: i64 = 1;
+        while i < list_len(c, fields) {
+            if !ng_lu(c, list_at(c, fields, i), name, decl, alias) {
+                return false;
+            }
+            i = i + 2;
+        }
+        return true;
+    }
+    if k == K_FIELD {
+        let t = na(c, n);
+        return (nk(c, t) == K_VAR && na(c, t) == name) || ng_lu(c, t, name, decl, alias);
+    }
+    if k == K_ADDR {
+        let mut t = na(c, n);
+        while nk(c, t) == K_FIELD || nk(c, t) == K_TINDEX || nk(c, t) == K_INDEX {
+            t = na(c, t);
+        }
+        if nk(c, t) == K_VAR && na(c, t) == name {
+            return false;
+        }
+        return ng_lu(c, na(c, n), name, decl, alias);
+    }
+    if k == K_CALL {
+        return na(c, n) != name && ng_lu_list(c, nb(c, n), name, decl, alias);
+    }
+    if k == K_IF {
+        return ng_lu(c, na(c, n), name, decl, alias) && ng_lu_list(c, nb(c, n), name, decl, alias) && ng_lu_list(c, nc(c, n), name, decl, alias);
+    }
+    if k == K_WHILE {
+        return ng_lu(c, na(c, n), name, decl, alias) && ng_lu_list(c, nb(c, n), name, decl, alias);
+    }
+    if k == K_FOR {
+        return na(c, n) != name && ng_lu(c, nb(c, n), name, decl, alias) && ng_lu_list(c, nc(c, n), name, decl, alias);
+    }
+    if k == K_LET {
+        return (na(c, n) != name || n == decl) && ng_lu(c, nd(c, n), name, decl, alias);
+    }
+    if k == K_ASSIGN {
+        return ng_lu(c, na(c, n), name, decl, alias) && ng_lu(c, nb(c, n), name, decl, alias);
+    }
+    if k == K_LENS {
+        if na(c, n) == name {
+            return !alias && ng_lu_list(c, nc(c, n), nb(c, n), -1, true);
+        }
+        return nb(c, n) != name && ng_lu_list(c, nc(c, n), name, decl, alias);
+    }
+    return false;
+}
+
+// The `let name = S { .. }` in statement list `l` or its blocks, or -1.
+fn ng_lens_let(c: i64, l: i64, name: i64) -> i64 {
+    let mut i: i64 = 0;
+    while i < list_len(c, l) {
+        let n = list_at(c, l, i);
+        let k = nk(c, n);
+        let mut found: i64 = -1;
+        if k == K_LET && na(c, n) == name && nd(c, n) >= 0 && nk(c, nd(c, n)) == K_SINIT {
+            found = n;
+        } else if k == K_IF {
+            found = ng_lens_let(c, nb(c, n), name);
+            if found < 0 {
+                found = ng_lens_let(c, nc(c, n), name);
+            }
+        } else if k == K_WHILE {
+            found = ng_lens_let(c, nb(c, n), name);
+        } else if k == K_FOR || k == K_LENS {
+            found = ng_lens_let(c, nc(c, n), name);
+        }
+        if found >= 0 {
+            return found;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// Add to `r` the accesses `x.f` of alias `x` in `n` (LR triples, with a use
+// count in the slot word): a use inside a loop counts twice.
+fn ng_lens_count(c: i64, n: i64, x: i64, r: i64, w: i64) -> i64 {
+    if n < 0 {
+        return 0;
+    }
+    let k = nk(c, n);
+    if k == K_FIELD && nk(c, na(c, n)) == K_VAR && na(c, na(c, n)) == x {
+        let mut j: i64 = LR_HEAD;
+        while j < vlen(r) && vget(r, j) != nb(c, n) {
+            j = j + LR_STEP;
+        }
+        if j == vlen(r) {
+            vpush(r, nb(c, n));
+            vpush(r, 0);
+            vpush(r, 0);
+            vpush(r, 0);
+        }
+        return vset(r, j + 1, vget(r, j + 1) + w);
+    }
+    if k == K_ASSIGN {
+        let t = na(c, n);
+        ng_lens_count(c, t, x, r, w);
+        if nk(c, t) == K_FIELD && nk(c, na(c, t)) == K_VAR && na(c, na(c, t)) == x {
+            let mut j: i64 = LR_HEAD;
+            while vget(r, j) != nb(c, t) {
+                j = j + LR_STEP;
+            }
+            vset(r, j + 2, 1);
+        }
+        return ng_lens_count(c, nb(c, n), x, r, w);
+    }
+    if k == K_BIN {
+        ng_lens_count(c, nb(c, n), x, r, w);
+        return ng_lens_count(c, nc(c, n), x, r, w);
+    }
+    if k == K_UN {
+        return ng_lens_count(c, nb(c, n), x, r, w);
+    }
+    if k == K_TINDEX || k == K_RETURN || k == K_ADDR || k == K_FIELD {
+        return ng_lens_count(c, na(c, n), x, r, w);
+    }
+    if k == K_INDEX || k == K_RANGE {
+        ng_lens_count(c, na(c, n), x, r, w);
+        return ng_lens_count(c, nb(c, n), x, r, w);
+    }
+    if k == K_SLICE {
+        ng_lens_count(c, na(c, n), x, r, w);
+        ng_lens_count(c, nb(c, n), x, r, w);
+        return ng_lens_count(c, nc(c, n), x, r, w);
+    }
+    if k == K_ARRAY || k == K_TUPLE {
+        return ng_lens_counts(c, na(c, n), x, r, w);
+    }
+    if k == K_SINIT || k == K_CALL {
+        return ng_lens_counts(c, nb(c, n), x, r, w);
+    }
+    if k == K_IF {
+        ng_lens_count(c, na(c, n), x, r, w);
+        ng_lens_counts(c, nb(c, n), x, r, w);
+        return ng_lens_counts(c, nc(c, n), x, r, w);
+    }
+    if k == K_WHILE {
+        ng_lens_count(c, na(c, n), x, r, 2);
+        return ng_lens_counts(c, nb(c, n), x, r, 2);
+    }
+    if k == K_FOR {
+        ng_lens_count(c, nb(c, n), x, r, w);
+        return ng_lens_counts(c, nc(c, n), x, r, 2);
+    }
+    if k == K_LET {
+        return ng_lens_count(c, nd(c, n), x, r, w);
+    }
+    if k == K_LENS {
+        return ng_lens_counts(c, nc(c, n), x, r, w);
+    }
+    return 0;
+}
+
+// `ng_lens_count` over a list; the odd entries of a struct literal's list
+// are its values and the even ones field names, never nodes to follow.
+fn ng_lens_counts(c: i64, l: i64, x: i64, r: i64, w: i64) -> i64 {
+    let mut i: i64 = 0;
+    while i < list_len(c, l) {
+        ng_lens_count(c, list_at(c, l, i), x, r, w);
+        i = i + 1;
+    }
+    return 0;
+}
+
+// The record of lens node `n` on slot `target`, its field slots loaded, or -1
+// when the proof fails or no field is worth a slot.
+fn ng_lens_promote(c: i64, n: i64, target: i64) -> i64 {
+    if ng(c, NG_INLDEPTH) != 0 || ng_sr_decl(c, target) >= 0 || !ng_sr_prelude(c) {
+        return -1;
+    }
+    let name = na(c, n);
+    let f = ng(c, NG_CURFN);
+    let params = nc(c, f);
+    let mut p: i64 = 0;
+    while p < list_len(c, params) {
+        if list_at(c, params, p) == name {
+            return -1;
+        }
+        p = p + 2;
+    }
+    let at = ng_lens_let(c, ne(c, f), name);
+    if at < 0 || !ng_lu_list(c, ne(c, f), name, at, false) {
+        return -1;
+    }
+    let decl = struct_def(c, na(c, nd(c, at)));
+    if decl < 0 {
+        return -1;
+    }
+    let r = vnew();
+    vpush(r, nb(c, n));
+    vpush(r, target);
+    ng_lens_counts(c, nc(c, n), nb(c, n), r, 1);
+    let fields = nb(c, decl);
+    let out = vnew();
+    vpush(out, vget(r, LR_NAME));
+    vpush(out, target);
+    let mut j: i64 = LR_HEAD;
+    while j < vlen(r) {
+        let i = struct_field_index(c, decl, vget(r, j));
+        if i >= 0 && vget(r, j + 1) >= 2 {
+            let t = list_at(c, fields, i * 2 + 1);
+            if t >= 0 && nk(c, t) == T_PRIM && na(c, t) >= PRIM_U8 && na(c, t) <= PRIM_BOOL {
+                vpush(out, vget(r, j));
+                vpush(out, ng_slot(c));
+                vpush(out, vget(r, j + 2));
+                // the word after the tag is field 0
+                vpush(out, (i + 1) * 8);
+            }
+        }
+        j = j + LR_STEP;
+    }
+    if vlen(out) == LR_HEAD {
+        return -1;
+    }
+    let mut q: i64 = LR_HEAD;
+    ng_load_to(c, target, 1);
+    while q < vlen(out) {
+        x_rm(ncode(c), 139, 0, 1, vget(out, q + 3));
+        ng_store(c, vget(out, q + 1));
+        q = q + LR_STEP;
+    }
+    return out;
+}
+
 fn ng_lens(c: i64, n: i64) -> i64 {
     let mark = ng_scope_begin(c);
     let target = ni(c, na(c, n), NI_CVAR);
+    let mut rec: i64 = -1;
     if target >= 0 {
+        rec = ng_lens_promote(c, n, target);
         ng_bind(c, nb(c, n), target);
     }
+    if rec >= 0 {
+        vpush(ng(c, NG_LENS), rec);
+    }
     ng_block(c, nc(c, n));
+    if rec >= 0 {
+        ng_lens_flush(c, rec);
+        vpop(ng(c, NG_LENS));
+    }
     return ng_scope_end(c, mark);
 }
 
@@ -7819,6 +8187,7 @@ fn generate_native_for(c: i64, target: i64) -> i64 {
     ng_set(c, NG_NAMESV, vnew());
     ng_set(c, NG_EXITS, vnew());
     ng_set(c, NG_LOOPS, vnew());
+    ng_set(c, NG_LENS, vnew());
     ng_set(c, NG_NONE, vnew());
     ng_set(c, NG_SLEN, vnew());
     ng_set(c, NG_SMAX, vnew());

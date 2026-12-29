@@ -1,0 +1,158 @@
+// Lens field promotion (card b3): a `with` block over a fresh local struct.
+struct P { x: i64, y: i64 }
+struct Big { a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64, i: i64, ok: bool }
+
+fn twice(v: i64) -> i64 {
+    return v * 2;
+}
+
+fn peek(p: &P) -> i64 {
+    return p.x + p.y;
+}
+
+fn looped() -> void {
+    let mut a = P { x: 1, y: 0 };
+    let mut i: i64 = 0;
+    with a -> l {
+        while i < 1000 {
+            l.x = l.x + i;
+            l.y = l.y + l.x % 7;
+            i = i + 1;
+        }
+    }
+    print(a.x);
+    print(a.y);
+}
+
+fn early(limit: i64) -> i64 {
+    let mut a = P { x: 0, y: 5 };
+    let mut i: i64 = 0;
+    with a -> l {
+        while i < 100 {
+            l.x = l.x + 3;
+            if l.x > limit {
+                l.y = l.y + l.x;
+                return l.y;
+            }
+            i = i + 1;
+        }
+    }
+    return a.x + a.y;
+}
+
+fn nested_if() -> void {
+    let mut a = P { x: 0, y: 0 };
+    let mut b = P { x: 10, y: 20 };
+    let mut i: i64 = 0;
+    while i < 50 {
+        with a -> l {
+            if i % 2 == 0 {
+                if i % 4 == 0 {
+                    l.x = l.x + 1;
+                } else {
+                    l.y = l.y + l.x;
+                }
+            } else {
+                l.x = l.x + l.y % 3;
+            }
+        }
+        with b -> m {
+            with a -> n {
+                m.x = m.x + n.x;
+                n.y = n.y + 1;
+                m.y = m.y - 1;
+                m.x = m.x + m.y;
+            }
+        }
+        i = i + 1;
+    }
+    print(a.x);
+    print(a.y);
+    print(b.x);
+    print(b.y);
+}
+
+fn heavy() -> void {
+    let mut s = Big { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9, ok: true };
+    let mut n: i64 = 0;
+    with s -> l {
+        while n < 200 {
+            l.a = l.a + l.b;
+            l.b = l.b + l.c;
+            l.c = l.c + l.d;
+            l.d = l.d + l.e;
+            l.e = l.e + l.f;
+            l.f = l.f + l.g;
+            l.g = l.g + l.h;
+            l.h = l.h + l.i;
+            l.i = l.i + l.a % 11;
+            l.ok = !l.ok;
+            n = n + 1;
+        }
+    }
+    print(s.a + s.b + s.c + s.d);
+    print(s.e + s.f + s.g + s.h + s.i);
+    if s.ok {
+        print(1);
+    } else {
+        print(0);
+    }
+}
+
+// by value: the callee gets a copy of the field
+fn by_value() -> void {
+    let mut a = P { x: 3, y: 4 };
+    let mut i: i64 = 0;
+    with a -> l {
+        while i < 10 {
+            l.x = twice(l.x) % 1009;
+            l.y = l.y + twice(l.x);
+            i = i + 1;
+        }
+    }
+    print(a.x);
+    print(a.y);
+}
+
+// the lens goes to a callee: the block stays in memory
+fn by_ref() -> void {
+    let mut a = P { x: 3, y: 4 };
+    let mut i: i64 = 0;
+    let mut t: i64 = 0;
+    with a -> l {
+        while i < 10 {
+            l.x = l.x + 1;
+            t = t + peek(&l);
+            l.y = l.y + 2;
+            i = i + 1;
+        }
+    }
+    print(a.x);
+    print(a.y);
+    print(t);
+}
+
+// the lens block is the last thing before each way out of the function
+fn tail(n: i64) -> i64 {
+    let mut a = P { x: n, y: 1 };
+    with a -> l {
+        l.x = l.x + 1;
+        if l.x > 3 {
+            return twice(l.x);
+        }
+        l.y = l.y + l.x;
+    }
+    return a.x * 100 + a.y;
+}
+
+fn main() -> void {
+    looped();
+    print(early(40));
+    print(early(10000));
+    nested_if();
+    heavy();
+    by_value();
+    by_ref();
+    print(tail(1));
+    print(tail(9));
+}
