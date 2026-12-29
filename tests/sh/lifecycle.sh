@@ -411,3 +411,144 @@ t_for_in_exit_and_div_trap_keep_output() {
     rc_fail "range bound as a value accepted"
     has "$ERR" 'A range `a..b` is not a value' "range bound as a value accepted"
 }
+
+# A value some later path moves has no free at its scope end; a `break` or
+# `continue` taken before the move must still free it (card f1b). The heap
+# counter misses runtime allocations, so this bounds peak RSS: each function
+# on its own would pass 25 MB if its jumps leaked.
+t_jumps_free_values_a_later_path_moves() {
+    [ -x /usr/bin/time ] && /usr/bin/time -f %M true >/dev/null 2>&1 || skip "no GNU time"
+    cat >"$T/j.trk" <<'TRK'
+struct Tag { name: Str, n: i64 }
+
+fn pad(r: i64) -> Str {
+    return str_concat("abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz", int_to_str(r));
+}
+
+// `continue` before a later move
+fn cont_move(n: i64) -> i64 {
+    let mut sink = track_i64_collection_new(2);
+    let mut r: i64 = 0;
+    let mut t: i64 = 0;
+    while r < n {
+        let a = track_i64_collection_new(64);
+        track_i64_collection_push(a, r);
+        r = r + 1;
+        if r % 2 == 1 { continue; }
+        sink = a;
+        t = t + track_i64_collection_len(sink);
+    }
+    return t;
+}
+
+// `break` of an inner loop before a later move
+fn break_nested(n: i64) -> i64 {
+    let mut r: i64 = 0;
+    let mut t: i64 = 0;
+    while r < n {
+        let mut sink = track_i64_collection_new(2);
+        let mut k: i64 = 0;
+        while true {
+            let a = track_i64_collection_new(64);
+            track_i64_collection_push(a, r + k);
+            k = k + 1;
+            if k == 1 { break; }
+            sink = a;
+            t = t + track_i64_collection_len(sink);
+        }
+        r = r + 1;
+        t = t + track_i64_collection_len(sink);
+    }
+    return t;
+}
+
+// move inside an `if` that leaves; the other path jumps still owning
+fn moved_on_other_branch(n: i64) -> i64 {
+    let mut keep = pad(0);
+    let mut t: i64 = 0;
+    for r in 0..n {
+        let s = pad(r);
+        if r % 1000 == 0 {
+            keep = s;
+            continue;
+        }
+        if r % 1000 != 1 {
+            t = t + str_len(&s);
+            continue;
+        }
+        keep = s;
+    }
+    return t + str_len(&keep);
+}
+
+// jump in an `else` whose `then` moves
+fn else_jump(n: i64) -> i64 {
+    let mut keep = pad(0);
+    let mut t: i64 = 0;
+    for r in 0..n {
+        let s = pad(r);
+        if r % 1000 == 0 {
+            keep = s;
+        } else {
+            continue;
+        }
+        t = t + str_len(&keep);
+    }
+    return t;
+}
+
+// move first, then `break`: the value is gone, nothing is freed twice
+fn move_then_break(n: i64) -> i64 {
+    let mut r: i64 = 0;
+    let mut t: i64 = 0;
+    while r < n {
+        let mut sink = track_i64_collection_new(2);
+        let mut k: i64 = 0;
+        while true {
+            let a = track_i64_collection_new(64);
+            track_i64_collection_push(a, r + k);
+            k = k + 1;
+            sink = a;
+            if k == 2 { break; }
+            t = t + track_i64_collection_len(sink);
+        }
+        r = r + 1;
+    }
+    return t;
+}
+
+// struct owning a fresh Str field, and a tuple, in a match arm
+fn cells(n: i64) -> i64 {
+    let mut kt = Tag { name: pad(0), n: 0 };
+    let mut kp = (0, 0);
+    let mut t: i64 = 0;
+    for r in 0..n {
+        let tag = Tag { name: pad(r), n: r };
+        let p = (r, r + 1);
+        match r % 1000 {
+            0 => if r < 0 { return 0; },
+            _ => continue,
+        }
+        kt = tag;
+        kp = p;
+    }
+    return t + kt.n + kp.1;
+}
+
+fn main() -> i64 {
+    print(cont_move(100000));
+    print(break_nested(100000));
+    print(moved_on_other_branch(100000));
+    print(else_jump(100000));
+    print(cells(100000));
+    print(move_then_break(100000));
+    return 0;
+}
+TRK
+    in_repo "$TRACKC" build "$T/j.trk" -o "$T/j"
+    rc_ok "build"
+    cap /usr/bin/time -f %M -o "$T/rss" "$T/j"
+    rc_is 0 "run"
+    eq "$(tr '\n' ' ' <"$T/.out")" "50000 0 13462051 13487 198001 100000 " "output"
+    [ "$(cat "$T/rss")" -lt 10000 ] || fail "peak RSS $(cat "$T/rss") KB, want under 10000"
+}

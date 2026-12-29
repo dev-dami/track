@@ -1,0 +1,4 @@
+// A `Str` is no `Box<Str>`.
+struct Box<T> { val: T }
+fn len<T>(b: Box<T>) -> i64 { return str_len(b.val); }
+fn main() { print(len(str_concat("a","b"))); }

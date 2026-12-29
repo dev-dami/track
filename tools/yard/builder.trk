@@ -223,6 +223,68 @@ fn link_image(trackc: i64, root: i64, files: i64, dir: i64, out: i64) -> i64 {
     return e;
 }
 
+// Write the generated root of `files` to `<dir>/_yard_root.trk`. Returns its
+// path, or 0.
+fn write_root(root: i64, files: i64, dir: i64) -> i64 {
+    let root_file = join(dir, "_yard_root.trk");
+    if make_dirs(dir) != 0 || write_text(root_file, root_source(root, files)) != 0 {
+        return 0;
+    }
+    return root_file;
+}
+
+// Check `files` as the one image `yard build` links, without building it:
+// `trackc check --all-defined` the generated root from the project root.
+// Returns "" on success, else trackc's error.
+fn check_image(trackc: i64, root: i64, files: i64, dir: i64) -> i64 {
+    let root_file = write_root(root, files, dir);
+    if root_file == 0 {
+        return text_cat3("Failed to write the root module in '", dir, "'");
+    }
+    let errf = join(dir, "_yard_check.err");
+    let mut sink = " >/dev/null 2>";
+    if on_windows() {
+        sink = " >nul 2>";
+    }
+    let run = text_cat3(text_cat3(sq(trackc), " check --all-defined ", sq(root_file)), sink, sq(errf));
+    let cmd = text_cat(cd_and(root), run);
+    let status = shell(cmd);
+    let e = text_trim(read_text(errf));
+    file_remove(errf);
+    if status == 0 {
+        return "";
+    }
+    if text_len(e) == 0 {
+        return "check failed";
+    }
+    return e;
+}
+
+// `trackc check` each file, in parallel; add "<file>: <error>" to `errors`
+// for every one that fails.
+fn check_files(trackc: i64, files: i64, errors: i64) -> i64 {
+    if vlen(files) == 0 {
+        return 0;
+    }
+    let cmds = vnew();
+    let mut i: i64 = 0;
+    while i < vlen(files) {
+        vpush(cmds, text_cat3(sq(trackc), " check ", sq(vget(files, i))));
+        i = i + 1;
+    }
+    let work = scratch_path("check");
+    let statuses = run_parallel(work, cmds);
+    i = 0;
+    while i < vlen(files) {
+        if vget(statuses, i) != 0 {
+            vpush(errors, text_cat3(vget(files, i), ": ", job_error(work, i)));
+        }
+        i = i + 1;
+    }
+    remove_tree(work);
+    return 0;
+}
+
 // Returns "" on success, else the error message.
 fn build(root: i64, m: i64) -> i64 {
     outln(text_cat3(text_cat3("  Building ", vget(m, M_NAME), " v"), vget(m, M_VERSION), ""));
@@ -359,44 +421,76 @@ fn check(root: i64, m: i64) -> i64 {
         return "No .trk source files found";
     }
     let trackc = trackc_path();
-    let cmds = vnew();
+    // `yard build` checks each module on its own (a name another module
+    // defines is not visible without an `import`), then links them all as one
+    // image; test sources are their own entry points. So each file is checked
+    // on its own here too, and the image with `check --all-defined`, no code
+    // generated. When main.trk imports every module its own check is the
+    // image's too (`--covers`), which saves loading the program twice.
+    let main_file = join(src_dir, "main.trk");
+    let modules = vnew();
+    let singles = vnew();
+    let mut has_main = false;
     let mut i: i64 = 0;
     while i < vlen(files) {
-        vpush(cmds, text_cat3(sq(trackc), " check ", sq(vget(files, i))));
+        let f = vget(files, i);
+        let test = is_test_source(src_dir, f);
+        if !test {
+            vpush(modules, f);
+        }
+        if !test && text_eq(f, main_file) {
+            has_main = true;
+        } else {
+            vpush(singles, f);
+        }
         i = i + 1;
     }
+    let cmds = vnew();
+    i = 0;
+    while i < vlen(singles) {
+        vpush(cmds, text_cat3(sq(trackc), " check ", sq(vget(singles, i))));
+        i = i + 1;
+    }
+    // One scratch directory for the jobs and the root module.
     let work = scratch_path("check");
+    if has_main {
+        let root_file = write_root(root, modules, work);
+        if root_file == 0 {
+            return text_cat3("Failed to write the root module in '", work, "'");
+        }
+        let run = text_cat3(sq(trackc), " check --all-defined --covers ", sq(root_file));
+        let rel = strip_dir(main_file, root);
+        vpush(cmds, text_cat3(cd_and(root), run, text_cat(" ", sq(rel))));
+    }
     let statuses = run_parallel(work, cmds);
     let errors = vnew();
     i = 0;
-    while i < vlen(files) {
+    while i < vlen(singles) {
         if vget(statuses, i) != 0 {
-            vpush(errors, text_cat3(vget(files, i), ": ", job_error(work, i)));
+            vpush(errors, text_cat3(vget(singles, i), ": ", job_error(work, i)));
         }
         i = i + 1;
     }
-    remove_tree(work);
-    sort_texts(errors);
-    // Then compile the modules `yard build` links, as one image, so check
-    // fails exactly when build would (an undefined or duplicate function).
-    if vlen(errors) == 0 {
-        let modules = vnew();
-        i = 0;
-        while i < vlen(files) {
-            if !is_test_source(src_dir, vget(files, i)) {
-                vpush(modules, vget(files, i));
-            }
-            i = i + 1;
-        }
-        if vlen(modules) > 0 {
-            let link_dir = scratch_path("link");
-            let linked = link_image(trackc, root, modules, link_dir, join(link_dir, "image"));
-            remove_tree(link_dir);
-            if text_len(linked) > 0 {
-                vpush(errors, text_cat3(src_dir, ": ", linked));
-            }
+    let mut image = vlen(modules) > 0;
+    if has_main {
+        if vget(statuses, vlen(singles)) == 0 {
+            image = false;
+        } else {
+            // main.trk is broken, or does not import every module: check it
+            // the way build does, then the whole image.
+            let alone = vnew();
+            vpush(alone, main_file);
+            check_files(trackc, alone, errors);
         }
     }
+    if image && vlen(errors) == 0 {
+        let bad = check_image(trackc, root, modules, work);
+        if text_len(bad) > 0 {
+            vpush(errors, text_cat3(src_dir, ": ", bad));
+        }
+    }
+    remove_tree(work);
+    sort_texts(errors);
     if vlen(errors) == 0 {
         outln(text_cat3(text_cat("✓ Check passed (", text_of_int(vlen(files))), " file", text_cat(plural(vlen(files)), ")")));
         return "";

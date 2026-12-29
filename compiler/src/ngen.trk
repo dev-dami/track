@@ -105,9 +105,11 @@ const NG_SRMAP = 77;     // slot -> struct node of a scalarized struct whose fir
 const NG_SRCAND = 78;    // `let` nodes of the current function to scalarize (-1: not scanned)
 const NG_ARGREGS = 79; // 1 in the final pass when no slot uses an argument register
 const NG_ARGOP = 80;   // stack of (kind, value) pairs for nested direct calls
-const NG_TOPNAMES = 81; // names of the top-level `let`s
-const NG_TOPSLOTS = 82; // (name, slot) of those the current `main` has bound
-const NG_SLOTS = 83;
+const NG_LOOPS = 81;     // stack of (breaks, continues, NG_AUTO mark): the loops being generated
+const NG_JOWN = 82;      // (site, slot) of locals some jump frees (`life_jump_frees`)
+const NG_TOPNAMES = 83; // names of the top-level `let`s
+const NG_TOPSLOTS = 84; // (name, slot) of those the current `main` has bound
+const NG_SLOTS = 85;
 const NG_SR_TARGET = 1000000; // a ret-slot target `-NG_SR_TARGET - slot` is a scalarized struct
 
 // Tags of the runtime and builtin names the backend lowers at the call
@@ -1238,6 +1240,10 @@ fn ng_auto_base(c: i64) -> i64 {
 
 // After `let name = v` stored the value in slot `k`.
 fn ng_auto_let(c: i64, v: i64, k: i64, name: i64) -> i64 {
+    if life_jump_owned(c, v) {
+        vpush(ng(c, NG_JOWN), v);
+        vpush(ng(c, NG_JOWN), k);
+    }
     if ng_place_of(c, v) != PL_AUTO {
         return 0;
     }
@@ -1319,15 +1325,25 @@ fn ng_frees_keep(c: i64, from: i64) -> i64 {
 }
 
 fn ng_free_slot(c: i64, k: i64, site: i64) -> i64 {
+    let deep = life_auto_deep(c, site);
+    let mut strs: i64 = 0;
+    if deep {
+        strs = life_str_mask(c, site);
+    }
+    return ng_free_as(c, k, site, life_auto_handle(c, site), deep, strs);
+}
+
+// Free slot `k`, holding a value of site `site`: by handle kind `hk`, or
+// as a cell, with drop glue when `deep`.
+fn ng_free_as(c: i64, k: i64, site: i64, hk: i64, deep: bool, strs: i64) -> i64 {
     ng_load(c, k);
-    let hk = life_auto_handle(c, site);
     if hk > 0 {
         // A fresh Str or runtime handle (card L13): its kind's free.
         x_mov_rr(ncode(c), 7, 0);
         return ng_call_regs(c, intern(c, hd_free_name(hk)), 1);
     }
-    if life_auto_deep(c, site) {
-        ng_drop_strs(c, site);
+    if deep {
+        ng_drop_strs(c, strs);
         return ng_drop(c, pl_site_type(c, site), 0);
     }
     return ng_dealloc_rax(c);
@@ -1373,8 +1389,7 @@ fn ng_dealloc_rax(c: i64) -> i64 {
 
 // Free the Str fields deep site `site`'s cell in rax owns (cgen
 // `gen_drop_strs`); rax is kept.
-fn ng_drop_strs(c: i64, site: i64) -> i64 {
-    let m = life_str_mask(c, site);
+fn ng_drop_strs(c: i64, m: i64) -> i64 {
     if m == 0 {
         return 0;
     }
@@ -5571,7 +5586,7 @@ fn ng_free_temp(c: i64, code: i64) -> i64 {
     }
     let site = 0 - 1 - code;
     if life_auto_deep(c, site) {
-        ng_drop_strs(c, site);
+        ng_drop_strs(c, life_str_mask(c, site));
         return ng_drop(c, pl_site_type(c, site), 0);
     }
     return ng_dealloc_rax(c);
@@ -6057,6 +6072,93 @@ fn ng_align(c: i64) -> i64 {
 fn ng_loop_enter(c: i64) -> i64 { return ng_set(c, NG_DEPTH, ng(c, NG_DEPTH) + 1); }
 fn ng_loop_leave(c: i64) -> i64 { return ng_set(c, NG_DEPTH, ng(c, NG_DEPTH) - 1); }
 
+// Open the jump lists of a loop body; `ng_jumps_to` patches them.
+fn ng_jumps_begin(c: i64) -> i64 {
+    let rec = vnew_cap(3);
+    vpush(rec, vnew());
+    vpush(rec, vnew());
+    vpush(rec, vlen(ng(c, NG_AUTO)));
+    vpush(ng(c, NG_LOOPS), rec);
+    return rec;
+}
+
+// The frees jump `n` has of its own: values a later path moves, still
+// owned here.
+fn ng_jump_owned(c: i64, n: i64) -> i64 {
+    let out = life_jump_frees(c);
+    let own = ng(c, NG_JOWN);
+    let mut i = vlen(out) - 5;
+    while i >= 0 {
+        if vget(out, i) == n {
+            let site = vget(out, i + 1);
+            let mut j = vlen(own) - 2;
+            while j >= 0 && vget(own, j) != site {
+                j = j - 2;
+            }
+            if j >= 0 {
+                ng_free_as(c, vget(own, j + 1), site, vget(out, i + 2), vget(out, i + 3) == 1, vget(out, i + 4));
+            }
+        }
+        i = i - 5;
+    }
+    return 0;
+}
+
+// `break` / `continue`: free the heap-autofree locals of the scopes left
+// (those of the body) and what else is still owned, then jump. Statements
+// only (checker), so nothing is pushed on the stack here.
+fn ng_jump(c: i64, n: i64) -> i64 {
+    let k = nk(c, n);
+    let loops = ng(c, NG_LOOPS);
+    let rec = vget(loops, vlen(loops) - 1);
+    ng_frees(c, vget(rec, 2));
+    ng_jump_owned(c, n);
+    let mut list = vget(rec, 0);
+    if k == K_CONTINUE {
+        list = vget(rec, 1);
+    }
+    return vpush(list, x_jmp(ncode(c)));
+}
+
+// A `break` or `continue` of this loop appears in `body`.
+fn ng_list_jumps(c: i64, body: i64) -> bool {
+    let mut i: i64 = 0;
+    while i < list_len(c, body) {
+        if ng_node_jumps(c, list_at(c, body, i)) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ng_node_jumps(c: i64, n: i64) -> bool {
+    if n < 0 {
+        return false;
+    }
+    let k = nk(c, n);
+    if k == K_BREAK || k == K_CONTINUE {
+        return true;
+    }
+    if k == K_IF {
+        return ng_list_jumps(c, nb(c, n)) || ng_list_jumps(c, nc(c, n));
+    }
+    if k == K_LENS {
+        return ng_list_jumps(c, nc(c, n));
+    }
+    if k == K_MATCH {
+        let arms = nb(c, n);
+        let mut i: i64 = 0;
+        while i < list_len(c, arms) {
+            if ng_node_jumps(c, list_at(c, arms, i + 2)) {
+                return true;
+            }
+            i = i + 3;
+        }
+    }
+    return false;
+}
+
 // `n` mentions one of the names in `names`, or is a construct this check
 // does not look into.
 fn ng_mentions(c: i64, n: i64, names: i64) -> bool {
@@ -6111,6 +6213,9 @@ fn ng_vhas(v: i64, x: i64) -> bool {
 // assignments and calls that use none of the body's own `let` names (the
 // latch, generated a second time ahead of the body), or -1.
 fn ng_latch_if(c: i64, body: i64) -> i64 {
+    if ng_list_jumps(c, body) {
+        return -1;
+    }
     let n = list_len(c, body);
     let mut t: i64 = n - 1;
     while t >= 0 && (nk(c, list_at(c, body, t)) == K_ASSIGN || nk(c, list_at(c, body, t)) == K_CALL) {
@@ -6215,7 +6320,10 @@ fn ng_while(c: i64, n: i64) -> i64 {
         }
         ng_patch_all(c, out);
     } else {
+        let jumps = ng_jumps_begin(c);
         ng_block_v(c, body, true);
+        // `continue` lands on the condition, as the end of the body does
+        ng_patch_all(c, vget(jumps, 1));
         x_patch_here(b, enter);
         let back = vnew();
         ng_branch(c, na(c, n), true, back);
@@ -6224,6 +6332,8 @@ fn ng_while(c: i64, n: i64) -> i64 {
             x_patch_rel(b, vget(back, i), top);
             i = i + 1;
         }
+        ng_patch_all(c, vget(jumps, 0));
+        vpop(ng(c, NG_LOOPS));
     }
     ng_loop_leave(c);
     vtrunc(ng(c, NG_STRLEN), vlen(ng(c, NG_STRLEN)) - 2 * hoisted);
@@ -6265,8 +6375,10 @@ fn ng_for(c: i64, n: i64) -> i64 {
         x_rmx(b, 0, 139, 0, 0, 1, 3, 8);
     }
     ng_store(c, var);
+    let jumps = ng_jumps_begin(c);
     ng_block_v(c, nc(c, n), true);
     ng_scope_end(c, mark);
+    ng_patch_all(c, vget(jumps, 1)); // `continue`: the increment
     let sr = ng_reg(c, start);
     if sr >= 0 {
         x_ri(b, 0, sr, 1);
@@ -6277,6 +6389,8 @@ fn ng_for(c: i64, n: i64) -> i64 {
     ng_load(c, start);
     ng_op_apply(c, OP_LT, 0, 2, end);
     x_patch_rel(b, x_jcc(b, 12), top);
+    ng_patch_all(c, vget(jumps, 0));
+    vpop(ng(c, NG_LOOPS));
     ng_loop_leave(c);
     return x_mov_rax_imm(b, 0);
 }
@@ -7190,6 +7304,7 @@ fn ng_gen(c: i64, n: i64) -> i64 {
     if k == K_WHILE { return ng_while(c, n); }
     if k == K_FOR { return ng_for(c, n); }
     if k == K_RETURN { return ng_return(c, n); }
+    if k == K_BREAK || k == K_CONTINUE { return ng_jump(c, n); }
     if k == K_LENS { return ng_lens(c, n); }
     if k == K_TUPLE { return ng_tuple(c, n); }
     if k == K_TINDEX {
@@ -7469,6 +7584,7 @@ fn ng_function_pass(c: i64, f: i64, prelude: i64) -> i64 {
     vtrunc(ng(c, NG_SRMAP), 0);
     vtrunc(ng(c, NG_TOPSLOTS), 0);
     vtrunc(ng(c, NG_AUTO), 0);
+    vtrunc(ng(c, NG_JOWN), 0);
     vtrunc(ng(c, NG_AUTOBASE), 0);
     vtrunc(ng(c, NG_TEMPS), 0);
     ng_set(c, NG_TAILFREE, -1);
@@ -7891,6 +8007,7 @@ fn generate_native_for(c: i64, target: i64) -> i64 {
     ng_set(c, NG_TOPSLOTS, vnew());
     ng_set(c, NG_NAMESV, vnew());
     ng_set(c, NG_EXITS, vnew());
+    ng_set(c, NG_LOOPS, vnew());
     ng_set(c, NG_NONE, vnew());
     ng_set(c, NG_SLEN, vnew());
     ng_set(c, NG_SMAX, vnew());
@@ -7900,6 +8017,7 @@ fn generate_native_for(c: i64, target: i64) -> i64 {
     ng_set(c, NG_DISCARD, 0);
     ng_set(c, NG_PIN, vnew());
     ng_set(c, NG_AUTO, vnew());
+    ng_set(c, NG_JOWN, vnew());
     ng_set(c, NG_AUTOBASE, vnew());
     ng_set(c, NG_TEMPS, vnew());
     ng_set(c, NG_TAILFREE, -1);

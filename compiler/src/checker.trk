@@ -68,8 +68,11 @@ const CK_ID_STR_FREE = 27;   // ids are unique per text, so no string compare
 const CK_ID_VEC_FREE = 28;
 const CK_ID_FILE_CLOSE = 29;
 const CK_ID_ABORT = 30;
-const CK_REUSED = 31;        // per name: 1 when some assignment may store a handle in it
-const CK_SLOTS = 32;
+const CK_REUSED = 31;    // per name: 1 when some assignment may store a handle in it
+const CK_LOOP = 32;      // the innermost loop being checked (LP_*), -1 outside one
+const CK_JUMPS = 33;     // `break`/`continue` nodes standing as statements of a loop body
+const CK_LIFELOOP = 34;  // life.trk: the innermost loop being walked (LL_*), -1 outside one
+const CK_SLOTS = 35;
 
 fn ck(c: i64, slot: i64) -> i64 { return vget(cx(c, CX_CHK), slot); }
 fn ck_set(c: i64, slot: i64, v: i64) -> i64 { return vset(cx(c, CX_CHK), slot, v); }
@@ -219,6 +222,12 @@ fn check_pattern_type(c: i64, p: i64, ty: i64) -> bool {
     if k == T_CUSTOM {
         if generic_binding(c, na(c, t)) >= 0 {
             return false;
+        }
+        // `Box { .. }` matched on a `Box<i64>` reads that instance
+        let inst = instance_of(c, t);
+        if is_struct && inst >= 0 && struct_def(c, want) == nd(c, inst) {
+            node_set_a(c, p, na(c, t));
+            return true;
         }
         if na(c, t) == want && is_struct == (kind == 3) {
             return true;
@@ -833,6 +842,9 @@ fn subst_generic(c: i64, ty: i64, f: i64, args: i64) -> i64 {
     if ty < 0 {
         return -1;
     }
+    if instance_of(c, ty) >= 0 {
+        return subst_instance(c, ty, f, args);
+    }
     if nk(c, ty) == T_CUSTOM {
         let generics = nb(c, f);
         let name = na(c, ty);
@@ -848,7 +860,7 @@ fn subst_generic(c: i64, ty: i64, f: i64, args: i64) -> i64 {
                     }
                     p = p + 2;
                 }
-                return ck(c, CK_TY_UNK);
+                return bind_through_instance(c, name, f, args);
             }
             g = g + 1;
         }
@@ -866,6 +878,188 @@ fn subst_generic(c: i64, ty: i64, f: i64, args: i64) -> i64 {
         return node1(c, T_TUPLE, list_end(c, mark), -1);
     }
     return ty;
+}
+
+// The type of generic `name` found inside a `Box<name>` parameter of `f`.
+fn bind_through_instance(c: i64, name: i64, f: i64, args: i64) -> i64 {
+    let params = nc(c, f);
+    let mut p: i64 = 0;
+    while p < list_len(c, params) && p / 2 < list_len(c, args) {
+        let pty = ty_unwrap(c, list_at(c, params, p + 1));
+        if instance_of(c, pty) >= 0 {
+            let r = match_generic(c, name, pty, infer_type(c, list_at(c, args, p / 2)));
+            if r >= 0 {
+                return r;
+            }
+        }
+        p = p + 2;
+    }
+    return ck(c, CK_TY_UNK);
+}
+
+// A generic function's `Box<T>` result at this call.
+fn subst_instance(c: i64, ty: i64, f: i64, args: i64) -> i64 {
+    let generics = nb(c, f);
+    let found = vnew();
+    let mut i: i64 = 0;
+    while i < list_len(c, generics) {
+        vpush(found, subst_generic(c, node1(c, T_CUSTOM, list_at(c, generics, i), -1), f, args));
+        i = i + 1;
+    }
+    let mark = list_begin(c);
+    i = 0;
+    while i < vlen(found) {
+        list_item(c, vget(found, i));
+        i = i + 1;
+    }
+    return subst_params(c, ty, generics, list_end(c, mark), 0);
+}
+
+// ------------------------------------------------------- generic structs
+
+// Name the instance a `Box { .. }` literal builds: each type parameter
+// from the first field value whose declared type mentions it.
+fn sinit_resolve(c: i64, n: i64) -> i64 {
+    if vget(c, CX_GINST) == 0 {
+        return 0;
+    }
+    let s = struct_def(c, na(c, n));
+    if s < 0 || !is_struct_template(c, s) {
+        return 0;
+    }
+    let params = nc(c, s);
+    let decl = nb(c, s);
+    let fields = nb(c, n);
+    let found = vnew();
+    let mut p: i64 = 0;
+    while p < list_len(c, params) {
+        let name = list_at(c, params, p);
+        let mut bound: i64 = -1;
+        let mut i: i64 = 0;
+        while i < list_len(c, fields) && bound < 0 {
+            let idx = struct_field_index(c, s, list_at(c, fields, i));
+            if idx >= 0 {
+                let mut t = infer_type(c, list_at(c, fields, i + 1));
+                if t >= 0 && t == ck(c, CK_TY_STRLIT) {
+                    t = ty_custom(c, "Str");
+                }
+                if t >= 0 && !is_prim(c, t, PRIM_VOID) {
+                    bound = match_generic(c, name, list_at(c, decl, idx * 2 + 1), t);
+                }
+            }
+            i = i + 2;
+        }
+        if bound < 0 {
+            cfail(c, n, text_cat3("Cannot infer type argument ", quoted(c, name), text_cat3(" of struct ", quoted(c, na(c, s)), "; write it as `Name<..> { .. }`.")));
+        }
+        vpush(found, bound);
+        p = p + 1;
+    }
+    let mark = list_begin(c);
+    let mut j: i64 = 0;
+    while j < vlen(found) {
+        list_item(c, vget(found, j));
+        j = j + 1;
+    }
+    return node_set_a(c, n, generic_instance(c, s, list_end(c, mark), 0));
+}
+
+// `let b: Box<i64> = Box { val: 5 };` builds the declared instance.
+fn sinit_adopt(c: i64, value: i64, want: i64) -> i64 {
+    if vget(c, CX_GINST) == 0 || nk(c, value) != K_SINIT {
+        return 0;
+    }
+    let s = struct_def(c, na(c, value));
+    let t = instance_of(c, ty_unwrap(c, want));
+    if s >= 0 && is_struct_template(c, s) && t >= 0 && nd(c, t) == s {
+        node_set_a(c, value, na(c, t));
+    }
+    return 0;
+}
+
+// Each value of an instance literal must fit the field's type.
+fn check_instance_fields(c: i64, n: i64, fields: i64) -> i64 {
+    let s = struct_def(c, na(c, n));
+    if s < 0 || nd(c, s) < 0 {
+        return 0;
+    }
+    let mut i: i64 = 0;
+    while i < list_len(c, fields) {
+        let idx = struct_field_index(c, s, list_at(c, fields, i));
+        if idx >= 0 {
+            let want = list_at(c, nb(c, s), idx * 2 + 1);
+            let have = value_type(c, list_at(c, fields, i + 1));
+            if !type_fits(c, want, have, -1, 0) {
+                cfail(c, list_at(c, fields, i + 1), text_cat3("Field ", quoted(c, list_at(c, fields, i)), text_cat3(text_cat3(" of struct ", quoted(c, na(c, n)), " expects "), type_text(c, want), text_cat3(" but got ", type_text(c, have), "."))));
+            }
+        }
+        i = i + 2;
+    }
+    return 0;
+}
+
+// 0 unknown, else a class of values that never stand in for another's.
+fn type_class(c: i64, t: i64) -> i64 {
+    if is_string_type(c, t) { return 1; }
+    let k = nk(c, t);
+    if k == T_PRIM {
+        if na(c, t) == PRIM_BOOL { return 2; }
+        if na(c, t) == PRIM_VOID { return 0; }
+        return 3;
+    }
+    if k == T_CUSTOM && struct_def(c, na(c, t)) >= 0 { return 4; }
+    if k == T_TUPLE { return 5; }
+    if k == T_ARRAY || k == T_SLICE { return 6; }
+    return 0;
+}
+
+// False only when a `have` value certainly is no `want`. `gens` lists the
+// callee's type parameters, which fit anything.
+fn type_fits(c: i64, want: i64, have: i64, gens: i64, depth: i64) -> bool {
+    let w = ty_unwrap(c, want);
+    let h = ty_unwrap(c, have);
+    if w < 0 || h < 0 || h == ck(c, CK_TY_UNK) || depth > 16 {
+        return true;
+    }
+    if nk(c, w) == T_CUSTOM {
+        let mut i: i64 = 0;
+        while gens >= 0 && i < list_len(c, gens) {
+            if list_at(c, gens, i) == na(c, w) {
+                return true;
+            }
+            i = i + 1;
+        }
+        if generic_binding(c, na(c, w)) >= 0 {
+            return true;
+        }
+    }
+    if nk(c, h) == T_CUSTOM && generic_binding(c, na(c, h)) >= 0 {
+        return true;
+    }
+    let wc = type_class(c, w);
+    let hc = type_class(c, h);
+    if wc == 0 || hc == 0 {
+        return true;
+    }
+    if wc != hc {
+        return false;
+    }
+    if wc != 4 {
+        return true;
+    }
+    let ws = instance_of(c, w);
+    let hs = instance_of(c, h);
+    if ws >= 0 && hs >= 0 && nd(c, ws) == nd(c, hs) {
+        let mut i: i64 = 0;
+        while i < list_len(c, nc(c, ws)) {
+            if !type_fits(c, list_at(c, nc(c, ws), i), list_at(c, nc(c, hs), i), gens, depth + 1) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    return type_canon(c, na(c, w)) == type_canon(c, na(c, h));
 }
 
 fn call_type(c: i64, name: i64, args: i64) -> i64 {
@@ -994,7 +1188,10 @@ fn infer_type(c: i64, n: i64) -> i64 {
         }
         return ty_ref(c, t);
     }
-    if k == K_SINIT { return node1(c, T_CUSTOM, na(c, n), -1); }
+    if k == K_SINIT {
+        sinit_resolve(c, n);
+        return node1(c, T_CUSTOM, na(c, n), -1);
+    }
     if k == K_FIELD {
         let mut t = infer_type(c, na(c, n));
         if t >= 0 && nk(c, t) == T_REF {
@@ -1223,6 +1420,9 @@ fn call_value_type(c: i64, n: i64) -> i64 {
     }
     if nk(c, ret) == T_PRIM {
         return ret;
+    }
+    if instance_of(c, ret) >= 0 {
+        return subst_generic(c, ret, f, nb(c, n));
     }
     let mut p: i64 = 0;
     while nk(c, ret) == T_CUSTOM && p < list_len(c, params) && p / 2 < list_len(c, nb(c, n)) {
@@ -1828,8 +2028,8 @@ fn bind_pattern(c: i64, p: i64, ty: i64, pt: i64, mutable: i64, known: bool) -> 
 }
 
 // True when control never leaves `body` normally: it returns, aborts,
-// loops forever (`while true`; there is no `break`), or ends in an if/else
-// or match whose every branch diverges.
+// loops forever (`while true` without a `break`), jumps (`break`,
+// `continue`), or ends in an if/else or match whose every branch diverges.
 fn body_diverges(c: i64, body: i64) -> bool {
     let mut i: i64 = 0;
     while i < list_len(c, body) {
@@ -1846,7 +2046,7 @@ fn node_diverges(c: i64, n: i64) -> bool {
         return false;
     }
     let k = nk(c, n);
-    if k == K_RETURN {
+    if k == K_RETURN || k == K_BREAK || k == K_CONTINUE {
         return true;
     }
     if k == K_CALL {
@@ -1858,7 +2058,7 @@ fn node_diverges(c: i64, n: i64) -> bool {
         return text_eq(t, "abort") || text_eq(t, "exit");
     }
     if k == K_WHILE {
-        return nk(c, na(c, n)) == K_BOOL && na(c, na(c, n)) == 1;
+        return nk(c, na(c, n)) == K_BOOL && na(c, na(c, n)) == 1 && !body_breaks(c, nb(c, n));
     }
     if k == K_IF {
         return body_diverges(c, nb(c, n)) && body_diverges(c, nc(c, n));
@@ -1878,6 +2078,165 @@ fn node_diverges(c: i64, n: i64) -> bool {
         return true;
     }
     return false;
+}
+
+// A `break` of this loop appears in `body`: in it, or in the branches and
+// arms of its statements (a nested loop's `break` is its own).
+fn body_breaks(c: i64, body: i64) -> bool {
+    let mut i: i64 = 0;
+    while i < list_len(c, body) {
+        if node_breaks(c, list_at(c, body, i)) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn node_breaks(c: i64, n: i64) -> bool {
+    if n < 0 {
+        return false;
+    }
+    let k = nk(c, n);
+    if k == K_BREAK {
+        return true;
+    }
+    if k == K_IF {
+        return body_breaks(c, nb(c, n)) || body_breaks(c, nc(c, n));
+    }
+    if k == K_LENS {
+        return body_breaks(c, nc(c, n));
+    }
+    if k == K_MATCH {
+        let arms = nb(c, n);
+        let mut i: i64 = 0;
+        while i < list_len(c, arms) {
+            if node_breaks(c, list_at(c, arms, i + 2)) {
+                return true;
+            }
+            i = i + 3;
+        }
+    }
+    return false;
+}
+
+// ------------------------------------------------------ break, continue
+//
+// A jump is allowed only as a statement: of a loop body, or of an `if`
+// branch or `match` arm that is itself a statement there. A jump inside a
+// value (`let x = if ..`) would leave a half-built expression behind.
+
+fn mark_jumps(c: i64, n: i64) -> i64 {
+    if n < 0 {
+        return 0;
+    }
+    let k = nk(c, n);
+    if k == K_BREAK || k == K_CONTINUE {
+        vpush(ck(c, CK_JUMPS), n);
+    } else if k == K_IF {
+        mark_jump_list(c, nb(c, n));
+        mark_jump_list(c, nc(c, n));
+    } else if k == K_LENS {
+        mark_jump_list(c, nc(c, n));
+    } else if k == K_MATCH {
+        let arms = nb(c, n);
+        let mut i: i64 = 0;
+        while i < list_len(c, arms) {
+            mark_jumps(c, list_at(c, arms, i + 2));
+            i = i + 3;
+        }
+    }
+    return 0;
+}
+
+fn mark_jump_list(c: i64, l: i64) -> i64 {
+    let mut i: i64 = 0;
+    while i < list_len(c, l) {
+        mark_jumps(c, list_at(c, l, i));
+        i = i + 1;
+    }
+    return 0;
+}
+
+// The record of the loop being checked.
+const LP_PRE = 0;    // snapshot at loop entry
+const LP_EXITS = 1;  // (slot, state, borrows) of outer slots at each `break`
+const LP_JUMPS = 2;  // jumps checked
+const LP_WIDTH = 3;
+
+// Linear slot `i` that was Active at loop entry is Spent: the next
+// iteration would move it again.
+fn loop_consumed(c: i64, n: i64, i: i64, long_message: bool) -> i64 {
+    let name = vf(c, i, V_NAME);
+    if long_message {
+        return cfail(c, n, text_cat3("Cannot consume linear resource ", quoted(c, name), " inside a loop. It was declared outside the loop and would be double-freed/moved on subsequent iterations."));
+    }
+    return cfail(c, n, text_cat3("Cannot consume linear resource ", quoted(c, name), " inside a loop."));
+}
+
+// Every outer linear slot that was Active at loop entry must still be so
+// when control goes round again (end of body, or `continue`).
+fn check_back_edge(c: i64, n: i64, pre: i64, long_message: bool) -> i64 {
+    let count = vget(pre, 0);
+    // Only a slot whose state was written can have gone Active -> Spent.
+    let t = touched_slots(c, pre, count);
+    let prestate = ck(c, CK_PRESTATE);
+    let mut k: i64 = 0;
+    while k < vlen(t) {
+        let i = vget(t, k);
+        let mut pre_state = vget(prestate, i);
+        if pre_state < 0 {
+            pre_state = vf(c, i, V_STATE);
+        }
+        if slot_visible(c, i) && pre_state == ST_ACTIVE && !is_copy_name(c, vf(c, i, V_NAME), i) && vf(c, i, V_STATE) == ST_SPENT {
+            loop_consumed(c, n, i, long_message);
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn check_jump(c: i64, n: i64) -> i64 {
+    let mut word = "'break'";
+    if nk(c, n) == K_CONTINUE {
+        word = "'continue'";
+    }
+    let loop_ = ck(c, CK_LOOP);
+    if loop_ < 0 {
+        return cfail(c, n, text_cat(word, " outside a loop."));
+    }
+    let jumps = ck(c, CK_JUMPS);
+    let mut marked = false;
+    let mut i: i64 = 0;
+    while i < vlen(jumps) {
+        if vget(jumps, i) == n {
+            marked = true;
+        }
+        i = i + 1;
+    }
+    if !marked {
+        return cfail(c, n, text_cat(word, " must be a statement of the loop body, not part of a value."));
+    }
+    let pre = vget(loop_, LP_PRE);
+    if vlen(ck(c, CK_LENSLOCK)) > vget(pre, 2) {
+        return cfail(c, n, text_cat(word, " cannot leave a `with` block."));
+    }
+    vset(loop_, LP_JUMPS, vget(loop_, LP_JUMPS) + 1);
+    if nk(c, n) == K_CONTINUE {
+        return check_back_edge(c, n, pre, true);
+    }
+    let count = vget(pre, 0);
+    let t = touched_slots(c, pre, count);
+    let exits = vget(loop_, LP_EXITS);
+    let mut k: i64 = 0;
+    while k < vlen(t) {
+        let slot = vget(t, k);
+        vpush(exits, slot);
+        vpush(exits, vf(c, slot, V_STATE));
+        vpush(exits, vf(c, slot, V_BORROWS));
+        k = k + 1;
+    }
+    return 0;
 }
 
 fn check_if(c: i64, n: i64) -> i64 {
@@ -1988,29 +2347,38 @@ fn check_if(c: i64, n: i64) -> i64 {
     return 0;
 }
 
+// After the loop: the state at loop entry (the normal exit), joined with
+// the state at every `break`. A value moved on a path that breaks is moved
+// after the loop.
 fn check_loop_body(c: i64, n: i64, body: i64, pre: i64, long_message: bool) -> i64 {
+    let loop_ = vfill(vnew_cap(LP_WIDTH), LP_WIDTH, 0);
+    vset(loop_, LP_PRE, pre);
+    vset(loop_, LP_EXITS, vnew());
+    let outer = ck(c, CK_LOOP);
+    ck_set(c, CK_LOOP, loop_);
+    mark_jump_list(c, body);
     check_body(c, body);
-    let count = vget(pre, 0);
-    // Only a slot whose state was written can have gone Active -> Spent.
-    let t = touched_slots(c, pre, count);
-    let prestate = ck(c, CK_PRESTATE);
-    let mut k: i64 = 0;
-    while k < vlen(t) {
-        let i = vget(t, k);
-        let name = vf(c, i, V_NAME);
-        let mut pre_state = vget(prestate, i);
-        if pre_state < 0 {
-            pre_state = vf(c, i, V_STATE);
-        }
-        if slot_visible(c, i) && pre_state == ST_ACTIVE && !is_copy_name(c, name, i) && vf(c, i, V_STATE) == ST_SPENT {
-            if long_message {
-                cfail(c, n, text_cat3("Cannot consume linear resource ", quoted(c, name), " inside a loop. It was declared outside the loop and would be double-freed/moved on subsequent iterations."));
-            }
-            cfail(c, n, text_cat3("Cannot consume linear resource ", quoted(c, name), " inside a loop."));
-        }
-        k = k + 1;
+    ck_set(c, CK_LOOP, outer);
+    // A body that always jumps or returns never falls into its back edge
+    // (each `continue` was checked where it stands).
+    if vget(loop_, LP_JUMPS) == 0 || !body_diverges(c, body) {
+        check_back_edge(c, n, pre, long_message);
     }
     restore(c, pre);
+    let exits = vget(loop_, LP_EXITS);
+    let mut k: i64 = 0;
+    while k < vlen(exits) {
+        let slot = vget(exits, k);
+        if slot_visible(c, slot) {
+            if vget(exits, k + 1) == ST_SPENT {
+                sset(c, slot, V_STATE, ST_SPENT);
+            }
+            if vget(exits, k + 2) >= 0 && vf(c, slot, V_BORROWS) < 0 {
+                sset(c, slot, V_BORROWS, vget(exits, k + 2));
+            }
+        }
+        k = k + 3;
+    }
     update_borrow_states(c);
     return 0;
 }
@@ -2047,6 +2415,21 @@ fn match_generic(c: i64, name: i64, pty: i64, aty: i64) -> i64 {
     if k == T_CUSTOM {
         if na(c, pty) == name {
             return aty;
+        }
+        // `Box<T>` against `Box<i64>`: match the arguments pairwise
+        let ps = instance_of(c, pty);
+        if ps >= 0 {
+            let inst = instance_of(c, ty_unwrap(c, aty));
+            if inst >= 0 && nd(c, inst) == nd(c, ps) {
+                let mut j: i64 = 0;
+                while j < list_len(c, nc(c, ps)) {
+                    let r = match_generic(c, name, list_at(c, nc(c, ps), j), list_at(c, nc(c, inst), j));
+                    if r >= 0 {
+                        return r;
+                    }
+                    j = j + 1;
+                }
+            }
         }
         return -1;
     }
@@ -2178,6 +2561,8 @@ fn check_function(c: i64, n: i64, is_macro: bool) -> i64 {
     let saved_ret = ck(c, CK_RET);
     let saved_locks = ck(c, CK_LENSLOCK);
     let saved_lens = ck(c, CK_LENSCOUNT);
+    let saved_loop = ck(c, CK_LOOP);
+    ck_set(c, CK_LOOP, -1);
     if is_macro {
         // Macro bodies start from an empty scope (no globals).
         ck_set(c, CK_FLOOR, var_count(c));
@@ -2217,6 +2602,7 @@ fn check_function(c: i64, n: i64, is_macro: bool) -> i64 {
     ck_set(c, CK_LENSLOCK, saved_locks);
     restore(c, pre);
     ck_set(c, CK_LENSCOUNT, saved_lens);
+    ck_set(c, CK_LOOP, saved_loop);
     return 0;
 }
 
@@ -2841,10 +3227,14 @@ fn check_call_args(c: i64, n: i64) -> i64 {
         }
         let mut i: i64 = 0;
         while i < want {
-            let expected = struct_name_of(c, list_at(c, params, i * 2 + 1));
-            if expected >= 0 {
+            let pty = list_at(c, params, i * 2 + 1);
+            let expected = struct_name_of(c, pty);
+            if instance_of(c, ty_unwrap(c, pty)) >= 0 {
+                check_instance_arg(c, n, i, pty, nb(c, f));
+            } else if expected >= 0 {
                 let actual = struct_name_of(c, infer_type(c, list_at(c, args, i)));
-                if actual >= 0 && actual != expected {
+                let gens = nb(c, f);
+                if actual >= 0 && actual != expected && !(vget(c, CX_GINST) != 0 && type_fits(c, pty, infer_type(c, list_at(c, args, i)), gens, 0)) {
                     cfail(c, list_at(c, args, i), text_cat3("Argument ", text_of_int(i + 1), text_cat3(" of ", quoted(c, name), text_cat3(" expects struct ", quoted(c, expected), text_cat3(" but got ", quoted(c, actual), ".")))));
                 }
             }
@@ -2864,6 +3254,24 @@ fn check_call_args(c: i64, n: i64) -> i64 {
         return cfail(c, n, text_cat3("Builtin ", quoted(c, name), text_cat3(" expects ", text_of_int(want), text_cat3(" argument(s) but got ", text_of_int(got), "."))));
     }
     return 0;
+}
+
+// A `Box<..>` parameter takes only an instance of `Box` that fits it: the
+// callee reads the value's fields. An argument of unknown type passes.
+fn check_instance_arg(c: i64, call: i64, i: i64, pty: i64, gens: i64) -> i64 {
+    let arg = list_at(c, nb(c, call), i);
+    let have = value_type(c, arg);
+    let h = ty_unwrap(c, have);
+    // unions and the builtin containers have no type class, yet are no struct
+    let mut other = false;
+    if h >= 0 && nk(c, h) == T_CUSTOM && struct_def(c, na(c, h)) < 0 && generic_binding(c, na(c, h)) < 0 {
+        let text = name_text(c, na(c, h));
+        other = is_payload_union(c, na(c, h)) || text_eq(text, "Vec") || text_eq(text, "Ring") || text_eq(text, "Map");
+    }
+    if !other && type_fits(c, pty, have, gens, 0) {
+        return 0;
+    }
+    return cfail(c, arg, text_cat3("Argument ", text_of_int(i + 1), text_cat3(" of ", quoted(c, na(c, call)), text_cat3(" expects struct ", quoted(c, na(c, ty_unwrap(c, pty))), text_cat3(" but got '", type_text(c, h), "'.")))));
 }
 
 // Assignment target `p.x`, `t.0`, or `a[i]`: the root variable must be
@@ -2999,6 +3407,7 @@ fn check_expr(c: i64, n: i64) -> i64 {
         return 0;
     }
     if k == K_SINIT {
+        sinit_resolve(c, n);
         let fields = nb(c, n);
         let decl = struct_def(c, na(c, n));
         if decl >= 0 {
@@ -3017,6 +3426,7 @@ fn check_expr(c: i64, n: i64) -> i64 {
             i = i + 2;
         }
         check_sinit_fields(c, n, decl, fields);
+        check_instance_fields(c, n, fields);
         return 0;
     }
     if k == K_CALL {
@@ -3028,6 +3438,9 @@ fn check_expr(c: i64, n: i64) -> i64 {
     if k == K_LET {
         let value = nd(c, n);
         reject_lens_escape(c, value);
+        if nc(c, n) >= 0 {
+            sinit_adopt(c, value, nc(c, n));
+        }
         check_expr(c, value);
         let mut ty = nc(c, n);
         if ty < 0 {
@@ -3075,6 +3488,9 @@ fn check_expr(c: i64, n: i64) -> i64 {
             vf_set(c, each, V_VALUE, for_elem_type(c, value_type(c, iter)));
         }
         return check_loop_body(c, n, nc(c, n), pre, false);
+    }
+    if k == K_BREAK || k == K_CONTINUE {
+        return check_jump(c, n);
     }
     if k == K_RETURN {
         let value = na(c, n);
@@ -3197,6 +3613,9 @@ fn checker_init(c: i64) -> i64 {
     ck_set(c, CK_PARAMS, vnew());
     ck_set(c, CK_FNNAMES, vnew_cap(1024));
     ck_set(c, CK_NOSUGGEST, vnew());
+    ck_set(c, CK_LOOP, -1);
+    ck_set(c, CK_JUMPS, vnew());
+    ck_set(c, CK_LIFELOOP, -1);
     ck_set(c, CK_ID_FREE, intern(c, "free"));
     ck_set(c, CK_ID_STR_FREE, intern(c, "str_free"));
     ck_set(c, CK_ID_VEC_FREE, intern(c, "vec_free"));
@@ -3380,5 +3799,181 @@ fn check_items(c: i64, from: i64, pend: i64) -> i64 {
     }
     // Pass 3: generic function bodies, once per instantiation.
     check_instantiations(c, from, pend);
+    return 0;
+}
+
+// ------------------------------------------------- `check --all-defined`
+//
+// `trackc build` reports a call no loaded module defines only after it has
+// loaded the Track runtime (compiler/rt/) and generated code for the whole
+// program. These three passes find the same calls from the front end alone:
+// the runtime's function names come from its embedded source text, so no
+// runtime module is loaded and nothing is emitted.
+
+// True for a byte of a Track identifier.
+fn is_name_byte(b: i64) -> bool {
+    return (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95;
+}
+
+// Offset of the name on a top-level `fn <name>` (or, with `consts`,
+// `const <name>`) line starting at `i`, or -1. The `fn` set includes the
+// OS layer's `extern "lib" fn <name>` imports.
+fn decl_name_at(src: i64, n: i64, i: i64, consts: bool) -> i64 {
+    if !consts && load8(src + i) == 102 && i + 2 < n && load8(src + i + 1) == 110 && load8(src + i + 2) == 32 {
+        return i + 3; // "fn "
+    }
+    if !consts && load8(src + i) == 101 && i + 7 < n && load8(src + i + 1) == 120 && load8(src + i + 6) == 32 {
+        let mut j: i64 = i + 7;
+        while j + 4 < n && load8(src + j) != 10 {
+            if load8(src + j) == 32 && load8(src + j + 1) == 102 && load8(src + j + 2) == 110 && load8(src + j + 3) == 32 {
+                return j + 4;
+            }
+            j = j + 1;
+        }
+    }
+    if consts && load8(src + i) == 99 && i + 5 < n && load8(src + i + 1) == 111 && load8(src + i + 2) == 110 && load8(src + i + 3) == 115 && load8(src + i + 4) == 116 && load8(src + i + 5) == 32 {
+        return i + 6; // "const "
+    }
+    return -1;
+}
+
+// Set `set[name id]` for every top-level `fn` (or `const`) line of `src`.
+fn scan_decl_names(c: i64, src: i64, set: i64, consts: bool) -> i64 {
+    let n = text_len(src);
+    let mut i: i64 = 0;
+    while i < n {
+        let st = decl_name_at(src, n, i, consts);
+        if st >= 0 {
+            let mut j: i64 = st;
+            while j < n && is_name_byte(load8(src + j)) {
+                j = j + 1;
+            }
+            if j > st {
+                // not str_substr: it measures the whole source every time
+                let name = sb_new();
+                let mut k: i64 = st;
+                while k < j {
+                    sb_byte(name, load8(src + k));
+                    k = k + 1;
+                }
+                set_add(set, intern(c, sb_text(name)));
+            }
+            i = j;
+        }
+        // on to the next line
+        while i < n && load8(src + i) != 10 {
+            i = i + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// A set of name ids, as a vector of flags indexed by id.
+fn set_add(set: i64, id: i64) -> i64 {
+    while vlen(set) <= id {
+        vpush(set, 0);
+    }
+    return vset(set, id, 1);
+}
+
+fn set_has(set: i64, id: i64) -> bool {
+    return id < vlen(set) && vget(set, id) == 1;
+}
+
+// The name id `trackc build` resolves a call's callee by (ngen's
+// `ng_call_body`), or -1 for a variant constructor the emitter inlines.
+fn call_symbol(c: i64, n: i64) -> i64 {
+    let name = na(c, n);
+    if name < 0 {
+        return -1;
+    }
+    if is_qualified(c, name) && variant_disc(c, name) >= 0 {
+        return -1;
+    }
+    if ni(c, name, NI_FN) < 0 {
+        return last_segment(c, name);
+    }
+    return name;
+}
+
+// Calls ngen lowers itself (`ng_builtin`, `abort`, `exit`): no function of
+// that name has to exist. The checker knows more builtin names than these
+// (`memcmp`, ...); build rejects the ones with no runtime definition.
+fn emitter_lowers(n: i64) -> bool {
+    return text_eq(n, "syscall6") || text_eq(n, "memset") || text_eq(n, "write")
+        || text_eq(n, "open64") || text_eq(n, "fchmod") || text_eq(n, "close")
+        || text_eq(n, "load64") || text_eq(n, "load8") || text_eq(n, "store64")
+        || text_eq(n, "store8") || text_eq(n, "abort") || text_eq(n, "exit");
+}
+
+// A `fn`/`@macro`/`const` of the program whose name the runtime also defines and the
+// emitter reads by name: `isolate_runtime` cannot rename it, so the build
+// rejects it (E0201, reported here at the program's own definition).
+fn reserved_clash(c: i64, fns: i64, consts: i64) -> i64 {
+    let items = cx(c, CX_ITEMS);
+    let mut i: i64 = 0;
+    while i < vlen(items) {
+        let n = vget(items, i);
+        let k = nk(c, n);
+        if (k == K_FN || k == K_MACRODEF) && set_has(fns, na(c, n)) && emitter_entry(name_text(c, na(c, n))) {
+            fail_at(c, npos(c, n), "E0201", text_cat3("duplicate definition of function '", name_text(c, na(c, n)), "'"));
+        }
+        if k == K_CONST && set_has(consts, na(c, n)) && emitter_entry(name_text(c, na(c, n))) {
+            fail_at(c, npos(c, n), "E0201", text_cat3("duplicate definition of constant '", name_text(c, na(c, n)), "' (reserved by the runtime)"));
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// `trackc check --all-defined`: every call must resolve as it would in
+// `trackc build`: a function of the program or the runtime, a variant, a
+// call the emitter lowers, or an `extern` (not on Linux). `rt_texts` holds
+// the runtime sources that build loads (main reads them, so this stays
+// callable from a program that imports only the front end). Exits 1 after
+// reporting, printing the build's message.
+fn check_all_defined(c: i64, rt_texts: i64, linux: bool) -> i64 {
+    let fns = vnew();
+    let consts = vnew();
+    let mut t: i64 = 0;
+    while t < vlen(rt_texts) {
+        scan_decl_names(c, vget(rt_texts, t), fns, false);
+        scan_decl_names(c, vget(rt_texts, t), consts, true);
+        t = t + 1;
+    }
+    reserved_clash(c, fns, consts);
+    let items = cx(c, CX_ITEMS);
+    let ext = vnew();
+    let mut i: i64 = 0;
+    while i < vlen(items) {
+        let n = vget(items, i);
+        if nk(c, n) == K_EXTERN {
+            set_add(ext, na(c, n));
+        }
+        i = i + 1;
+    }
+    let reported = vnew();
+    let mut bad: i64 = 0;
+    let mut m: i64 = 0;
+    while m < node_count(c) {
+        if nk(c, m) == K_CALL {
+            let target = call_symbol(c, m);
+            if target >= 0 && ni(c, target, NI_FN) < 0 && !set_has(fns, target) && !emitter_lowers(name_text(c, target)) && !set_has(reported, target) {
+                if !set_has(ext, target) {
+                    set_add(reported, target);
+                    err(text_cat3("trackc: native: undefined function '", name_text(c, target), "'\n"));
+                    bad = bad + 1;
+                } else if linux {
+                    err(text_cat3("trackc: native: imported function '", name_text(c, target), "' needs a windows or macos --target (x86_64 or aarch64; Linux output imports nothing)\n"));
+                    quit(1);
+                }
+            }
+        }
+        m = m + 1;
+    }
+    if bad > 0 {
+        quit(1);
+    }
     return 0;
 }

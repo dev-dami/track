@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Generic structs**: `struct Box<T>`, type arguments in types (`Box<i64>`,
+  `Box<Box<Str>>`), struct literals with inferred or written arguments,
+  generic functions over `Box<T>`, and arity / argument-mismatch errors.
+
 ### Fixed
 - Operands and arguments evaluate left to right; before, inlining could change
   a program's output.
@@ -34,6 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   trackc's C and native backends.
 
 ### Added
+- **`break` and `continue`** in `while` and `for` loops (innermost loop, no
+  labels). Ownership after a loop joins the normal exit with every `break`;
+  a jump may not leave a `with` block or stand inside a value. Both are now
+  keywords.
 - **Runtime written in Track** (`compiler/rt/*.trk`): every function of
   `runtime/track_runtime.c` on raw syscalls, no libc. `trackc build
   --rt=track` links it through the C backend. See

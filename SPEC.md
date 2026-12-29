@@ -104,6 +104,11 @@ The ownership state after a loop is the merge of:
 
 A variable is usable after the loop only if the merged state is consistent across all possible iteration counts, including zero iterations. If a variable can be `Active` when the loop is skipped but `Spent` after one or more iterations, the post-loop state is rejected unless the loop body restores the variable on every back-edge path.
 
+A `break` is a second way out of the loop: the state after the loop is the
+join of the normal exit and the state at every `break`, so a value moved on a
+path that breaks is moved after the loop. A `continue` is a back edge: a
+value from outside the loop may not be moved on the way to it.
+
 ---
 
 ## 6. Structs, Arrays, Anonymous Tuples & Destructuring
@@ -158,7 +163,7 @@ Generic functions are **templates** monomorphized at call sites.
 - **Inference**: Type parameters are inferred from argument types (variable bindings, literals). Annotate `let x: i64 = ...` when inference is ambiguous.
 - **Monomorphization**: Each distinct instantiation (`identity<i32>`, `identity<i64>`) produces a mangled concrete function (`identity__Ti32`). Call sites are rewritten; only instances are checked and emitted. No boxing, no runtime cost.
 - **Self-hosted backend**: because every value is a machine word (§11), `trackc` emits one C function per generic template; it behaves exactly like the per-instance functions the former Rust compiler emitted.
-- **Limitations (v0.6.0)**: Generic functions are fully supported. Generic structs (`struct Stack<T>`) header-parsing is reserved for a follow-on; `Stack<T>` as a type argument is not yet monomorphized.
+- **Generic structs**: `struct Box<T> { val: T }`, `struct Pair<T, U> { a: T, b: U }`. A type takes all its arguments: `Box<i64>`, `Box<Box<Str>>`; `Box` alone or a wrong count is an error. A literal infers them from its fields (`Box { val: 5 }`) or states them (`Box<i64> { val: 5 }`). Each `Box<X>` is an ordinary struct with `X` for `T`, so moves and drop glue follow `X`: the `Str` in a `Box<Str>` is freed with it. Patterns name the struct without arguments (`Box { val: v }`). Generic functions may take and return `Box<T>`.
 
 ---
 
@@ -174,6 +179,14 @@ lens aliases are immutable. Assigning to an undeclared name is an error.
 `for x in arr { ... }` binds `x` to each element of the array (or slice)
 `arr` in order; `arr` moves into the loop, so iterate `&arr` to keep using
 it. trackc rejects a scalar iterable (count with `for i in 0..n`).
+
+`break` leaves the innermost `while` or `for`; `continue` starts its next
+iteration (in a `for`, with the next element). There are no labels and no
+`break` with a value. Both must stand as statements of the loop body, or of an
+`if` branch or `match` arm that is itself such a statement, not inside a value
+(`let x = if c { break; } ..`). Neither may leave a `with` block: a loop
+inside a `with` block may jump, a `with` block inside a loop may not be
+jumped out of. The values owned by the scopes a jump leaves are freed there.
 
 ## 11. Runtime Value Model
 

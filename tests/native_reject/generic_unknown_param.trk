@@ -1,0 +1,7 @@
+// `U` is no type parameter of `Box`.
+struct Box<T> { val: T, other: U }
+
+fn main() {
+    let b = Box { val: 1, other: 2 };
+    print(b.val);
+}
