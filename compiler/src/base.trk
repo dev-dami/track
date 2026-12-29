@@ -116,7 +116,7 @@ fn path_dir(s: i64) -> i64 {
 
 // Context slots: one word vector holds every table the compiler uses.
 const CX_SRCS = 0;      // file id -> source text
-const CX_BYTES = 1;     // file id -> byte vector of the source
+const CX_BYTES = 1;     // file id -> length of the source in bytes
 const CX_PATHS = 2;     // file id -> path
 const CX_BASES = 3;     // file id -> base offset in the global position space
 const CX_TOKS = 4;      // token records (TK_WIDTH words each)
@@ -271,14 +271,14 @@ fn intern(c: i64, s: i64) -> i64 {
     return id;
 }
 
-// The id of the name spelled by `bytes[start..end)` (a byte vector), or
+// The id of the name spelled by the source bytes `src[start..end)`, or
 // -1 when it is not interned yet. Same hash and probe order as `intern`,
 // without building the string.
-fn intern_find_span(c: i64, bytes: i64, start: i64, end: i64) -> i64 {
+fn intern_find_span(c: i64, src: i64, start: i64, end: i64) -> i64 {
     let mut h: i64 = 2166136261;
     let mut i = start;
     while i < end {
-        let b = vget(bytes, i);
+        let b = load8(src + i);
         h = (h | b) - (h & b); // xor
         h = h * 16777619;
         i = i + 1;
@@ -289,7 +289,7 @@ fn intern_find_span(c: i64, bytes: i64, start: i64, end: i64) -> i64 {
     let mut slot = h & mask;
     while vget(table, slot) != 0 {
         let id = vget(table, slot) - 1;
-        if span_is(vget(names, id), bytes, start, end) {
+        if span_is(vget(names, id), src, start, end) {
             return id;
         }
         slot = (slot + 1) & mask;
@@ -297,12 +297,12 @@ fn intern_find_span(c: i64, bytes: i64, start: i64, end: i64) -> i64 {
     return -1;
 }
 
-// Whether string `s` is exactly the bytes `bytes[start..end)`.
-fn span_is(s: i64, bytes: i64, start: i64, end: i64) -> bool {
+// Whether string `s` is exactly the source bytes `src[start..end)`.
+fn span_is(s: i64, src: i64, start: i64, end: i64) -> bool {
     let n = end - start;
     let mut k: i64 = 0;
     while k < n {
-        if str_char_at(s, k) != vget(bytes, start + k) {
+        if str_char_at(s, k) != load8(src + start + k) {
             return false;
         }
         k = k + 1;
