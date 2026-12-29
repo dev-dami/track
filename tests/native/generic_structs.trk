@@ -25,6 +25,18 @@ fn first<T, U>(p: Pair<T, U>) -> T {
     return p.a;
 }
 
+fn deep<T>(b: Box<Box<T>>) -> T {
+    return b.val.val;
+}
+
+fn lift<T>(b: Box<T>) -> Box<Box<T>> {
+    return Box { val: Box { val: b.val } };
+}
+
+fn len<T>(b: Box<T>) -> i64 {
+    return str_len(b.val);
+}
+
 fn show(x: Str, y: i64) {
     print(x);
     print(y);
@@ -79,4 +91,18 @@ fn main() {
     }
 
     print(depth(12));
+
+    // the instantiations `deep`, `lift` and `len` accept
+    let two = Box { val: Box { val: 13 } };
+    print(deep(two));
+    let nine = Box { val: 9 };
+    let l = lift(nine);
+    print(l.val.val);
+    let t = Box { val: str_concat("ab", "cde") };
+    print(len(t));
+
+    // an argument of unknown type is not rejected
+    let v: i64 = vec_init(4);
+    vec_push(v, Box { val: 14 });
+    print(unwrap(vec_get(v, 0)));
 }
