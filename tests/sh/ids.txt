@@ -28,6 +28,7 @@ generics/composite_names
 generics/parameter_shadow
 generics/alias_call_in_generic_body
 generics/alias_call_in_loop_body
+generics/alias_chain_in_generic_body
 lang/checker_verdicts
 lang/parser_sources_parse
 lang/bitwise_vs_logical_or_precedence

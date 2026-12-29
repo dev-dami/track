@@ -127,6 +127,28 @@ fn main() { f(1); f("x"); }'
     has "$ERR" "'file_close' is managed automatically by the compiler" "managed alias in a generic body"
 }
 
+# The rewrite records the alias the call was written with, and stops there:
+# the export it rewrote to may itself be an alias name in the same file, so
+# a second walk must not follow that chain to a third name.
+t_alias_chain_in_generic_body() {
+    write "$T/chain.trk" 'import "std/io" as say :: { println };
+import "std/fs" as println :: { file_close };
+fn f<T>(x: T) { say("hello"); }
+fn main() { f(7); f("x"); }'
+    trackc_in "$T" run chain.trk
+    rc_ok "export that is another alias, managed"
+    stdout_is 'hello\nhello\n' "each instantiation"
+
+    write "$T/eprint.trk" 'import "std/io" as say :: { println };
+import "std/io" as println :: { eprint };
+fn f<T>(x: T) { say("hello"); }
+fn main() { f(7); f("x"); }'
+    trackc_in "$T" run eprint.trk
+    rc_ok "export that is another alias, kept"
+    stdout_is 'hello\nhello\n' "say stays println"
+    eq "$ERR" "" "say stays println"
+}
+
 # A loop that carries a borrow is walked again while its borrows grow, so a
 # rewritten alias call inside its body is checked twice as well.
 t_alias_call_in_loop_body() {
