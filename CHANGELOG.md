@@ -81,6 +81,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   leaving a lens releases only its own lock, and a lens writes only
   through a `let mut` target, a `&T` or a writable lens. A local may now
   shadow the lensed target inside the block.
+- **Borrows are joined over every path.** A reference reassigned in one
+  branch of an `if` or `match`, or in a loop body, may point at either
+  value afterwards: neither can be moved or written while it may. A loop
+  body is checked again while a borrow carries into the next iteration,
+  and borrows that still change after 8 passes are an error. Bool
+  patterns cover only a `bool` value.
 - **Faster editing feedback.** `trackc lsp` checks each edit in a fork
   of a process that already holds the parsed imports and re-checks only
   the open file, falling back to a full check when that could change a
