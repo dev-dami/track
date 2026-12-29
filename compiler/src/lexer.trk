@@ -176,60 +176,62 @@ fn src_at(src: i64, i: i64, n: i64) -> i64 {
     return load8(src + i);
 }
 
-// Punctuation token kind starting at `i`, and its length (0 if none).
-fn punct(b: i64, b2: i64) -> (i64, i64) {
+// Punctuation token kind starting at `i`, and its length (0 if none),
+// packed into one word as `(width << 8) | kind` so that a multi-byte token
+// costs no heap tuple. 0 means "no punctuation"; every kind is below 256.
+fn punct(b: i64, b2: i64) -> i64 {
     if b == 61 {
-        if b2 == 61 { return (TK_EQEQ, 2); }
-        if b2 == 62 { return (TK_FATARROW, 2); }
-        return (TK_EQ, 1);
+        if b2 == 61 { return (2 << 8) | TK_EQEQ; }
+        if b2 == 62 { return (2 << 8) | TK_FATARROW; }
+        return (1 << 8) | TK_EQ;
     }
     if b == 33 {
-        if b2 == 61 { return (TK_NEQ, 2); }
-        return (TK_BANG, 1);
+        if b2 == 61 { return (2 << 8) | TK_NEQ; }
+        return (1 << 8) | TK_BANG;
     }
     if b == 58 {
-        if b2 == 58 { return (TK_COLONCOLON, 2); }
-        return (TK_COLON, 1);
+        if b2 == 58 { return (2 << 8) | TK_COLONCOLON; }
+        return (1 << 8) | TK_COLON;
     }
     if b == 45 {
-        if b2 == 62 { return (TK_ARROW, 2); }
-        return (TK_MINUS, 1);
+        if b2 == 62 { return (2 << 8) | TK_ARROW; }
+        return (1 << 8) | TK_MINUS;
     }
     if b == 46 {
-        if b2 == 46 { return (TK_DOTDOT, 2); }
-        return (TK_DOT, 1);
+        if b2 == 46 { return (2 << 8) | TK_DOTDOT; }
+        return (1 << 8) | TK_DOT;
     }
     if b == 60 {
-        if b2 == 61 { return (TK_LTE, 2); }
-        if b2 == 60 { return (TK_SHL, 2); }
-        return (TK_LT, 1);
+        if b2 == 61 { return (2 << 8) | TK_LTE; }
+        if b2 == 60 { return (2 << 8) | TK_SHL; }
+        return (1 << 8) | TK_LT;
     }
     if b == 62 {
-        if b2 == 61 { return (TK_GTE, 2); }
-        if b2 == 62 { return (TK_SHR, 2); }
-        return (TK_GT, 1);
+        if b2 == 61 { return (2 << 8) | TK_GTE; }
+        if b2 == 62 { return (2 << 8) | TK_SHR; }
+        return (1 << 8) | TK_GT;
     }
     if b == 38 {
-        if b2 == 38 { return (TK_AMPAMP, 2); }
-        return (TK_AMP, 1);
+        if b2 == 38 { return (2 << 8) | TK_AMPAMP; }
+        return (1 << 8) | TK_AMP;
     }
     if b == 124 {
-        if b2 == 124 { return (TK_PIPEPIPE, 2); }
-        return (TK_PIPE, 1);
+        if b2 == 124 { return (2 << 8) | TK_PIPEPIPE; }
+        return (1 << 8) | TK_PIPE;
     }
-    if b == 123 { return (TK_LBRACE, 1); }
-    if b == 125 { return (TK_RBRACE, 1); }
-    if b == 40 { return (TK_LPAREN, 1); }
-    if b == 41 { return (TK_RPAREN, 1); }
-    if b == 91 { return (TK_LBRACKET, 1); }
-    if b == 93 { return (TK_RBRACKET, 1); }
-    if b == 44 { return (TK_COMMA, 1); }
-    if b == 59 { return (TK_SEMI, 1); }
-    if b == 42 { return (TK_STAR, 1); }
-    if b == 43 { return (TK_PLUS, 1); }
-    if b == 47 { return (TK_SLASH, 1); }
-    if b == 37 { return (TK_PERCENT, 1); }
-    return (0, 0);
+    if b == 123 { return (1 << 8) | TK_LBRACE; }
+    if b == 125 { return (1 << 8) | TK_RBRACE; }
+    if b == 40 { return (1 << 8) | TK_LPAREN; }
+    if b == 41 { return (1 << 8) | TK_RPAREN; }
+    if b == 91 { return (1 << 8) | TK_LBRACKET; }
+    if b == 93 { return (1 << 8) | TK_RBRACKET; }
+    if b == 44 { return (1 << 8) | TK_COMMA; }
+    if b == 59 { return (1 << 8) | TK_SEMI; }
+    if b == 42 { return (1 << 8) | TK_STAR; }
+    if b == 43 { return (1 << 8) | TK_PLUS; }
+    if b == 47 { return (1 << 8) | TK_SLASH; }
+    if b == 37 { return (1 << 8) | TK_PERCENT; }
+    return 0;
 }
 
 // The source buffer is NUL-terminated at `n`, and 0 is in no character class,
@@ -368,11 +370,12 @@ fn lex_file(c: i64, f: i64) -> i64 {
         } else if b == 64 {
             i = lex_at(c, src, n, i, base);
         } else {
-            let (kind, width) = punct(b, src_at(src, i + 1, n));
+            let pw = punct(b, src_at(src, i + 1, n));
+            let width = pw >> 8;
             if width == 0 {
                 fail_at(c, base + i, "E0001", "unexpected character");
             }
-            push_token(c, kind, 0, base + i, base + i + width);
+            push_token(c, pw & 255, 0, base + i, base + i + width);
             i = i + width;
         }
     }
