@@ -3061,14 +3061,15 @@ fn cols_specialize(c: i64, cols: i64, payload: i64, arity: i64) -> i64 {
 }
 
 // The element types of tuple column `t`, or -1 where `t` is not a tuple the
-// checker resolved.
+// checker resolved. An alias or a reference to a tuple is that tuple.
 fn tuple_col_types(c: i64, t: i64, arity: i64) -> i64 {
     let out = vnew();
+    let b = bare_type(c, t);
     let mut i: i64 = 0;
     while i < arity {
         let mut ty: i64 = -1;
-        if t >= 0 && nk(c, t) == T_TUPLE && i < list_len(c, na(c, t)) {
-            ty = list_at(c, na(c, t), i);
+        if b >= 0 && nk(c, b) == T_TUPLE && i < list_len(c, na(c, b)) {
+            ty = list_at(c, na(c, b), i);
         }
         vpush(out, ty);
         i = i + 1;
@@ -3077,12 +3078,17 @@ fn tuple_col_types(c: i64, t: i64, arity: i64) -> i64 {
 }
 
 // The declared types of struct fields `fields`, in that order, from the struct
-// type of column 0; -1 where it is not a struct the checker resolved.
+// type of column 0; -1 where it is not a struct the checker resolved. An alias
+// or a reference to a struct is that struct.
 fn struct_col_types(c: i64, cols: i64, fields: i64) -> i64 {
     let out = vnew();
     let mut decl: i64 = -1;
-    if vlen(cols) > 0 && vget(cols, 0) >= 0 && nk(c, vget(cols, 0)) == T_CUSTOM {
-        decl = struct_def(c, na(c, vget(cols, 0)));
+    let mut col: i64 = -1;
+    if vlen(cols) > 0 {
+        col = bare_type(c, vget(cols, 0));
+    }
+    if col >= 0 && nk(c, col) == T_CUSTOM {
+        decl = struct_def(c, na(c, col));
     }
     let fields_list = nb(c, decl);
     let mut f: i64 = 0;
@@ -3160,6 +3166,45 @@ fn struct_columns_cover(c: i64, rows: i64, cols: i64) -> bool {
     return rows_cover(c, out, cols_specialize(c, cols, struct_col_types(c, cols, fields), vlen(fields)));
 }
 
+// The payload type of variant `want` (its qualified name) of the union `owner`
+// declares, or -1.
+fn union_payload_type(c: i64, owner: i64, want: i64) -> i64 {
+    let variants = nb(c, ni(c, owner, NI_TYPENODE));
+    let mut i: i64 = 0;
+    while i < list_len(c, variants) {
+        if variant_name(c, owner, list_at(c, variants, i)) == want {
+            return payload_type(c, owner, list_at(c, variants, i));
+        }
+        i = i + 2;
+    }
+    return -1;
+}
+
+// The payload types of variant `want` in column 0's union: its one payload
+// for a variant that carries one, and nothing for a unit variant. -1 where the
+// column is not a union the checker resolved.
+fn variant_col_types(c: i64, cols: i64, want: i64, arity: i64) -> i64 {
+    let out = vnew();
+    let mut pay: i64 = -1;
+    let mut col: i64 = -1;
+    if vlen(cols) > 0 {
+        col = bare_type(c, vget(cols, 0));
+    }
+    if col >= 0 && nk(c, col) == T_CUSTOM && ni(c, na(c, col), NI_TYPEKIND) == 2 {
+        pay = union_payload_type(c, na(c, col), want);
+    }
+    let mut i: i64 = 0;
+    while i < arity {
+        let mut ty: i64 = -1;
+        if i == 0 {
+            ty = pay;
+        }
+        vpush(out, ty);
+        i = i + 1;
+    }
+    return out;
+}
+
 // True when the rows with variant `want` in the first column match all of it.
 fn variant_covered(c: i64, rows: i64, cols: i64, want: i64) -> bool {
     let mut arity: i64 = 0;
@@ -3173,7 +3218,8 @@ fn variant_covered(c: i64, rows: i64, cols: i64, want: i64) -> bool {
         }
         r = r + 1;
     }
-    return rows_cover(c, specialize(c, rows, P_VARIANT, want, arity), cols_specialize(c, cols, -1, arity));
+    let payload = variant_col_types(c, cols, want, arity);
+    return rows_cover(c, specialize(c, rows, P_VARIANT, want, arity), cols_specialize(c, cols, payload, arity));
 }
 
 // True when every value of the columns `cols` names matches some row. Errs
