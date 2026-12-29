@@ -1,0 +1,16 @@
+// A variant's payload is judged by its declared type: I carries an i64, so
+// true and false cover nothing and this match has no reachable arm.
+union U { I(i64) }
+
+fn pick(u: U) -> i64 {
+    let mut out: i64 = 0;
+    match u {
+        U::I(true) => out = 1,
+        U::I(false) => out = 2,
+    }
+    return out;
+}
+
+fn main() -> void {
+    print(pick(U::I(7)));
+}

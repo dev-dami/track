@@ -1,0 +1,9 @@
+// Bool patterns say nothing about an integer subject: no i64 value is true or
+// false, so both arms are dead and the match falls through to no body at all.
+fn main() -> void {
+    let x = 7;
+    match x {
+        true => print(1),
+        false => print(2),
+    }
+}

@@ -1,0 +1,4 @@
+import "std/io" as say :: { println };
+fn main() -> void {
+    say("hello");
+}

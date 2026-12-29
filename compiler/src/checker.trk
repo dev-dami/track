@@ -1961,10 +1961,17 @@ fn levenshtein_capped(x: i64, b: i64, cap: i64) -> i64 {
     return d;
 }
 
-fn check_call_target(c: i64, n: i64, name: i64) -> i64 {
+// The functions the compiler frees for you: calling one is an error under
+// whichever name reached it, an alias included.
+fn check_managed_call(c: i64, n: i64, name: i64) -> i64 {
     if name == ck(c, CK_ID_FREE) || name == ck(c, CK_ID_STR_FREE) || name == ck(c, CK_ID_VEC_FREE) || name == ck(c, CK_ID_FILE_CLOSE) {
         return cfail(c, n, text_cat3(quoted(c, name), " is managed automatically by the compiler.", " Linear types are freed at their spend points — do not call this directly."));
     }
+    return 0;
+}
+
+fn check_call_target(c: i64, n: i64, name: i64) -> i64 {
+    check_managed_call(c, n, name);
     let target = last_segment(c, name);
     if fn_known(c, name) || fn_known(c, target) {
         return 0;
@@ -3045,8 +3052,83 @@ fn specialize(c: i64, rows: i64, kind: i64, want: i64, arity: i64) -> i64 {
     return out;
 }
 
+// The column types left after column 0 is specialized into the `arity`
+// columns `payload` names: the payload types, then every later column. A
+// payload type of -1 is one this pass does not compute.
+fn cols_specialize(c: i64, cols: i64, payload: i64, arity: i64) -> i64 {
+    let out = vnew();
+    let mut i: i64 = 0;
+    while i < arity {
+        let mut ty: i64 = -1;
+        if payload >= 0 && i < vlen(payload) {
+            ty = vget(payload, i);
+        }
+        vpush(out, ty);
+        i = i + 1;
+    }
+    i = 1;
+    while i < vlen(cols) {
+        vpush(out, vget(cols, i));
+        i = i + 1;
+    }
+    return out;
+}
+
+// The element types of tuple column `t`, or -1 where `t` is not a tuple the
+// checker resolved. An alias or a reference to a tuple is that tuple.
+fn tuple_col_types(c: i64, t: i64, arity: i64) -> i64 {
+    let out = vnew();
+    let b = bare_type(c, t);
+    let mut i: i64 = 0;
+    while i < arity {
+        let mut ty: i64 = -1;
+        if b >= 0 && nk(c, b) == T_TUPLE && i < list_len(c, na(c, b)) {
+            ty = list_at(c, na(c, b), i);
+        }
+        vpush(out, ty);
+        i = i + 1;
+    }
+    return out;
+}
+
+// The declared types of struct fields `fields`, in that order, from the struct
+// type of column 0; -1 where it is not a struct the checker resolved. An alias
+// or a reference to a struct is that struct.
+fn struct_col_types(c: i64, cols: i64, fields: i64) -> i64 {
+    let out = vnew();
+    let mut decl: i64 = -1;
+    let mut col: i64 = -1;
+    if vlen(cols) > 0 {
+        col = bare_type(c, vget(cols, 0));
+    }
+    if col >= 0 && nk(c, col) == T_CUSTOM {
+        decl = struct_def(c, na(c, col));
+    }
+    let fields_list = nb(c, decl);
+    let mut f: i64 = 0;
+    while f < vlen(fields) {
+        let mut ty: i64 = -1;
+        if decl >= 0 {
+            let idx = struct_field_index(c, decl, vget(fields, f));
+            if idx >= 0 && idx * 2 + 1 < list_len(c, fields_list) {
+                ty = list_at(c, fields_list, idx * 2 + 1);
+            }
+        }
+        vpush(out, ty);
+        f = f + 1;
+    }
+    return out;
+}
+
+// A bool literal covers only a bool column. An unknown column type still errs
+// towards coverage; a known one that is not bool leaves the literal refutable.
+fn bool_column(c: i64, t: i64) -> bool {
+    let b = bare_type(c, t);
+    return b < 0 || is_prim(c, b, PRIM_BOOL);
+}
+
 // specialize for struct patterns: one column per field any row names.
-fn struct_columns_cover(c: i64, rows: i64, width: i64) -> bool {
+fn struct_columns_cover(c: i64, rows: i64, cols: i64) -> bool {
     let fields = vnew();
     let mut r: i64 = 0;
     while r < vlen(rows) {
@@ -3095,11 +3177,50 @@ fn struct_columns_cover(c: i64, rows: i64, width: i64) -> bool {
         }
         r = r + 1;
     }
-    return rows_cover(c, out, width - 1 + vlen(fields));
+    return rows_cover(c, out, cols_specialize(c, cols, struct_col_types(c, cols, fields), vlen(fields)));
+}
+
+// The payload type of variant `want` (its qualified name) of the union `owner`
+// declares, or -1.
+fn union_payload_type(c: i64, owner: i64, want: i64) -> i64 {
+    let variants = nb(c, ni(c, owner, NI_TYPENODE));
+    let mut i: i64 = 0;
+    while i < list_len(c, variants) {
+        if variant_name(c, owner, list_at(c, variants, i)) == want {
+            return payload_type(c, owner, list_at(c, variants, i));
+        }
+        i = i + 2;
+    }
+    return -1;
+}
+
+// The payload types of variant `want` in column 0's union: its one payload
+// for a variant that carries one, and nothing for a unit variant. -1 where the
+// column is not a union the checker resolved.
+fn variant_col_types(c: i64, cols: i64, want: i64, arity: i64) -> i64 {
+    let out = vnew();
+    let mut pay: i64 = -1;
+    let mut col: i64 = -1;
+    if vlen(cols) > 0 {
+        col = bare_type(c, vget(cols, 0));
+    }
+    if col >= 0 && nk(c, col) == T_CUSTOM && ni(c, na(c, col), NI_TYPEKIND) == 2 {
+        pay = union_payload_type(c, na(c, col), want);
+    }
+    let mut i: i64 = 0;
+    while i < arity {
+        let mut ty: i64 = -1;
+        if i == 0 {
+            ty = pay;
+        }
+        vpush(out, ty);
+        i = i + 1;
+    }
+    return out;
 }
 
 // True when the rows with variant `want` in the first column match all of it.
-fn variant_covered(c: i64, rows: i64, width: i64, want: i64) -> bool {
+fn variant_covered(c: i64, rows: i64, cols: i64, want: i64) -> bool {
     let mut arity: i64 = 0;
     let mut r: i64 = 0;
     while r < vlen(rows) {
@@ -3111,13 +3232,14 @@ fn variant_covered(c: i64, rows: i64, width: i64, want: i64) -> bool {
         }
         r = r + 1;
     }
-    return rows_cover(c, specialize(c, rows, P_VARIANT, want, arity), width - 1 + arity);
+    let payload = variant_col_types(c, cols, want, arity);
+    return rows_cover(c, specialize(c, rows, P_VARIANT, want, arity), cols_specialize(c, cols, payload, arity));
 }
 
-// True when every value of `width` columns matches some row. Errs towards
-// true where the patterns do not say what the values are.
-fn rows_cover(c: i64, rows: i64, width: i64) -> bool {
-    if width == 0 {
+// True when every value of the columns `cols` names matches some row. Errs
+// towards true where the patterns do not say what the values are.
+fn rows_cover(c: i64, rows: i64, cols: i64) -> bool {
+    if vlen(cols) == 0 {
         return vlen(rows) > 0;
     }
     let mut head: i64 = -1;
@@ -3125,10 +3247,10 @@ fn rows_cover(c: i64, rows: i64, width: i64) -> bool {
     while r < vlen(rows) {
         let row = vget(rows, r);
         let mut i: i64 = 0;
-        while i < width && matches_any(c, vget(row, i)) {
+        while i < vlen(cols) && matches_any(c, vget(row, i)) {
             i = i + 1;
         }
-        if i == width {
+        if i == vlen(cols) {
             return true;
         }
         let p = vget(row, 0);
@@ -3141,16 +3263,17 @@ fn rows_cover(c: i64, rows: i64, width: i64) -> bool {
         let k = nk(c, head);
         if k == P_TUPLE {
             let arity = list_len(c, na(c, head));
-            return rows_cover(c, specialize(c, rows, P_TUPLE, 0, arity), width - 1 + arity);
+            let payload = tuple_col_types(c, vget(cols, 0), arity);
+            return rows_cover(c, specialize(c, rows, P_TUPLE, 0, arity), cols_specialize(c, cols, payload, arity));
         }
         if k == P_STRUCT {
-            return struct_columns_cover(c, rows, width);
+            return struct_columns_cover(c, rows, cols);
         }
         if k == P_VARIANT {
             let variants = declared_variants(c, na(c, head));
             let mut v: i64 = 0;
             while v < vlen(variants) {
-                if !variant_covered(c, rows, width, vget(variants, v)) {
+                if !variant_covered(c, rows, cols, vget(variants, v)) {
                     return false;
                 }
                 v = v + 1;
@@ -3158,12 +3281,13 @@ fn rows_cover(c: i64, rows: i64, width: i64) -> bool {
             // Variants of an undeclared owner are unknown: nothing to prove.
             return true;
         }
-        if k == P_LIT && nk(c, na(c, head)) == K_BOOL {
-            return rows_cover(c, specialize(c, rows, P_LIT, 1, 0), width - 1) && rows_cover(c, specialize(c, rows, P_LIT, 0, 0), width - 1);
+        if k == P_LIT && nk(c, na(c, head)) == K_BOOL && bool_column(c, vget(cols, 0)) {
+            let tail = cols_specialize(c, cols, -1, 0);
+            return rows_cover(c, specialize(c, rows, P_LIT, 1, 0), tail) && rows_cover(c, specialize(c, rows, P_LIT, 0, 0), tail);
         }
     }
     // Integer and string literals never cover their type by themselves.
-    return rows_cover(c, specialize(c, rows, -1, 0, 0), width - 1);
+    return rows_cover(c, specialize(c, rows, -1, 0, 0), cols_specialize(c, cols, -1, 0));
 }
 
 // The one-column matrix of a match on `t`: its unguarded arm patterns, without
@@ -3209,6 +3333,10 @@ fn check_match_covers(c: i64, n: i64, tt: i64, arms: i64) -> i64 {
         return 0;
     }
     let rows = match_rows(c, t, arms);
+    // The subject's column type: patterns alone never widen it.
+    let cols = vnew();
+    vpush(cols, t);
+    let done = vnew();
     let mut missing = vnew();
     let mut variants: i64 = -1;
     if nk(c, t) == T_CUSTOM {
@@ -3220,18 +3348,18 @@ fn check_match_covers(c: i64, n: i64, tt: i64, arms: i64) -> i64 {
     if variants >= 0 {
         let mut i: i64 = 0;
         while i < vlen(variants) {
-            if !variant_covered(c, rows, 1, vget(variants, i)) {
+            if !variant_covered(c, rows, cols, vget(variants, i)) {
                 vpush(missing, vget(variants, i));
             }
             i = i + 1;
         }
-    } else if rows_cover(c, rows, 1) {
+    } else if rows_cover(c, rows, cols) {
         return 0;
     } else if is_prim(c, t, PRIM_BOOL) {
-        if !rows_cover(c, specialize(c, rows, P_LIT, 1, 0), 0) {
+        if !rows_cover(c, specialize(c, rows, P_LIT, 1, 0), done) {
             vpush(missing, intern(c, "true"));
         }
-        if !rows_cover(c, specialize(c, rows, P_LIT, 0, 0), 0) {
+        if !rows_cover(c, specialize(c, rows, P_LIT, 0, 0), done) {
             vpush(missing, intern(c, "false"));
         }
     } else if type_is_known(c, t) {
@@ -3638,13 +3766,18 @@ fn check_expr(c: i64, n: i64) -> i64 {
     }
     if k == K_CALL {
         // A single-item alias has no :: suffix for the backends to strip.
-        // Resolve it before argument, ownership and code generation passes.
+        // Resolve it before argument, ownership and code generation passes,
+        // and validate the alias itself: the exported name it stands for is
+        // not registered on its own.
         let aliases = ck(c, CK_IMPORTS);
         let name = na(c, n);
+        check_call_target(c, n, name);
         if name < vlen(aliases) && vget(aliases, name) >= 0 && ni(c, name, NI_FN) < 0 {
+            // The rewrite puts the export behind the alias: the managed guard
+            // must judge the name the call will actually reach.
+            check_managed_call(c, n, vget(aliases, name));
             node_set_a(c, n, vget(aliases, name));
         }
-        check_call_target(c, n, na(c, n));
         check_call_args(c, n);
         note_instantiation(c, n);
         return check_list(c, nb(c, n));
