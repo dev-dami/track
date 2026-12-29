@@ -35,3 +35,17 @@ fn main() { let b = wrap(7); use_box(b); }'
     rc_is 1 "generic return"
     has "$ERR" "Argument 1 of 'use_box' expects struct" "generic return"
 }
+
+t_long_type_argument() {
+    local types values
+    printf -v types 'i64,%.0s' {1..31}
+    printf -v values '7,%.0s' {1..31}
+    write "$T/long.trk" "struct Box<T> { val: T }
+fn main() {
+    let b = Box<(${types%,})> { val: (${values%,}) };
+    print(b.val.30);
+}"
+    trackc_in "$T" run long.trk
+    rc_ok "31-element tuple type"
+    stdout_is '7\n' "last tuple member"
+}

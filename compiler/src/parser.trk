@@ -131,7 +131,8 @@ fn p_type_args_brace(c: i64) -> bool {
     let mut depth: i64 = 0;
     let mut brackets: i64 = 0;
     let mut k: i64 = 0;
-    while k < 64 {
+    let remaining = vget(c, CX_TEND) - p_tok(c);
+    while k < remaining {
         let t = p_kind_at(c, k);
         // Leave bracketed types to parse_type. In a size, `>>` is a shift.
         if t == TK_LBRACKET {
