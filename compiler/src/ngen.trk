@@ -99,7 +99,8 @@ const NG_PLACEV = 71;  // life.trk LT_PLACE vector: by node, PL_* (0: not a site
 const NG_PRELUDE = 72; // prelude node list of the function being generated (-1: none)
 const NG_MUT = 73;     // (let node, bound) pairs: the current function's ranged `let mut`s
 const NG_MUTDONE = 74; // NG_MUT holds the current function's pairs
-const NG_SLOTS = 75;
+const NG_LENHINT = 75; // (string slot, length slot) pairs `ng_len_hints` found for the next `while` (0: none)
+const NG_SLOTS = 76;
 
 // Tags of the runtime and builtin names the backend lowers at the call
 // site (NG_PRIMTAG). They make the name tests a table lookup on the name
@@ -2871,6 +2872,12 @@ fn ng_prim(c: i64, name: i64, args: i64, count: i64) -> bool {
         ng_set(c, NG_VOLX, 1);
         return ng_cold_back(c, slow, intern(c, "track_i64_collection_push"), 2, x_here(b)) >= 0;
     }
+    if count == 1 && tag == NGT_STRLEN && ng(c, NG_DEPTH) > 0 {
+        // in a loop the call costs more than the code does
+        ng_gen(c, list_at(c, args, 0));
+        ng_strlen_rax(b);
+        return true;
+    }
     if count == 2 && tag == NGT_CHAR_AT {
         return ng_charat(c, list_at(c, args, 0), list_at(c, args, 1));
     }
@@ -3203,11 +3210,103 @@ fn ng_charat_strs_list(c: i64, l: i64, out: i64) -> i64 {
     return 0;
 }
 
-// Before a store-free while loop: the length of each local string it
-// indexes with str_char_at (and never reassigns) goes in a fresh slot, so
-// those calls become a bounds test and a load. Returns the number of
-// NG_STRLEN entries pushed.
+// `st` is `let n = str_len(s)`, `n` immutable and `s` a local.
+fn ng_is_len_let(c: i64, st: i64) -> bool {
+    if nk(c, st) != K_LET || nb(c, st) != 0 {
+        return false;
+    }
+    let v = nd(c, st);
+    if nk(c, v) != K_CALL || ng_tag(c, na(c, v)) != NGT_STRLEN || list_len(c, nb(c, v)) != 1 {
+        return false;
+    }
+    let s = list_at(c, nb(c, v), 0);
+    return nk(c, s) == K_VAR && na(c, s) != na(c, st);
+}
+
+// Evaluating `e` writes no memory and assigns no local: names, literals,
+// operators, str_len and str_char_at. Deliberately narrower than `ng_pure`,
+// whose calls and `if` values can hide an assignment.
+fn ng_quiet(c: i64, e: i64) -> bool {
+    let k = nk(c, e);
+    if k == K_INT || k == K_BOOL || k == K_STR || k == K_VAR {
+        return true;
+    }
+    if k == K_BIN {
+        return ng_quiet(c, nb(c, e)) && ng_quiet(c, nc(c, e));
+    }
+    if k == K_UN {
+        return ng_quiet(c, nb(c, e));
+    }
+    if k != K_CALL {
+        return false;
+    }
+    let tag = ng_tag(c, na(c, e));
+    if tag != NGT_STRLEN && tag != NGT_CHAR_AT {
+        return false;
+    }
+    let mut i: i64 = 0;
+    while i < list_len(c, nb(c, e)) {
+        if !ng_quiet(c, list_at(c, nb(c, e), i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Before the `while` at `body[at]`: the `let n = str_len(s)` statements of
+// the same list whose `n` still is the length of `s` there, for
+// `ng_hoist_strlen`. Only `let`s and assignments of quiet values may come
+// between, none writing `s` or `n`.
+fn ng_len_hints(c: i64, body: i64, at: i64) -> i64 {
+    let mut first: i64 = 0;
+    while first < at && !ng_is_len_let(c, list_at(c, body, first)) {
+        first = first + 1;
+    }
+    if first >= at {
+        return 0;
+    }
+    let hint = vnew();
+    let written = vnew();
+    let mut j: i64 = at - 1;
+    let mut quiet = true;
+    while quiet && j >= first {
+        let st = list_at(c, body, j);
+        let k = nk(c, st);
+        if ng_is_len_let(c, st) {
+            let s = na(c, list_at(c, nb(c, nd(c, st)), 0));
+            let mut ok = true;
+            let mut q: i64 = 0;
+            while q < vlen(written) {
+                if vget(written, q) == s || vget(written, q) == na(c, st) {
+                    ok = false;
+                }
+                q = q + 1;
+            }
+            let ks = ni(c, s, NI_CVAR);
+            let kn = ni(c, na(c, st), NI_CVAR);
+            if ok && ks >= 0 && kn >= 0 {
+                vpush(hint, ks);
+                vpush(hint, kn);
+            }
+        }
+        if k == K_LET {
+            quiet = ng_quiet(c, nd(c, st));
+            vpush(written, na(c, st));
+        } else if k == K_ASSIGN && nk(c, na(c, st)) == K_VAR {
+            quiet = ng_quiet(c, nb(c, st));
+            vpush(written, na(c, na(c, st)));
+        } else {
+            quiet = false;
+        }
+        j = j - 1;
+    }
+    return ng_set(c, NG_LENHINT, hint);
+}
+
 fn ng_hoist_strlen(c: i64, n: i64) -> i64 {
+    let hint = ng(c, NG_LENHINT);
+    ng_set(c, NG_LENHINT, 0);
     let body = nb(c, n);
     let strs = vnew();
     ng_charat_strs(c, na(c, n), strs);
@@ -3253,9 +3352,19 @@ fn ng_hoist_strlen(c: i64, n: i64) -> i64 {
             d = d + 1;
         }
         if ok {
-            ng_load_to(c, ks, 0);
-            ng_strlen_rax(b);
-            let len = ng_temp(c);
+            let mut len: i64 = -1;
+            let mut h: i64 = 0;
+            while hint != 0 && h < vlen(hint) {
+                if vget(hint, h) == ks {
+                    len = vget(hint, h + 1); // `let n = str_len(s)`: n holds it
+                }
+                h = h + 2;
+            }
+            if len < 0 {
+                ng_load_to(c, ks, 0);
+                ng_strlen_rax(b);
+                len = ng_temp(c);
+            }
             vpush(v, ks);
             vpush(v, len);
             pushed = pushed + 1;
@@ -4873,6 +4982,9 @@ fn ng_block_v(c: i64, body: i64, discard: bool) -> i64 {
     }
     let mut i: i64 = 0;
     while i < n {
+        if nk(c, list_at(c, body, i)) == K_WHILE {
+            ng_len_hints(c, body, i);
+        }
         if discard || i + 1 < n {
             ng_stmt(c, list_at(c, body, i));
         } else {
