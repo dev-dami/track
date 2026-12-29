@@ -1,0 +1,8 @@
+struct P { x: i64 }
+struct Q { y: i64 }
+type T = P;
+fn id<T>(v: T) -> T { return v; }
+fn main() -> void {
+    let q = id(Q { y: 7 });
+    print(q.y);
+}

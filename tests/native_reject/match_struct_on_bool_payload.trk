@@ -1,0 +1,11 @@
+// The payload of W::V is a bool, so no struct pattern fits inside it.
+struct P { x: i64 }
+type A = P;
+union W { V(bool), E }
+fn main() -> void {
+    let w = W::V(true);
+    match w {
+        W::V(A { x: 1 }) => print(1),
+        _ => print(0)
+    }
+}

@@ -1,0 +1,4 @@
+// A call declared to return i64 never returns a struct.
+struct P { x: i64 }
+fn f() -> i64 { return 42; }
+fn main() -> void { match f() { P { x: 1 } => print(1), _ => print(0) } }
