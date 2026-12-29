@@ -1036,9 +1036,28 @@ fn lsp_state_start(c: i64, z: i64, tag: i64, cmd: i64, reply: i64) -> i64 {
     return state;
 }
 
+// Retire the helper: reap it, close its three pipes and mark the state so no
+// later check writes to a closed descriptor. The read end held in the state
+// is what kept a write to a dead helper from raising SIGPIPE, so the marker
+// must be what stops those writes afterwards.
+fn lsp_state_stop(state: i64) -> i64 {
+    if vget(state, 3) != 0 {
+        lsp_close(vget(state, 0));
+        lsp_close(vget(state, 1));
+        lsp_close(vget(state, 2));
+        lsp_wait(vget(state, 3));
+        vset(state, 3, 0);
+    }
+    return 0;
+}
+
 // The helper's status for one check, or LSP_FULL when the zygote must do
-// it: the buffer does not qualify, or the helper is gone.
+// it: the buffer does not qualify. -1 means the helper is gone: the zygote
+// retires it and does every later check itself.
 fn lsp_state_check(state: i64, buf: i64) -> i64 {
+    if vget(state, 3) == 0 {
+        return -1;
+    }
     store8(buf, 1);
     let mut r = lsp_sys(1, vget(state, 0), buf, 1);
     while r == -4 {
@@ -1051,7 +1070,7 @@ fn lsp_state_check(state: i64, buf: i64) -> i64 {
         }
     }
     if r != 1 {
-        return LSP_FULL;
+        return -1;
     }
     return load8(buf) & 255;
 }
@@ -1069,6 +1088,10 @@ fn lsp_serve(c: i64, z: i64, tag: i64, cmd: i64, reply: i64, pre: i64, state: i6
         let mut status: i64 = LSP_FULL;
         if state != 0 {
             status = lsp_state_check(state, buf);
+            if status < 0 {
+                lsp_state_stop(state);
+                status = LSP_FULL;
+            }
         }
         if status == LSP_FULL {
             let pid = lsp_fork();
