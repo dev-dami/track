@@ -303,7 +303,9 @@ fn collect_symbols_from(c: i64, from: i64) -> i64 {
     while j < vlen(items) {
         let n = vget(items, j);
         if nk(c, n) == K_FN && list_len(c, nb(c, n)) > 0 {
-            isolate_type_params(c, n);
+            isolate_type_params(c, n, nb(c, n));
+        } else if is_struct_template(c, n) {
+            isolate_type_params(c, n, nc(c, n));
         }
         if nk(c, n) == K_CONST && ni(c, na(c, n), NI_CONST) == n {
             eval_const_item(c, n);
@@ -498,7 +500,20 @@ fn is_type_name(c: i64, name: i64, owner: i64) -> bool {
 }
 
 fn check_known_type(c: i64, t: i64, owner: i64) -> i64 {
-    if nk(c, t) == T_CUSTOM && nb(c, t) < 0 && !is_type_name(c, na(c, t), owner) {
+    let k = nk(c, t);
+    if k == T_REF || k == T_SLICE || k == T_PTR || k == T_ARRAY {
+        return check_known_type(c, na(c, t), owner);
+    }
+    if k == T_TUPLE {
+        let elems = na(c, t);
+        let mut i: i64 = 0;
+        while i < list_len(c, elems) {
+            check_known_type(c, list_at(c, elems, i), owner);
+            i = i + 1;
+        }
+    }
+    // resolve_generics visits each applied type's arguments separately.
+    if k == T_CUSTOM && nb(c, t) < 0 && !is_type_name(c, na(c, t), owner) {
         fail_at(c, npos(c, t), "E0200", text_cat3("Unknown type '", source_name(c, na(c, t)), "'."));
     }
     return 0;
@@ -620,24 +635,26 @@ fn source_name(c: i64, name: i64) -> i64 {
     return text_cat(out, str_substr(text, from, vlen(bytes) - from));
 }
 
-// A type parameter of `f` shadows a type alias of the same name.
-fn isolate_type_params(c: i64, f: i64) -> i64 {
-    let generics = nb(c, f);
+// Give a parameter shadowing an alias or struct its own name before
+// resolve_generics checks global template arities.
+fn isolate_type_params(c: i64, owner: i64, generics: i64) -> i64 {
     let mut i: i64 = 0;
     while i < list_len(c, generics) {
         let name = list_at(c, generics, i);
-        if ni(c, name, NI_TYPEKIND) == 4 {
-            // f's nodes follow those of the item parsed before it
+        let kind = ni(c, name, NI_TYPEKIND);
+        if kind == 3 || kind == 4 {
+            // The owner's nodes follow those of the item parsed before it.
             let items = cx(c, CX_ITEMS);
             let mut first: i64 = 0;
             let mut j: i64 = 0;
             while j < vlen(items) {
-                if vget(items, j) < f && vget(items, j) >= first {
+                if vget(items, j) < owner && vget(items, j) >= first {
                     first = vget(items, j) + 1;
                 }
                 j = j + 1;
             }
-            vset(cx(c, CX_LISTS), generics + 1 + i, scope_type(c, name, f, first, f));
+            // Exclude the declaration itself: struct T<T> still declares T.
+            vset(cx(c, CX_LISTS), generics + 1 + i, scope_type(c, name, owner, first, owner - 1));
         }
         i = i + 1;
     }

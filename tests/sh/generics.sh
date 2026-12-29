@@ -1,0 +1,100 @@
+# Generic structs must agree on field types even when values are nested.
+t_composite_members() {
+    local init
+    for init in 'Box<[Str; 1]> { val: [7] }' 'Box<(i64, Str)> { val: (1, 7) }' 'Box<(i64, i64)> { val: (1, 2, 3) }'; do
+        write "$T/box.trk" "struct Box<T> { val: T }
+fn main() { let b = $init; }"
+        trackc check "$T/box.trk"
+        rc_is 1 "$init"
+        has "$ERR" "Field 'val' of struct" "$init"
+    done
+
+    write "$T/arg.trk" 'struct Box<T> { val: T }
+fn use_box(b: Box<[Str; 1]>) { print_str(&b.val[0]); }
+fn main() { let b = Box<[i64; 1]> { val: [7] }; use_box(b); }'
+    trackc check "$T/arg.trk"
+    rc_is 1 "array argument"
+    has "$ERR" "Argument 1 of 'use_box' expects struct" "array argument"
+
+    write "$T/width.trk" 'struct Box<T> { val: T }
+fn main() {
+    let b = Box<([i32; 1], i32)> { val: ([7], 8) };
+    print(b.val.0[0] + b.val.1);
+}'
+    trackc_in "$T" run width.trk
+    rc_ok "integer widths"
+    stdout_is '15\n' "integer widths"
+}
+
+t_instance_result() {
+    write "$T/wrap.trk" 'struct Box<T> { val: T }
+fn wrap<T>(x: T) -> Box<T> { return Box<T> { val: x }; }
+fn use_box(b: Box<Str>) { print_str(&b.val); }
+fn main() { let b = wrap(7); use_box(b); }'
+    trackc check "$T/wrap.trk"
+    rc_is 1 "generic return"
+    has "$ERR" "Argument 1 of 'use_box' expects struct" "generic return"
+}
+
+t_long_type_argument() {
+    local types values
+    printf -v types 'i64,%.0s' {1..31}
+    printf -v values '7,%.0s' {1..31}
+    write "$T/long.trk" "struct Box<T> { val: T }
+fn main() {
+    let b = Box<(${types%,})> { val: (${values%,}) };
+    print(b.val.30);
+}"
+    trackc_in "$T" run long.trk
+    rc_ok "31-element tuple type"
+    stdout_is '7\n' "last tuple member"
+}
+
+t_void_argument() {
+    write "$T/void.trk" 'struct Marker<T> {}
+fn main() { let _m = Marker<void> {}; }'
+    trackc check "$T/void.trk"
+    rc_ok "void type argument"
+}
+
+t_composite_names() {
+    local ty
+    for ty in 'ptr<Missing>' '&Missing' '[]Missing' '[Missing; 1]' '(i64, Missing)'; do
+        write "$T/arg.trk" "struct Box<T> { val: T }
+fn read(b: Box<$ty>) {}"
+        trackc check "$T/arg.trk"
+        rc_is 1 "$ty"
+        has "$ERR" "Unknown type 'Missing'" "$ty"
+    done
+
+    write "$T/field.trk" 'struct Box<T> { val: (T, [ptr<Missing>; 2]) }'
+    trackc check "$T/field.trk"
+    rc_is 1 "template field"
+    has "$ERR" "Unknown type 'Missing'" "template field"
+
+    write "$T/known.trk" 'struct Box<T> { val: (T, [ptr<T>; 2]) }
+fn read<U>(b: Box<(&U, []U)>) {}'
+    trackc check "$T/known.trk"
+    rc_ok "owner type parameters"
+}
+
+t_parameter_shadow() {
+    write "$T/shadow.trk" 'struct T<X> { val: X }
+struct Box<T> { val: T }
+fn identity<T>(x: T) -> T { return x; }
+fn main() {
+    let a = T<i64> { val: 7 };
+    let b = Box<i64> { val: identity(a.val) };
+    print(b.val);
+}'
+    trackc_in "$T" run shadow.trk
+    rc_ok "local type parameters shadow a template"
+    stdout_is '7\n' "global template outside the declarations"
+
+    write "$T/bare.trk" 'struct T<X> { val: X }
+fn identity<T>(x: T) -> T { return x; }
+fn bad(x: T) {}'
+    trackc check "$T/bare.trk"
+    rc_is 1 "bare template"
+    has "$ERR" "Type 'T' expects 1 type argument(s) but got 0." "bare template"
+}

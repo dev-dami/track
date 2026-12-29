@@ -1194,22 +1194,36 @@ fn type_fits(c: i64, want: i64, have: i64, gens: i64, depth: i64) -> bool {
     if wc != hc {
         return false;
     }
+    if wc == 6 {
+        return type_fits(c, na(c, w), na(c, h), gens, depth + 1);
+    }
+    if wc == 5 {
+        return type_list_fits(c, na(c, w), na(c, h), gens, depth);
+    }
     if wc != 4 {
         return true;
     }
     let ws = instance_of(c, w);
     let hs = instance_of(c, h);
     if ws >= 0 && hs >= 0 && nd(c, ws) == nd(c, hs) {
-        let mut i: i64 = 0;
-        while i < list_len(c, nc(c, ws)) {
-            if !type_fits(c, list_at(c, nc(c, ws), i), list_at(c, nc(c, hs), i), gens, depth + 1) {
-                return false;
-            }
-            i = i + 1;
-        }
-        return true;
+        return type_list_fits(c, nc(c, ws), nc(c, hs), gens, depth);
     }
     return type_canon(c, na(c, w)) == type_canon(c, na(c, h));
+}
+
+fn type_list_fits(c: i64, want: i64, have: i64, gens: i64, depth: i64) -> bool {
+    let n = list_len(c, want);
+    if n != list_len(c, have) {
+        return false;
+    }
+    let mut i: i64 = 0;
+    while i < n {
+        if !type_fits(c, list_at(c, want, i), list_at(c, have, i), gens, depth + 1) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
 }
 
 fn call_type(c: i64, name: i64, args: i64) -> i64 {
@@ -1575,14 +1589,14 @@ fn call_value_type(c: i64, n: i64) -> i64 {
     if ret < 0 {
         return unk;
     }
+    if instance_of(c, ret) >= 0 {
+        return subst_generic(c, ret, f, nb(c, n));
+    }
     if nk(c, ret) == T_CUSTOM && !names_type_param(c, f, ret) {
         return ret;
     }
     if nk(c, ret) == T_PRIM {
         return ret;
-    }
-    if instance_of(c, ret) >= 0 {
-        return subst_generic(c, ret, f, nb(c, n));
     }
     let mut p: i64 = 0;
     while nk(c, ret) == T_CUSTOM && p < list_len(c, params) && p / 2 < list_len(c, nb(c, n)) {
