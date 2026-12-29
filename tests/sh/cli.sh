@@ -180,3 +180,11 @@ fn main() -> i64 { print(h(6)); return 0; }
     has "$OUT" "v9 = add v7 v8" "lens expression"
     has "$OUT" "v4 = copy v9" "becomes the if value"
 }
+
+t_cli_ir_repeat_literal_statement_is_lowered() {
+    ir_of 'fn side() -> i64 { print(1); return 1; }
+fn main() -> i64 { [side(); 2]; return 0; }
+'
+    has "$OUT" "call side" "the value is evaluated"
+    has "$OUT" "= alloc " "the array is made"
+}
