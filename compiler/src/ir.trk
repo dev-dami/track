@@ -1269,6 +1269,7 @@ fn ir_op_text(op: i64) -> i64 {
     if op == OP_GTE { return "ge"; }
     if op == OP_BAND { return "and"; }
     if op == OP_BOR { return "or"; }
+    if op == OP_BXOR { return "xor"; }
     if op == OP_SHL { return "shl"; }
     if op == OP_SHR { return "shr"; }
     return "?";

@@ -188,3 +188,10 @@ fn main() -> i64 { [side(); 2]; return 0; }
     has "$OUT" "call side" "the value is evaluated"
     has "$OUT" "= alloc " "the array is made"
 }
+
+t_cli_ir_prints_xor() {
+    ir_of 'fn main() -> i64 { let a = 5; let b = 3; return a ^ b; }
+'
+    has "$OUT" " = xor v" "xor has its name"
+    lacks "$OUT" "?" "no unknown operator"
+}
