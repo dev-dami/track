@@ -295,7 +295,7 @@ fn walk_block(c: i64, s: i64, body: i64) -> i64 {
     while i < list_len(c, body) {
         let n = list_at(c, body, i);
         v = ev_move(c, s, n);
-        if nk(c, n) == K_RETURN {
+        if nk(c, n) == K_RETURN || nk(c, n) == K_BREAK || nk(c, n) == K_CONTINUE {
             i = list_len(c, body);
         }
         i = i + 1;
@@ -639,6 +639,66 @@ fn life_same(c: i64, s: i64, st: i64) -> bool {
     return true;
 }
 
+// The loop being walked: the states its jumps carry (-1: none, or zero).
+const LL_COUNT = 0; // variables that exist around the loop body
+const LL_BREAK = 1; // join of the states at every `break`
+const LL_NEXT = 2;  // join of the states at every `continue`
+const LL_WIDTH = 3;
+
+fn ll_new(count: i64) -> i64 {
+    let l = vfill(vnew_cap(LL_WIDTH), LL_WIDTH, -1);
+    vset(l, LL_COUNT, count);
+    return l;
+}
+
+// `break` or `continue`: the body's locals end here, and the state goes to
+// the loop's exit or back edge.
+fn ev_jump(c: i64, s: i64, n: i64) -> i64 {
+    let loop_ = ck(c, CK_LIFELOOP);
+    if loop_ < 0 {
+        return 0;
+    }
+    let count = vget(loop_, LL_COUNT);
+    let pts = vget(ck(c, CK_LIFE), LT_POINTS);
+    if vlen(pts) > 0 {
+        // a reference from outside into a local of the body dangles; the
+        // pairs stay for the paths that do not jump
+        let keep = vnew_cap(vlen(pts));
+        let mut i: i64 = 0;
+        while i < vlen(pts) {
+            vpush(keep, vget(pts, i));
+            i = i + 1;
+        }
+        refs_outlive_block(c, count, npos(c, n));
+        vtrunc(pts, 0);
+        i = 0;
+        while i < vlen(keep) {
+            vpush(pts, vget(keep, i));
+            i = i + 1;
+        }
+    }
+    let st = life_save(c, s);
+    if st < 0 {
+        return 0;
+    }
+    vtrunc(st, count - lsg(s, LS_BASE) + 1);
+    let mut at = LL_BREAK;
+    if nk(c, n) == K_CONTINUE {
+        at = LL_NEXT;
+    }
+    let have = vget(loop_, at);
+    if have < 0 {
+        vset(loop_, at, st);
+        return 0;
+    }
+    let mut j: i64 = 0;
+    while j < vlen(st) {
+        vset(have, j, vget(have, j) | vget(st, j));
+        j = j + 1;
+    }
+    return 0;
+}
+
 // Loops: each pass walks the body from the join of the state before the
 // loop (zero iterations) and every earlier pass, until a pass changes
 // nothing. A value can need one pass per hop to reach a slot (an n-way
@@ -646,14 +706,20 @@ fn life_same(c: i64, s: i64, st: i64) -> bool {
 // bits, so the passes are bounded by slots x bits; once the state repeats,
 // another pass would record the same use and end facts again.
 fn ev_while(c: i64, s: i64, n: i64) -> i64 {
+    let loop_ = ll_new(var_count(c));
+    let outer = ck(c, CK_LIFELOOP);
+    ck_set(c, CK_LIFELOOP, loop_);
     let mut done = false;
     while !done {
         let pre = life_save(c, s);
         ev(c, s, na(c, n));
         walk_block(c, s, nb(c, n));
+        life_join(c, s, vget(loop_, LL_NEXT));
         life_join(c, s, pre);
         done = life_same(c, s, pre);
     }
+    ck_set(c, CK_LIFELOOP, outer);
+    life_join(c, s, vget(loop_, LL_BREAK));
     return 0;
 }
 
@@ -661,6 +727,9 @@ fn ev_for(c: i64, s: i64, n: i64) -> i64 {
     let iter = nb(c, n);
     let oi = ev(c, s, iter);
     let elem = for_elem_type(c, infer_type(c, iter));
+    let loop_ = ll_new(var_count(c));
+    let outer = ck(c, CK_LIFELOOP);
+    ck_set(c, CK_LIFELOOP, loop_);
     let mut done = false;
     while !done {
         let pre = life_save(c, s);
@@ -671,9 +740,12 @@ fn ev_for(c: i64, s: i64, n: i64) -> i64 {
         }
         walk_block(c, s, nc(c, n));
         truncate_vars(c, count);
+        life_join(c, s, vget(loop_, LL_NEXT));
         life_join(c, s, pre);
         done = life_same(c, s, pre);
     }
+    ck_set(c, CK_LIFELOOP, outer);
+    life_join(c, s, vget(loop_, LL_BREAK));
     return 0;
 }
 
@@ -796,6 +868,9 @@ fn ev(c: i64, s: i64, n: i64) -> i64 {
     }
     if k == K_FOR {
         return ev_for(c, s, n);
+    }
+    if k == K_BREAK || k == K_CONTINUE {
+        return ev_jump(c, s, n);
     }
     if k == K_RETURN {
         check_return_escape(c, s, na(c, n));
@@ -2555,7 +2630,7 @@ fn wblock(c: i64, w: i64, body: i64, used: bool) -> i64 {
     while i < len {
         let n = list_at(c, body, i);
         wk(c, w, n, used && i == len - 1);
-        if nk(c, n) == K_RETURN {
+        if nk(c, n) == K_RETURN || nk(c, n) == K_BREAK || nk(c, n) == K_CONTINUE {
             i = len;
         }
         i = i + 1;
@@ -3339,6 +3414,235 @@ fn pl_scope_end(p: i64, mark: i64) -> i64 {
         vset(flags, name, prev);
     }
     return 0;
+}
+
+// ------------------------------------- frees at `break` and `continue`
+//
+// A value some later path moves is not heap-autofree (no free at its
+// scope end), but a jump taken before any move still owns it. For each
+// such `let`, the statements on the way to each jump are checked alone,
+// and a jump reached without a move gets its own free (LT_JFREE).
+
+// A `break` or `continue` of the current loop appears in node `n`.
+fn pl_has_jump(c: i64, n: i64) -> bool {
+    if n < 0 {
+        return false;
+    }
+    let k = nk(c, n);
+    if k == K_BREAK || k == K_CONTINUE {
+        return true;
+    }
+    if k == K_IF {
+        return pl_list_has_jump(c, nb(c, n), 0) || pl_list_has_jump(c, nc(c, n), 0);
+    }
+    if k == K_MATCH {
+        let arms = nb(c, n);
+        let mut i: i64 = 0;
+        while i < list_len(c, arms) {
+            if pl_has_jump(c, list_at(c, arms, i + 2)) {
+                return true;
+            }
+            i = i + 3;
+        }
+    }
+    return false;
+}
+
+fn pl_list_has_jump(c: i64, l: i64, from: i64) -> bool {
+    let mut i = from;
+    while i < list_len(c, l) {
+        if pl_has_jump(c, list_at(c, l, i)) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// The value being followed.
+const JF_NAME = 0;
+const JF_SITE = 1;
+const JF_HK = 2;
+const JF_DECL = 3;  // struct of a site owning Str fields, else -1
+
+// `pl_use_ok` for the paths that run through `n`: a branch or arm that
+// leaves (jump or return) cannot reach what follows.
+fn pl_flow_ok(c: i64, n: i64, name: i64, mode: i64) -> bool {
+    let k = nk(c, n);
+    if k == K_IF {
+        return pl_use_ok(c, na(c, n), name, mode) && pl_flow_list_ok(c, nb(c, n), name, mode) && pl_flow_list_ok(c, nc(c, n), name, mode);
+    }
+    if k == K_MATCH {
+        if !pl_use_ok(c, na(c, n), name, mode) {
+            return false;
+        }
+        let arms = nb(c, n);
+        let mut i: i64 = 0;
+        while i < list_len(c, arms) {
+            let arm = list_at(c, arms, i + 2);
+            if !pl_use_opt(c, list_at(c, arms, i + 1), name, mode) || (!node_diverges(c, arm) && !pl_flow_ok(c, arm, name, mode)) {
+                return false;
+            }
+            i = i + 3;
+        }
+        return true;
+    }
+    return pl_use_ok(c, n, name, mode);
+}
+
+fn pl_flow_list_ok(c: i64, l: i64, name: i64, mode: i64) -> bool {
+    if body_diverges(c, l) {
+        return true;
+    }
+    let mut i: i64 = 0;
+    while i < list_len(c, l) {
+        if !pl_flow_ok(c, list_at(c, l, i), name, mode) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// The Str field bits still owned after node `n` (`sf_mask`).
+fn pl_jf_mask(c: i64, x: i64, n: i64, smask: i64) -> i64 {
+    if smask == 0 {
+        return 0;
+    }
+    return sf_mask(c, n, vget(x, JF_NAME), vget(x, JF_DECL), smask, false);
+}
+
+// Node `n` holds a jump and is reached with the value still owned.
+fn pl_jf_node(c: i64, x: i64, n: i64, deep: bool, smask: i64) -> i64 {
+    let k = nk(c, n);
+    if k == K_BREAK || k == K_CONTINUE {
+        let out = vget(ck(c, CK_LIFE), LT_JFREE);
+        vpush(out, n);
+        vpush(out, vget(x, JF_SITE));
+        vpush(out, vget(x, JF_HK));
+        if deep {
+            vpush(out, 1);
+            return vpush(out, smask);
+        }
+        vpush(out, 0);
+        return vpush(out, 0);
+    }
+    let name = vget(x, JF_NAME);
+    let mut mode: i64 = 2;
+    if vget(x, JF_HK) > 0 {
+        mode = 5;
+    }
+    if k == K_IF {
+        if pl_use_ok(c, na(c, n), name, mode) {
+            let d = deep && pl_use_ok(c, na(c, n), name, 3);
+            let m = pl_jf_mask(c, x, na(c, n), smask);
+            pl_jf_list(c, x, nb(c, n), 0, d, m);
+            pl_jf_list(c, x, nc(c, n), 0, d, m);
+        }
+        return 0;
+    }
+    if k == K_MATCH && pl_use_ok(c, na(c, n), name, mode) {
+        let arms = nb(c, n);
+        let mut d = deep && pl_use_ok(c, na(c, n), name, 3);
+        let mut m = pl_jf_mask(c, x, na(c, n), smask);
+        let mut i: i64 = 0;
+        while i < list_len(c, arms) {
+            let guard = list_at(c, arms, i + 1);
+            if !pl_use_opt(c, guard, name, mode) {
+                return 0;
+            }
+            if guard >= 0 {
+                d = d && pl_use_ok(c, guard, name, 3);
+                m = pl_jf_mask(c, x, guard, m);
+            }
+            i = i + 3;
+        }
+        i = 0;
+        while i < list_len(c, arms) {
+            let arm = list_at(c, arms, i + 2);
+            if pl_has_jump(c, arm) {
+                pl_jf_node(c, x, arm, d, m);
+            }
+            i = i + 3;
+        }
+    }
+    return 0;
+}
+
+// Walk block `l` from statement `from` while the value is still owned.
+fn pl_jf_list(c: i64, x: i64, l: i64, from: i64, deep0: bool, smask0: i64) -> i64 {
+    let name = vget(x, JF_NAME);
+    let hk = vget(x, JF_HK);
+    let mut mode: i64 = 2;
+    if hk > 0 {
+        mode = 5;
+    }
+    let mut deep = deep0;
+    let mut smask = smask0;
+    let mut i = from;
+    while i < list_len(c, l) {
+        let n = list_at(c, l, i);
+        if pl_has_jump(c, n) {
+            pl_jf_node(c, x, n, deep, smask);
+        }
+        if node_diverges(c, n) || !pl_flow_ok(c, n, name, mode) {
+            return 0;
+        }
+        if deep {
+            deep = pl_flow_ok(c, n, name, 3);
+        }
+        smask = pl_jf_mask(c, x, n, smask);
+        i = i + 1;
+    }
+    return 0;
+}
+
+// `let name = v`, statement `i` of `body`, got no free of its own.
+fn pl_jump_frees(c: i64, body: i64, i: i64, name: i64, v: i64, hk: i64) -> i64 {
+    if !pl_list_has_jump(c, body, i + 1) {
+        return 0;
+    }
+    let kind = pl_site_kind(c, v);
+    if hk == 0 && (kind == 0 || (kind != 4 && pl_drop_kind(c, pl_site_type(c, v)) == 0)) {
+        return 0;
+    }
+    let x = vfill(vnew_cap(4), 4, -1);
+    vset(x, JF_NAME, name);
+    vset(x, JF_SITE, v);
+    vset(x, JF_HK, hk);
+    let mut deep = false;
+    let mut smask: i64 = 0;
+    if hk > 0 {
+        vset(ck(c, CK_LIFE), LT_CURHK, hk);
+    } else {
+        let st = pl_site_type(c, v);
+        vset(ck(c, CK_LIFE), LT_CURTY, st);
+        deep = pl_deep_fresh(c, v);
+        if deep && (kind == 2 || kind == 5) && sf_init_mask(c, v) != 0 {
+            smask = sf_init_mask(c, v);
+            vset(x, JF_DECL, struct_def(c, na(c, st)));
+        }
+    }
+    return pl_jf_list(c, x, body, i + 1, deep, smask);
+}
+
+// The jump frees: [jump node, site, HK_*, deep, Str field bits]*.
+fn life_jump_frees(c: i64) -> i64 {
+    let table = ck(c, CK_LIFE);
+    return vget(table, LT_JFREE);
+}
+
+// True when some jump frees the value of site `v`.
+fn life_jump_owned(c: i64, v: i64) -> bool {
+    let out = life_jump_frees(c);
+    let mut i: i64 = 0;
+    while i < vlen(out) {
+        if vget(out, i + 1) == v {
+            return true;
+        }
+        i = i + 5;
+    }
+    return false;
 }
 
 // The kind of allocation site `n` is, or 0: 1 tuple, 2 struct, 3 array,
@@ -4130,6 +4434,7 @@ const LT_SFLENT = 26; // by fn node: bits of the struct parameters whose Str fie
 const LT_SFRES = 27;  // by fn node: Str field bits its result cell owns (L15)
 const LT_SFMOVE = 28; // by node: HK_* of a fresh local its last mention moves (field or `y = x`, L15)
 const LT_RETS = 29;   // by fn node: vector of every K_RETURN in its body (`life_fn_rets`), 0 until asked
+const LT_JFREE = 30;  // frees at `break` / `continue` (`life_jump_frees`)
 
 // Owned Str field bits of deep site `n`, or 0.
 fn life_str_mask(c: i64, n: i64) -> i64 {
@@ -4256,7 +4561,7 @@ fn sf_mask(c: i64, n: i64, name: i64, decl: i64, m: i64, inret: bool) -> i64 {
         return m;
     }
     let k = nk(c, n);
-    if k == K_INT || k == K_STR || k == K_BOOL { return m; }
+    if k == K_INT || k == K_STR || k == K_BOOL || k == K_BREAK || k == K_CONTINUE { return m; }
     if k == K_VAR {
         if na(c, n) == name {
             return 0;
@@ -4450,7 +4755,7 @@ fn sm_count(c: i64, n: i64, name: i64, w: i64, acc: i64) -> i64 {
         return 0;
     }
     let k = nk(c, n);
-    if k == K_INT || k == K_STR || k == K_BOOL { return 0; }
+    if k == K_INT || k == K_STR || k == K_BOOL || k == K_BREAK || k == K_CONTINUE { return 0; }
     if k == K_VAR {
         if na(c, n) == name {
             vset(acc, 0, vget(acc, 0) + w);
@@ -4520,6 +4825,7 @@ fn sm_count(c: i64, n: i64, name: i64, w: i64, acc: i64) -> i64 {
         return sm_list(c, nb(c, n), name, 2, acc, 0, 1);
     }
     if k == K_RETURN { return sm_count(c, na(c, n), name, w, acc); }
+    if k == K_BREAK || k == K_CONTINUE { return 0; }
     if k == K_ASSIGN {
         let v = nb(c, n);
         sm_count(c, v, name, w, acc);
@@ -4870,7 +5176,7 @@ fn pl_is_name(c: i64, n: i64, name: i64) -> bool {
 // since nothing is freed in that frame.
 fn pl_use_ok(c: i64, n: i64, name: i64, mode: i64) -> bool {
     let k = nk(c, n);
-    if k == K_INT || k == K_STR || k == K_BOOL { return true; }
+    if k == K_INT || k == K_STR || k == K_BOOL || k == K_BREAK || k == K_CONTINUE { return true; }
     if k == K_VAR { return na(c, n) != name; }
     if k == K_BIN { return pl_use_ok(c, nb(c, n), name, mode) && pl_use_ok(c, nc(c, n), name, mode); }
     if k == K_UN { return pl_use_ok(c, nb(c, n), name, mode); }
@@ -5162,6 +5468,9 @@ fn pl_let(c: i64, p: i64, body: i64, i: i64, name: i64, v: i64) -> i64 {
             vset(vget(ck(c, CK_LIFE), LT_HSITE), v, hk);
         }
     }
+    if place == PL_HEAP && body >= 0 {
+        pl_jump_frees(c, body, i, name, v, hk);
+    }
     if kind == 0 && place != PL_AUTO {
         // A handle call that stays unfreed is no cell site.
         pl_walk(c, p, v);
@@ -5423,9 +5732,10 @@ fn life_place_program(c: i64) -> i64 {
         life_program(c);
     }
     let table = ck(c, CK_LIFE);
-    while vlen(table) <= LT_RETS {
+    while vlen(table) <= LT_JFREE {
         vpush(table, 0);
     }
+    vset(table, LT_JFREE, vnew());
     vset(table, LT_RETS, vfill(vnew_cap(node_count(c) + 1), node_count(c), 0));
     pl_ret_fns(c);
     pl_glue_fns(c);

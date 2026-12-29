@@ -40,7 +40,9 @@ const IS_TEMPS = 7;  // (consumer node, vreg, site) temporaries not yet freed
 const IS_UNL = 8;    // count of constructs left unlowered
 const IS_RETS = 9;   // the function returns a value
 const IS_NPARAM = 10;
-const IS_SLOTS = 11;
+const IS_LOOPS = 11; // stack of (exit block, next block, IS_AUTO mark)
+const IS_JOWN = 12;  // (site, vreg) of locals some jump frees
+const IS_SLOTS = 13;
 
 fn ir_new_reg(s: i64) -> i64 {
     let r = vget(s, IS_NREG);
@@ -466,7 +468,9 @@ fn ir_while(c: i64, s: i64, n: i64) -> i64 {
     ir_begin(s, head);
     ir_cond(c, s, na(c, n), body, exit);
     ir_begin(s, body);
+    ir_loop_begin(s, exit, head);
     ir_block(c, s, nb(c, n), false);
+    ir_loop_end(s);
     ir_jmp(s, head);
     return ir_begin(s, exit);
 }
@@ -499,8 +503,13 @@ fn ir_for(c: i64, s: i64, n: i64) -> i64 {
     } else {
         ir_bind(c, s, na(c, n), ir_val(s, IR_INDEX, arr, i, -1));
     }
+    let next = ir_new_block(s);
+    ir_loop_begin(s, exit, next);
     ir_block(c, s, nc(c, n), false);
+    ir_loop_end(s);
     ir_scope_end(c, s, mark);
+    ir_jmp(s, next);
+    ir_begin(s, next);
     if vget(s, IS_CUR) >= 0 {
         ir_emit(s, IR_BIN, i, OP_ADD, i, ir_const(s, 1));
     }
@@ -678,6 +687,10 @@ fn ir_let(c: i64, s: i64, n: i64) -> i64 {
         vpush(auto, v);
         vpush(auto, value);
     }
+    if life_jump_owned(c, value) {
+        vpush(vget(s, IS_JOWN), value);
+        vpush(vget(s, IS_JOWN), v);
+    }
     return v;
 }
 
@@ -756,6 +769,58 @@ fn ir_return(c: i64, s: i64, n: i64) -> i64 {
     return 0;
 }
 
+fn ir_loop_begin(s: i64, exit: i64, next: i64) -> i64 {
+    let loops = vget(s, IS_LOOPS);
+    vpush(loops, exit);
+    vpush(loops, next);
+    return vpush(loops, vlen(vget(s, IS_AUTO)));
+}
+
+fn ir_loop_end(s: i64) -> i64 {
+    let loops = vget(s, IS_LOOPS);
+    return vtrunc(loops, vlen(loops) - 3);
+}
+
+// The frees jump `n` has of its own (as ngen's ng_jump_owned).
+fn ir_jump_owned(c: i64, s: i64, n: i64) -> i64 {
+    let out = life_jump_frees(c);
+    let own = vget(s, IS_JOWN);
+    let mut i = vlen(out) - 5;
+    while i >= 0 {
+        if vget(out, i) == n {
+            let mut j = vlen(own) - 2;
+            while j >= 0 && vget(own, j) != vget(out, i + 1) {
+                j = j - 2;
+            }
+            if j >= 0 {
+                let mut kind = vget(out, i + 2);
+                if kind == 0 && vget(out, i + 3) == 1 {
+                    kind = -1;
+                }
+                ir_emit(s, IR_FREE, -1, vget(own, j + 1), kind, -1);
+            }
+        }
+        i = i - 5;
+    }
+    return 0;
+}
+
+// `break` / `continue`: the body's autofree locals go, and what else is
+// still owned, then the jump.
+fn ir_loop_jump(c: i64, s: i64, n: i64) -> i64 {
+    let k = nk(c, n);
+    let loops = vget(s, IS_LOOPS);
+    let at = vlen(loops) - 3;
+    ir_frees(c, s, vget(loops, at + 2));
+    ir_jump_owned(c, s, n);
+    let mut to = vget(loops, at);
+    if k == K_CONTINUE {
+        to = vget(loops, at + 1);
+    }
+    ir_emit(s, IR_JMP, -1, to, -1, -1);
+    return 0;
+}
+
 // A statement: its value is unused.
 fn ir_stmt(c: i64, s: i64, n: i64) -> i64 {
     let k = nk(c, n);
@@ -773,6 +838,9 @@ fn ir_stmt(c: i64, s: i64, n: i64) -> i64 {
     }
     if k == K_RETURN {
         return ir_return(c, s, n);
+    }
+    if k == K_BREAK || k == K_CONTINUE {
+        return ir_loop_jump(c, s, n);
     }
     if k == K_LETD {
         return ir_letd(c, s, n);
@@ -899,7 +967,7 @@ fn ir_expr(c: i64, s: i64, n: i64) -> i64 {
     if k == K_LET {
         return ir_let(c, s, n);
     }
-    if k == K_LETD || k == K_WHILE || k == K_FOR || k == K_RETURN {
+    if k == K_LETD || k == K_WHILE || k == K_FOR || k == K_RETURN || k == K_BREAK || k == K_CONTINUE {
         ir_stmt(c, s, n);
         return ir_const(s, 0);
     }
@@ -918,6 +986,7 @@ fn ir_function(c: i64, s: i64, f: i64, prelude: i64) -> i64 {
     vtrunc(vget(s, IS_ARGS), 0);
     vtrunc(vget(s, IS_BLK), 0);
     vtrunc(vget(s, IS_AUTO), 0);
+    vtrunc(vget(s, IS_JOWN), 0);
     vtrunc(vget(s, IS_TEMPS), 0);
     vset(s, IS_NREG, 0);
     let is_main = text_eq(name_text(c, na(c, f)), "main");
@@ -1368,6 +1437,8 @@ fn ir_program(c: i64) -> (i64, i64, i64) {
     vset(s, IS_BLK, vnew());
     vset(s, IS_BOUND, vnew());
     vset(s, IS_AUTO, vnew());
+    vset(s, IS_JOWN, vnew());
+    vset(s, IS_LOOPS, vnew());
     vset(s, IS_TEMPS, vnew());
     let items = cx(c, CX_ITEMS);
     let files = cx(c, CX_ITEMFILE);

@@ -46,6 +46,8 @@ const K_MATCH = 32;     // a = target, b = [pattern, guard (-1), body]*
 const K_STRUCT = 33;    // a = name, b = [field name, type]*
 const K_FIELD = 34;     // a = target, b = field name
 const K_EXTERN = 35;    // a = name, b = library text, c = [name, type]*, d = return type (-1), e = symbol text (`as "sym"`, -1: the name)
+const K_BREAK = 36;     // leave the innermost loop
+const K_CONTINUE = 37;  // next iteration of the innermost loop
 
 // Patterns
 const P_IDENT = 40;     // a = name

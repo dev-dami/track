@@ -48,10 +48,12 @@ const TK_TY_U64 = 36;
 const TK_TY_BOOL = 37;
 const TK_TY_VOID = 38;
 const TK_TY_PTR = 39;
-const KW_COUNT = 30;
+const TK_BREAK = 40;
+const TK_CONTINUE = 41;
+const KW_COUNT = 32;
 
-const TK_ATMACRO = 40;
-const TK_AT = 41;
+const TK_ATMACRO = 42;
+const TK_AT = 43;
 const TK_EQ = 60;
 const TK_EQEQ = 61;
 const TK_NEQ = 62;
@@ -118,7 +120,9 @@ fn keyword_spelling(i: i64) -> i64 {
     if i == 26 { return "u64"; }
     if i == 27 { return "bool"; }
     if i == 28 { return "void"; }
-    return "ptr";
+    if i == 29 { return "ptr"; }
+    if i == 30 { return "break"; }
+    return "continue";
 }
 
 // Intern keyword spellings so that name id == keyword index. Must run on a
