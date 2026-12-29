@@ -1,0 +1,4 @@
+// No closing quote before the end of the file.
+
+fn main() -> i64 {
+    print('a

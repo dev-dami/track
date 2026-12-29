@@ -1,0 +1,7 @@
+// A char literal cannot hold a raw line break.
+
+fn main() -> i64 {
+    print('
+');
+    return 0;
+}

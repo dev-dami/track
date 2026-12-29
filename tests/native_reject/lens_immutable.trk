@@ -1,0 +1,9 @@
+// A lens on an immutable owned binding is read-only.
+struct P { x: i64 }
+fn main() -> void {
+    let p = P { x: 1 };
+    with p -> l {
+        l.x = 5;
+    }
+    print(p.x);
+}

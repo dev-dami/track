@@ -29,7 +29,7 @@ const V_NAME = 0;
 const V_STATE = 1;
 const V_TYPE = 2;
 const V_MUT = 3;
-const V_LENS = 4;
+const V_LENS = 4;    // 0: not a lens, 1: writable lens, 2: read-only lens
 const V_PREV = 5;
 const V_BORROWS = 6;
 const V_DEAD = 7;
@@ -38,7 +38,7 @@ const V_VALUE = 9;   // what is known about the value (`value_type`), or -1
 
 // Checker state slots (vector stored in CX_CHK)
 const CK_VARS = 0;
-const CK_LENSLOCK = 1;   // names currently locked by a lens
+const CK_LENSLOCK = 1;   // slots currently locked by a lens
 const CK_LENSCOUNT = 2;  // live lens aliases
 const CK_FLOOR = 3;      // slots below this index are invisible (macro bodies)
 const CK_RET = 4;        // current return type (-1 = none)
@@ -537,7 +537,7 @@ fn kill_slot(c: i64, slot: i64) -> i64 {
         ni_set(c, name, NI_VARSLOT, vf(c, slot, V_PREV));
     }
     vf_set(c, slot, V_DEAD, 1);
-    if vf(c, slot, V_LENS) == 1 {
+    if vf(c, slot, V_LENS) != 0 {
         ck_set(c, CK_LENSCOUNT, ck(c, CK_LENSCOUNT) - 1);
     }
     return 0;
@@ -705,11 +705,11 @@ fn read_or_move(c: i64, n: i64, name: i64) -> i64 {
     return 0;
 }
 
-fn lens_locked_name(c: i64, name: i64) -> bool {
+fn lens_locked_slot(c: i64, slot: i64) -> bool {
     let locks = ck(c, CK_LENSLOCK);
     let mut i: i64 = 0;
     while i < vlen(locks) {
-        if vget(locks, i) == name {
+        if vget(locks, i) == slot {
             return true;
         }
         i = i + 1;
@@ -735,12 +735,6 @@ fn update_borrow_states(c: i64) -> i64 {
     }
     let stamp = ck(c, CK_STAMP) + 1;
     ck_set(c, CK_STAMP, stamp);
-    let locks = ck(c, CK_LENSLOCK);
-    let mut l: i64 = 0;
-    while l < vlen(locks) {
-        ni_set(c, vget(locks, l), NI_MARK, stamp);
-        l = l + 1;
-    }
     let mut i = floor;
     while i < n {
         let b = vf(c, i, V_BORROWS);
@@ -756,7 +750,7 @@ fn update_borrow_states(c: i64) -> i64 {
     let mut s = floor;
     while s < n {
         if slot_visible(c, s) {
-            let locked = ni(c, vf(c, s, V_NAME), NI_MARK) == stamp;
+            let locked = ni(c, vf(c, s, V_NAME), NI_MARK) == stamp || lens_locked_slot(c, s);
             let st = vf(c, s, V_STATE);
             if locked && st == ST_ACTIVE {
                 sset(c, s, V_STATE, ST_LOCKED);
@@ -1243,7 +1237,7 @@ fn let_value_type(c: i64, n: i64) -> i64 {
 }
 
 // Per name: 1 when an assignment to it, or to a place in it, stores
-// anything but a literal or arithmetic.
+// anything but a literal or arithmetic, or a lens may.
 fn names_reused(c: i64) -> i64 {
     let out = vnew();
     let mut i: i64 = 0;
@@ -1254,6 +1248,9 @@ fn names_reused(c: i64) -> i64 {
     let count = node_count(c);
     i = 0;
     while i < count {
+        if nk(c, i) == K_LENS {
+            vset(out, na(c, i), 1); // written under the lens's name
+        }
         if nk(c, i) == K_ASSIGN {
             let root = place_root(c, na(c, i));
             let k = nk(c, nb(c, i));
@@ -1411,7 +1408,7 @@ fn find_lens(c: i64, n: i64) -> i64 {
     let k = nk(c, n);
     if k == K_VAR {
         let slot = lookup(c, na(c, n));
-        if slot >= 0 && vf(c, slot, V_LENS) == 1 {
+        if slot >= 0 && vf(c, slot, V_LENS) != 0 {
             return na(c, n);
         }
         return -1;
@@ -2195,36 +2192,27 @@ fn check_lens(c: i64, n: i64) -> i64 {
     if slot < 0 || vf(c, slot, V_STATE) != ST_ACTIVE {
         return cfail(c, n, text_cat3("Cannot create lens. ", quoted(c, target), " is not Active."));
     }
-    vpush(ck(c, CK_LENSLOCK), target);
+    // Writes through the lens need a mutable target: a `let mut` binding,
+    // a reference, or a writable lens (an unknown type may be a reference).
+    let ty = vf(c, slot, V_TYPE);
+    let mut kind: i64 = 2;
+    if vf(c, slot, V_LENS) == 1 || vf(c, slot, V_MUT) == 1 || ty < 0 || ty == ck(c, CK_TY_UNK) || ty_is_ref(c, ty) {
+        kind = 1;
+    }
+    let mark = vlen(ck(c, CK_LENSLOCK));
+    vpush(ck(c, CK_LENSLOCK), slot);
     sset(c, slot, V_STATE, ST_LOCKED);
-    let lens = declare(c, nb(c, n), vf(c, slot, V_TYPE), 0);
+    let count = var_count(c);
+    let lens = declare(c, nb(c, n), ty, 0);
+    vf_set(c, lens, V_LENS, kind);
     vf_set(c, lens, V_VALUE, vf(c, slot, V_VALUE));
-    vf_set(c, lens, V_LENS, 1);
     ck_set(c, CK_LENSCOUNT, ck(c, CK_LENSCOUNT) + 1);
-    let body = nc(c, n);
-    let mut i: i64 = 0;
-    while i < list_len(c, body) {
-        check_expr(c, list_at(c, body, i));
-        i = i + 1;
-    }
-    // exit_lens: unlock the target and drop the alias
-    let locks = ck(c, CK_LENSLOCK);
-    let kept = vnew();
-    let mut j: i64 = 0;
-    while j < vlen(locks) {
-        if vget(locks, j) != target {
-            vpush(kept, vget(locks, j));
-        }
-        j = j + 1;
-    }
-    vtrunc(locks, 0);
-    prov_merge(locks, kept);
-    let tslot = lookup(c, target);
-    if tslot >= 0 && vf(c, tslot, V_STATE) == ST_LOCKED {
-        sset(c, tslot, V_STATE, ST_ACTIVE);
-    }
+    check_body(c, nc(c, n));
+    // exit_lens: pop this lens's lock only, and end the block's scope
+    vtrunc(ck(c, CK_LENSLOCK), mark);
+    truncate_vars(c, count);
+    sset(c, slot, V_STATE, ST_ACTIVE);
     update_borrow_states(c);
-    kill_slot(c, lens);
     return 0;
 }
 
@@ -2317,6 +2305,368 @@ fn pattern_irrefutable(c: i64, p: i64) -> bool {
         return true;
     }
     return false;
+}
+
+// `t` with references and type aliases removed, or -1 when it is not known:
+// no type, a generic parameter, or an alias cycle.
+fn bare_type(c: i64, t: i64) -> i64 {
+    let mut u = t;
+    let mut depth: i64 = 0;
+    while depth < 16 {
+        if u < 0 || u == ck(c, CK_TY_UNK) {
+            return -1;
+        }
+        if nk(c, u) == T_REF {
+            u = na(c, u);
+        } else if nk(c, u) == T_CUSTOM && generic_binding(c, na(c, u)) >= 0 {
+            return -1;
+        } else if nk(c, u) == T_CUSTOM && ni(c, na(c, u), NI_TYPEKIND) == 4 {
+            u = ni(c, na(c, u), NI_TYPENODE);
+        } else {
+            return u;
+        }
+        depth = depth + 1;
+    }
+    return -1;
+}
+
+// True when `t` (from bare_type) is a type the checker is sure of.
+fn type_is_known(c: i64, t: i64) -> bool {
+    if t < 0 {
+        return false;
+    }
+    let k = nk(c, t);
+    if k == T_PRIM {
+        return na(c, t) != PRIM_VOID;
+    }
+    if k == T_CUSTOM {
+        return struct_def(c, na(c, t)) >= 0 || is_string_type(c, t);
+    }
+    return k == T_TUPLE || k == T_ARRAY || k == T_SLICE || k == T_PTR || is_string_type(c, t);
+}
+
+// Declared variant names of enum or union `name`, qualified the way a pattern
+// names them and in declaration order; empty for any other name.
+fn declared_variants(c: i64, name: i64) -> i64 {
+    let out = vnew();
+    let kind = ni(c, name, NI_TYPEKIND);
+    let decl = ni(c, name, NI_TYPENODE);
+    if (kind != 1 && kind != 2) || decl < 0 {
+        return out;
+    }
+    let mut variants = nb(c, decl);
+    if kind == 1 {
+        variants = nc(c, decl);
+    }
+    let mut i: i64 = 0;
+    while i < list_len(c, variants) {
+        vpush(out, variant_name(c, name, list_at(c, variants, i)));
+        i = i + 2;
+    }
+    return out;
+}
+
+// Coverage works on a matrix: one row of patterns per unguarded arm, where -1,
+// `_` and a binding match anything.
+fn matches_any(c: i64, p: i64) -> bool {
+    return p < 0 || nk(c, p) == P_WILD || nk(c, p) == P_IDENT;
+}
+
+// A struct pattern naming no declared struct is not tested at run time.
+fn is_untested_struct(c: i64, p: i64) -> bool {
+    return p >= 0 && nk(c, p) == P_STRUCT && pattern_struct_def(c, p) < 0;
+}
+
+// Append to `out` the row `head` followed by every column of `row` but the first.
+fn push_row(out: i64, head: i64, row: i64) -> i64 {
+    let mut i: i64 = 1;
+    while i < vlen(row) {
+        vpush(head, vget(row, i));
+        i = i + 1;
+    }
+    vpush(out, head);
+    return 0;
+}
+
+// The rows that can match constructor `want` in the first column, that column
+// replaced by the constructor's `arity` sub-patterns. `kind` is P_TUPLE (want
+// unused), P_VARIANT (the qualified name), P_LIT (1 true, 0 false) or -1,
+// which keeps only the rows that match anything there.
+fn specialize(c: i64, rows: i64, kind: i64, want: i64, arity: i64) -> i64 {
+    let out = vnew();
+    let mut r: i64 = 0;
+    while r < vlen(rows) {
+        let row = vget(rows, r);
+        let p = vget(row, 0);
+        let head = vnew();
+        let mut hit = matches_any(c, p) || is_untested_struct(c, p);
+        let mut subs: i64 = -1;
+        if !hit && nk(c, p) == kind {
+            if kind == P_TUPLE {
+                subs = na(c, p);
+                hit = list_len(c, subs) == arity;
+            } else if kind == P_VARIANT {
+                if variant_name(c, na(c, p), nb(c, p)) == want {
+                    subs = nc(c, p);
+                    hit = true;
+                }
+            } else if kind == P_LIT {
+                hit = nk(c, na(c, p)) == K_BOOL && na(c, na(c, p)) == want;
+            }
+        }
+        if hit {
+            let mut i: i64 = 0;
+            while i < arity {
+                let mut sub: i64 = -1;
+                if subs >= 0 && i < list_len(c, subs) {
+                    sub = list_at(c, subs, i);
+                }
+                vpush(head, sub);
+                i = i + 1;
+            }
+            push_row(out, head, row);
+        }
+        r = r + 1;
+    }
+    return out;
+}
+
+// specialize for struct patterns: one column per field any row names.
+fn struct_columns_cover(c: i64, rows: i64, width: i64) -> bool {
+    let fields = vnew();
+    let mut r: i64 = 0;
+    while r < vlen(rows) {
+        let p = vget(vget(rows, r), 0);
+        if !matches_any(c, p) && nk(c, p) == P_STRUCT {
+            let named = nb(c, p);
+            let mut i: i64 = 0;
+            while i < list_len(c, named) {
+                let mut j: i64 = 0;
+                while j < vlen(fields) && vget(fields, j) != list_at(c, named, i) {
+                    j = j + 1;
+                }
+                if j == vlen(fields) {
+                    vpush(fields, list_at(c, named, i));
+                }
+                i = i + 2;
+            }
+        }
+        r = r + 1;
+    }
+    let out = vnew();
+    r = 0;
+    while r < vlen(rows) {
+        let row = vget(rows, r);
+        let p = vget(row, 0);
+        let any = matches_any(c, p) || is_untested_struct(c, p);
+        if any || nk(c, p) == P_STRUCT {
+            let head = vnew();
+            let mut f: i64 = 0;
+            while f < vlen(fields) {
+                let mut sub: i64 = -1;
+                if !any {
+                    let named = nb(c, p);
+                    let mut i: i64 = 0;
+                    while i < list_len(c, named) {
+                        if list_at(c, named, i) == vget(fields, f) {
+                            sub = list_at(c, named, i + 1);
+                        }
+                        i = i + 2;
+                    }
+                }
+                vpush(head, sub);
+                f = f + 1;
+            }
+            push_row(out, head, row);
+        }
+        r = r + 1;
+    }
+    return rows_cover(c, out, width - 1 + vlen(fields));
+}
+
+// True when the rows with variant `want` in the first column match all of it.
+fn variant_covered(c: i64, rows: i64, width: i64, want: i64) -> bool {
+    let mut arity: i64 = 0;
+    let mut r: i64 = 0;
+    while r < vlen(rows) {
+        let p = vget(vget(rows, r), 0);
+        if !matches_any(c, p) && nk(c, p) == P_VARIANT && variant_name(c, na(c, p), nb(c, p)) == want {
+            if list_len(c, nc(c, p)) > arity {
+                arity = list_len(c, nc(c, p));
+            }
+        }
+        r = r + 1;
+    }
+    return rows_cover(c, specialize(c, rows, P_VARIANT, want, arity), width - 1 + arity);
+}
+
+// True when every value of `width` columns matches some row. Errs towards
+// true where the patterns do not say what the values are.
+fn rows_cover(c: i64, rows: i64, width: i64) -> bool {
+    if width == 0 {
+        return vlen(rows) > 0;
+    }
+    let mut head: i64 = -1;
+    let mut r: i64 = 0;
+    while r < vlen(rows) {
+        let row = vget(rows, r);
+        let mut i: i64 = 0;
+        while i < width && matches_any(c, vget(row, i)) {
+            i = i + 1;
+        }
+        if i == width {
+            return true;
+        }
+        let p = vget(row, 0);
+        if head < 0 && !matches_any(c, p) && !is_untested_struct(c, p) {
+            head = p;
+        }
+        r = r + 1;
+    }
+    if head >= 0 {
+        let k = nk(c, head);
+        if k == P_TUPLE {
+            let arity = list_len(c, na(c, head));
+            return rows_cover(c, specialize(c, rows, P_TUPLE, 0, arity), width - 1 + arity);
+        }
+        if k == P_STRUCT {
+            return struct_columns_cover(c, rows, width);
+        }
+        if k == P_VARIANT {
+            let variants = declared_variants(c, na(c, head));
+            let mut v: i64 = 0;
+            while v < vlen(variants) {
+                if !variant_covered(c, rows, width, vget(variants, v)) {
+                    return false;
+                }
+                v = v + 1;
+            }
+            // Variants of an undeclared owner are unknown: nothing to prove.
+            return true;
+        }
+        if k == P_LIT && nk(c, na(c, head)) == K_BOOL {
+            return rows_cover(c, specialize(c, rows, P_LIT, 1, 0), width - 1) && rows_cover(c, specialize(c, rows, P_LIT, 0, 0), width - 1);
+        }
+    }
+    // Integer and string literals never cover their type by themselves.
+    return rows_cover(c, specialize(c, rows, -1, 0, 0), width - 1);
+}
+
+// The one-column matrix of a match on `t`: its unguarded arm patterns, without
+// the patterns of another struct, which never match.
+fn match_rows(c: i64, t: i64, arms: i64) -> i64 {
+    let rows = vnew();
+    let mut i: i64 = 0;
+    while i < list_len(c, arms) {
+        let pat = list_at(c, arms, i);
+        let other = t >= 0 && nk(c, t) == T_CUSTOM && struct_def(c, na(c, t)) >= 0 && nk(c, pat) == P_STRUCT && !is_untested_struct(c, pat) && pattern_canon(c, na(c, pat)) != na(c, t);
+        if list_at(c, arms, i + 1) < 0 && !other {
+            let row = vnew();
+            vpush(row, pat);
+            vpush(rows, row);
+        }
+        i = i + 3;
+    }
+    return rows;
+}
+
+// `'a', 'b'` for the names in `names`.
+fn quoted_names(c: i64, names: i64) -> i64 {
+    let mut out = "";
+    let mut i: i64 = 0;
+    while i < vlen(names) {
+        if i > 0 {
+            out = text_cat(out, ", ");
+        }
+        out = text_cat(out, quoted(c, vget(names, i)));
+        i = i + 1;
+    }
+    return out;
+}
+
+// Every value of the subject must reach a body through unguarded arms. Only a
+// match that provably misses a value is rejected: an enum or union must cover
+// every declared variant (payloads included), a bool both true and false, any
+// other known type needs a wildcard unless its patterns cover it, and a
+// subject of unknown type is accepted.
+fn check_match_covers(c: i64, n: i64, tt: i64, arms: i64) -> i64 {
+    let t = bare_type(c, tt);
+    if t < 0 {
+        return 0;
+    }
+    let rows = match_rows(c, t, arms);
+    let mut missing = vnew();
+    let mut variants: i64 = -1;
+    if nk(c, t) == T_CUSTOM {
+        let kind = ni(c, na(c, t), NI_TYPEKIND);
+        if kind == 1 || kind == 2 {
+            variants = declared_variants(c, na(c, t));
+        }
+    }
+    if variants >= 0 {
+        let mut i: i64 = 0;
+        while i < vlen(variants) {
+            if !variant_covered(c, rows, 1, vget(variants, i)) {
+                vpush(missing, vget(variants, i));
+            }
+            i = i + 1;
+        }
+    } else if rows_cover(c, rows, 1) {
+        return 0;
+    } else if is_prim(c, t, PRIM_BOOL) {
+        if !rows_cover(c, specialize(c, rows, P_LIT, 1, 0), 0) {
+            vpush(missing, intern(c, "true"));
+        }
+        if !rows_cover(c, specialize(c, rows, P_LIT, 0, 0), 0) {
+            vpush(missing, intern(c, "false"));
+        }
+    } else if type_is_known(c, t) {
+        return cfail(c, n, "Match is not exhaustive: add a '_' arm to cover the remaining values.");
+    }
+    if vlen(missing) > 0 {
+        return cfail(c, n, text_cat3("Match is not exhaustive: missing ", quoted_names(c, missing), "."));
+    }
+    return 0;
+}
+
+// How many times the [name, value]* list of a struct literal names `field`.
+fn sinit_field_count(c: i64, fields: i64, field: i64) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: i64 = 0;
+    while i < list_len(c, fields) {
+        if list_at(c, fields, i) == field {
+            n = n + 1;
+        }
+        i = i + 2;
+    }
+    return n;
+}
+
+// A struct literal must name every declared field once: ngen zeroes what the
+// literal omits, which is a null pointer for a linear field, and a repeated
+// field silently drops the values written before it.
+fn check_sinit_fields(c: i64, n: i64, decl: i64, fields: i64) -> i64 {
+    if decl < 0 {
+        return 0;
+    }
+    let mut i: i64 = 0;
+    while i < list_len(c, fields) {
+        let field = list_at(c, fields, i);
+        if sinit_field_count(c, fields, field) > 1 {
+            return cfail(c, n, text_cat3("Struct ", quoted(c, na(c, n)), text_cat3(" literal has a duplicate field ", quoted(c, field), ".")));
+        }
+        i = i + 2;
+    }
+    let declared = nb(c, decl);
+    let mut d: i64 = 0;
+    while d < list_len(c, declared) {
+        let field = list_at(c, declared, d);
+        if sinit_field_count(c, fields, field) == 0 {
+            return cfail(c, n, text_cat3("Struct ", quoted(c, na(c, n)), text_cat3(" literal is missing field ", quoted(c, field), ".")));
+        }
+        d = d + 2;
+    }
+    return 0;
 }
 
 // Check arm `i` entered with `entry` spent (slots an earlier guard spent on
@@ -2431,6 +2781,7 @@ fn check_match(c: i64, n: i64) -> i64 {
         m = m + 1;
     }
     update_borrow_states(c);
+    check_match_covers(c, n, tt, arms);
     return 0;
 }
 
@@ -2496,6 +2847,9 @@ fn check_place(c: i64, place: i64) -> i64 {
         check_borrow(c, place);
         let name = na(c, place);
         let slot = lookup(c, name);
+        if vf(c, slot, V_LENS) == 2 {
+            return cfail(c, place, text_cat3("Cannot mutate through lens ", quoted(c, name), ". Its target is immutable; declare the target with 'let mut'."));
+        }
         if vf(c, slot, V_MUT) == 0 && vf(c, slot, V_LENS) == 0 {
             return cfail(c, place, text_cat3("Cannot mutate immutable variable ", quoted(c, name), text_cat3(". Use 'let mut ", name_text(c, name), "' to declare a mutable variable.")));
         }
@@ -2517,6 +2871,9 @@ fn check_assign(c: i64, n: i64) -> i64 {
         }
         if vf(c, slot, V_MUT) == 0 {
             return cfail(c, n, text_cat3("Cannot mutate immutable variable ", quoted(c, name), text_cat3(". Use 'let mut ", name_text(c, name), "' to declare a mutable variable.")));
+        }
+        if lens_locked_slot(c, slot) {
+            return cfail(c, n, text_cat3("Resource ", quoted(c, name), " is frozen (either locked in a lens or borrowed)."));
         }
         sset(c, slot, V_STATE, ST_ACTIVE);
         let ty = infer_type(c, value);
@@ -2625,6 +2982,7 @@ fn check_expr(c: i64, n: i64) -> i64 {
             check_expr(c, list_at(c, fields, i));
             i = i + 2;
         }
+        check_sinit_fields(c, n, decl, fields);
         return 0;
     }
     if k == K_CALL {

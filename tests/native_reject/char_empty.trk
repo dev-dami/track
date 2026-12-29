@@ -1,0 +1,6 @@
+// An empty char literal has no byte value.
+
+fn main() -> i64 {
+    print('');
+    return 0;
+}

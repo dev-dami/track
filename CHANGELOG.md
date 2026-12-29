@@ -51,6 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to compile and segfault on both backends (F3).
 
 ### Changed
+- `&` now binds tighter than `|`; before they shared one level, so
+  `a | b & c` was `(a | b) & c`. The new `^` sits between them.
 - Native accumulator loops (`return x + f(args)`) carry argument
   temporaries the plan frees after the call: each is parked in a slot,
   freed by the back edge that replaces it and at every loop exit, and a
