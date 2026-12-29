@@ -1589,7 +1589,7 @@ fn ng_scan_node(c: i64, n: i64, out: i64) -> bool {
         return true;
     }
     let k = nk(c, n);
-    if k == K_INT || k == K_BOOL || k == K_STR || k == K_VAR {
+    if k == K_INT || k == K_BOOL || k == K_STR || k == K_VAR || k == K_BREAK || k == K_CONTINUE {
         return true;
     }
     if k == K_BIN {
@@ -4571,7 +4571,8 @@ fn ng_writes(c: i64, n: i64) -> bool {
     if k == K_UN { return ng_writes(c, nb(c, n)); }
     if k == K_ADDR || k == K_TINDEX || k == K_FIELD || k == K_RETURN { return ng_writes(c, na(c, n)); }
     if k == K_MACROCALL { return ng_writes_list(c, nb(c, n), 0, 1) || (nc(c, n) >= 0 && ng_writes_list(c, nc(c, n), 0, 1)); }
-    if k == K_TUPLE || k == K_ARRAY { return ng_writes_list(c, na(c, n), 0, 1); }
+    if k == K_TUPLE || k == K_ARRAY || k == K_ARRAY_REP { return ng_writes_list(c, na(c, n), 0, 1); }
+    if k == K_BREAK || k == K_CONTINUE { return false; }
     if k == K_SINIT { return ng_writes_list(c, nb(c, n), 1, 2); }
     if k == K_INDEX || k == K_RANGE { return ng_writes(c, na(c, n)) || ng_writes(c, nb(c, n)); }
     if k == K_SLICE { return ng_writes(c, na(c, n)) || ng_writes(c, nb(c, n)) || ng_writes(c, nc(c, n)); }

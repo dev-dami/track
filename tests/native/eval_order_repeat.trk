@@ -1,0 +1,7 @@
+fn sub(a: i64, b: i64) -> i64 { return a - b; }
+fn main() -> void {
+    let mut x: i64 = 1;
+    print(x + [if true { x = 10; 2 } else { 0 }; 3][0]);
+    x = 1;
+    print(sub(x, [if true { x = 10; 2 } else { 0 }; 3][0]));
+}

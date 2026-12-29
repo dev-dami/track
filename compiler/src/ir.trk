@@ -203,8 +203,11 @@ fn ir_may_assign(c: i64, n: i64) -> bool {
         return false;
     }
     let k = nk(c, n);
-    if k == K_INT || k == K_BOOL || k == K_STR || k == K_VAR {
+    if k == K_INT || k == K_BOOL || k == K_STR || k == K_VAR || k == K_BREAK || k == K_CONTINUE {
         return false;
+    }
+    if k == K_ARRAY_REP {
+        return ir_may_assign(c, list_at(c, na(c, n), 0));
     }
     if k == K_BIN {
         return ir_may_assign(c, nb(c, n)) || ir_may_assign(c, nc(c, n));
