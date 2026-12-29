@@ -1,0 +1,17 @@
+// One read past the end of an array: the bounds check the backend must keep
+// on an index it cannot prove, after the accesses it can.
+fn main() -> void {
+    let xs = [10, 20, 30, 40];
+    let mut s: i64 = 0;
+    for i in 0..array_len(&xs) {
+        s = s + xs[i];
+    }
+    print(s);
+    print(xs[array_len(&xs) - 1]);
+    let mut n: i64 = 0;
+    while n <= array_len(&xs) {
+        s = s + xs[n];
+        n = n + 1;
+    }
+    print(s);
+}
