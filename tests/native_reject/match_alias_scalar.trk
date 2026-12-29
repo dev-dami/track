@@ -1,0 +1,8 @@
+struct P { x: i64 }
+type A = P;
+fn main() -> void {
+    match 42 {
+        A { x: 1 } => print(1),
+        _ => print(0)
+    }
+}

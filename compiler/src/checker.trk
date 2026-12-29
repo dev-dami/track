@@ -161,7 +161,78 @@ fn struct_name_of(c: i64, t: i64) -> i64 {
     if u < 0 || nk(c, u) != T_CUSTOM || struct_def(c, na(c, u)) < 0 {
         return -1;
     }
-    return na(c, u);
+    return type_canon(c, na(c, u));
+}
+
+// `t` with references and type aliases removed.
+fn ty_unwrap(c: i64, t: i64) -> i64 {
+    let mut u = t;
+    let mut depth: i64 = 0;
+    while u >= 0 && depth < 32 {
+        if nk(c, u) == T_REF {
+            u = na(c, u);
+        } else if nk(c, u) == T_CUSTOM && ni(c, na(c, u), NI_TYPEKIND) == 4 {
+            u = ni(c, na(c, u), NI_TYPENODE);
+        } else {
+            return u;
+        }
+        depth = depth + 1;
+    }
+    return u;
+}
+
+// The declared type a struct or variant pattern names, or -1 when `p` is
+// neither or names nothing declared.
+fn pattern_type_name(c: i64, p: i64) -> i64 {
+    let k = nk(c, p);
+    if k != P_STRUCT && k != P_VARIANT {
+        return -1;
+    }
+    let name = type_canon(c, na(c, p));
+    let kind = ni(c, name, NI_TYPEKIND);
+    if kind < 1 || kind > 3 {
+        return -1;
+    }
+    return name;
+}
+
+// Reject a struct or variant pattern that cannot match a value of type `ty`.
+// Only what is certain: another declared type, a tuple, array or bool. The
+// integer types are not: handles (`vec_get`, `Result::Ok`) carry them.
+fn check_pattern_type(c: i64, p: i64, ty: i64) -> i64 {
+    let want = pattern_type_name(c, p);
+    let t = ty_unwrap(c, ty);
+    if want < 0 || t < 0 {
+        return 0;
+    }
+    let k = nk(c, t);
+    let mut wrong = k == T_TUPLE || k == T_ARRAY || k == T_SLICE || is_prim(c, t, PRIM_BOOL);
+    if k == T_CUSTOM && generic_binding(c, na(c, t)) < 0 {
+        let kind = ni(c, na(c, t), NI_TYPEKIND);
+        wrong = kind >= 1 && kind <= 3 && na(c, t) != want;
+    }
+    if wrong {
+        return pattern_mismatch(c, p);
+    }
+    return 0;
+}
+
+// A literal subject is an integer, bool or string: only a plain enum
+// pattern can match one.
+fn check_literal_subject(c: i64, p: i64, value: i64) -> i64 {
+    let want = pattern_type_name(c, p);
+    let k = nk(c, value);
+    if want < 0 || (k != K_INT && k != K_BOOL && k != K_STR) {
+        return 0;
+    }
+    if k == K_INT && ni(c, want, NI_TYPEKIND) != 3 && !is_payload_union(c, want) {
+        return 0;
+    }
+    return pattern_mismatch(c, p);
+}
+
+fn pattern_mismatch(c: i64, p: i64) -> i64 {
+    return cfail(c, p, text_cat3("Pattern of ", quoted(c, na(c, p)), " cannot match a value of another type."));
 }
 
 // ----------------------------------------------------- function table
@@ -1381,6 +1452,7 @@ fn bind_pattern(c: i64, p: i64, ty: i64, mutable: i64) -> i64 {
         return 0;
     }
     if k == P_VARIANT {
+        check_pattern_type(c, p, ty);
         let bindings = nc(c, p);
         let bt = variant_binding_type(c, na(c, p), nb(c, p));
         let mut i: i64 = 0;
@@ -1391,6 +1463,7 @@ fn bind_pattern(c: i64, p: i64, ty: i64, mutable: i64) -> i64 {
         return 0;
     }
     if k == P_STRUCT {
+        check_pattern_type(c, p, ty);
         let fields = nb(c, p);
         let mut i: i64 = 1;
         while i < list_len(c, fields) {
@@ -1982,6 +2055,7 @@ fn check_match(c: i64, n: i64) -> i64 {
     let mut i: i64 = 0;
     while i < list_len(c, arms) {
         let pat = list_at(c, arms, i);
+        check_literal_subject(c, pat, target);
         let entry = vnew();
         let mut g: i64 = 0;
         while g < vlen(guards) {

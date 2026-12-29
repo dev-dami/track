@@ -6639,7 +6639,7 @@ fn ng_bind_pattern(c: i64, p: i64, k: i64) -> i64 {
         return 0;
     }
     if pk == P_STRUCT {
-        let decl = struct_def(c, ng_pattern_struct(c, na(c, p)));
+        let decl = struct_def(c, na(c, p));
         if decl < 0 {
             return 0;
         }
@@ -6689,21 +6689,6 @@ fn ng_refutable(c: i64, p: i64) -> bool {
         }
     }
     return false;
-}
-
-// The struct name a struct pattern means: `name`, through type aliases.
-fn ng_pattern_struct(c: i64, name: i64) -> i64 {
-    let mut s = name;
-    let mut depth: i64 = 0;
-    while depth < 16 && ni(c, s, NI_TYPEKIND) == 4 {
-        let t = ni(c, s, NI_TYPENODE);
-        if nk(c, t) != T_CUSTOM {
-            return s;
-        }
-        s = na(c, t);
-        depth = depth + 1;
-    }
-    return s;
 }
 
 // rax == imm, else jump to a failure (rel32 position pushed on `fails`).
@@ -6779,18 +6764,13 @@ fn ng_pattern_test(c: i64, p: i64, k: i64, fails: i64) -> i64 {
         return 0;
     }
     if pk == P_STRUCT {
-        let name = ng_pattern_struct(c, na(c, p));
-        let decl = struct_def(c, name);
+        let decl = struct_def(c, na(c, p));
         if decl < 0 {
             return 0;
         }
-        // Through an alias the static type settles the struct, and `Alias { .. }`
-        // literals do not carry its tag: test the fields only.
-        if name == na(c, p) {
-            ng_load(c, k);
-            x_load_at(b, 0);
-            ng_expect_imm(c, struct_tag(c, name), fails);
-        }
+        ng_load(c, k);
+        x_load_at(b, 0);
+        ng_expect_imm(c, struct_tag(c, na(c, p)), fails);
         let fields = nb(c, p);
         let mut i: i64 = 0;
         while i < list_len(c, fields) {

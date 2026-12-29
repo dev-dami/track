@@ -365,15 +365,31 @@ fn last_segment(c: i64, name: i64) -> i64 {
 
 // Runtime tag in word 0 of a struct value (same hash as the Rust compiler).
 fn struct_tag(c: i64, name: i64) -> i64 {
-    return text_hash(name_text(c, name));
+    return text_hash(name_text(c, type_canon(c, name)));
 }
 
 // The K_STRUCT node declaring `name`, or -1.
 fn struct_def(c: i64, name: i64) -> i64 {
-    if ni(c, name, NI_TYPEKIND) != 3 {
+    let s = type_canon(c, name);
+    if ni(c, s, NI_TYPEKIND) != 3 {
         return -1;
     }
-    return ni(c, name, NI_TYPENODE);
+    return ni(c, s, NI_TYPENODE);
+}
+
+// The type name `name` stands for, through `type A = B;` aliases.
+fn type_canon(c: i64, name: i64) -> i64 {
+    let mut s = name;
+    let mut depth: i64 = 0;
+    while depth < 16 && ni(c, s, NI_TYPEKIND) == 4 {
+        let t = ni(c, s, NI_TYPENODE);
+        if nk(c, t) != T_CUSTOM {
+            return s;
+        }
+        s = na(c, t);
+        depth = depth + 1;
+    }
+    return s;
 }
 
 // Index of `field` among the fields of struct node `s`, or -1.
