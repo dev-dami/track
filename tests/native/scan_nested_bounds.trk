@@ -1,0 +1,13 @@
+// An array literal reassigned inside a call argument is reassigned: its
+// length is no longer known, so the last index, past the new end, aborts.
+fn id(x: i64) -> i64 {
+    return x;
+}
+
+fn main() -> void {
+    let mut zs = [1, 2, 3, 4, 5, 6, 7, 8];
+    print(zs[5 & 7]);
+    print(id(if true { zs = [9, 9]; 1 } else { 0 }));
+    print(zs[1]);
+    print(zs[5 & 7]);
+}
