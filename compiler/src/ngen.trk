@@ -1005,7 +1005,9 @@ fn ng_scan_assigns(c: i64, l: i64, out: i64) -> bool {
 }
 
 // Statement or expression `n`: any expression can hold a block (`if`), so
-// every child is walked, and a kind not listed gives up.
+// every child is walked, and a kind not listed gives up. `out` gets each
+// assigned name, and each name bound (`let`, `for`, lens, `const`) as
+// -1 - name, which only `ng_loop_writes` reads.
 fn ng_scan_node(c: i64, n: i64, out: i64) -> bool {
     if n < 0 {
         return true;
@@ -1038,9 +1040,11 @@ fn ng_scan_node(c: i64, n: i64, out: i64) -> bool {
         return ng_scan_node(c, na(c, n), out) && ng_scan_assigns(c, nb(c, n), out);
     }
     if k == K_FOR {
+        vpush(out, -1 - na(c, n));
         return ng_scan_node(c, nb(c, n), out) && ng_scan_assigns(c, nc(c, n), out);
     }
     if k == K_LET {
+        vpush(out, -1 - na(c, n));
         return ng_scan_node(c, nd(c, n), out);
     }
     if k == K_RETURN || k == K_ADDR || k == K_FIELD || k == K_TINDEX {
@@ -1067,12 +1071,14 @@ fn ng_scan_node(c: i64, n: i64, out: i64) -> bool {
         return true;
     }
     if k == K_LENS {
-        return ng_scan_assigns(c, nc(c, n), out); // the lens name is immutable
+        vpush(out, -1 - nb(c, n)); // the lens name is immutable
+        return ng_scan_assigns(c, nc(c, n), out);
     }
     if k == K_MACROCALL {
         return ng_scan_assigns(c, nb(c, n), out) && (nc(c, n) < 0 || ng_scan_assigns(c, nc(c, n), out));
     }
     if k == K_CONST {
+        vpush(out, -1 - na(c, n));
         return ng_scan_node(c, nb(c, n), out);
     }
     // declarations (`main`'s prelude holds the top-level ones) assign nothing
@@ -3358,6 +3364,23 @@ fn ng_len_hints(c: i64, body: i64, at: i64) -> i64 {
     return ng_set(c, NG_LENHINT, hint);
 }
 
+// The loop (`scanned`: ng_scan_node of its condition and body) assigns or
+// rebinds a name that here means slot `ks`, so `ks` is not hoisted.
+fn ng_loop_writes(c: i64, scanned: i64, ks: i64) -> bool {
+    let mut i: i64 = 0;
+    while i < vlen(scanned) {
+        let mut name = vget(scanned, i);
+        if name < 0 {
+            name = -1 - name;
+        }
+        if ni(c, name, NI_CVAR) == ks {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
 fn ng_hoist_strlen(c: i64, n: i64) -> i64 {
     let hint = ng(c, NG_LENHINT);
     ng_set(c, NG_LENHINT, 0);
@@ -3375,8 +3398,6 @@ fn ng_hoist_strlen(c: i64, n: i64) -> i64 {
     if !ng_scan_node(c, na(c, n), assigned) || !ng_scan_assigns(c, body, assigned) {
         return 0;
     }
-    let declared = vnew();
-    ng_let_names(c, body, declared);
     let b = ncode(c);
     let v = ng(c, NG_STRLEN);
     let mut pushed: i64 = 0;
@@ -3391,19 +3412,8 @@ fn ng_hoist_strlen(c: i64, n: i64) -> i64 {
             }
             j = j + 2;
         }
-        let mut q: i64 = 0;
-        while q < vlen(assigned) {
-            if ni(c, vget(assigned, q), NI_CVAR) == ks {
-                ok = false;
-            }
-            q = q + 1;
-        }
-        let mut d: i64 = 0;
-        while d < vlen(declared) {
-            if ni(c, vget(declared, d), NI_CVAR) == ks {
-                ok = false; // a name the loop rebinds: not this binding
-            }
-            d = d + 1;
+        if ng_loop_writes(c, assigned, ks) {
+            ok = false;
         }
         if ok {
             let mut len: i64 = -1;
@@ -3516,8 +3526,6 @@ fn ng_hoist_coll(c: i64, n: i64) -> i64 {
     if !ng_scan_node(c, na(c, n), assigned) || !ng_scan_assigns(c, body, assigned) {
         return 0;
     }
-    let declared = vnew();
-    ng_let_names(c, body, declared);
     let b = ncode(c);
     let v = ng(c, NG_CHOIST);
     let mut pushed: i64 = 0;
@@ -3532,19 +3540,8 @@ fn ng_hoist_coll(c: i64, n: i64) -> i64 {
             }
             j = j + 3;
         }
-        let mut q: i64 = 0;
-        while q < vlen(assigned) {
-            if ni(c, vget(assigned, q), NI_CVAR) == ks {
-                ok = false;
-            }
-            q = q + 1;
-        }
-        let mut d: i64 = 0;
-        while d < vlen(declared) {
-            if ni(c, vget(declared, d), NI_CVAR) == ks {
-                ok = false;
-            }
-            d = d + 1;
+        if ng_loop_writes(c, assigned, ks) {
+            ok = false;
         }
         if ok {
             ng_load_to(c, ks, 0);
@@ -3660,25 +3657,6 @@ fn ng_coll_fast(c: i64, h: i64, ix: i64, val: i64) -> bool {
     let z = vnew();
     vpush(z, out);
     return ng_cold_back(c, z, 0, -1, x_here(b)) >= 0;
-}
-
-// Names declared by `let` anywhere in statement list `l`.
-fn ng_let_names(c: i64, l: i64, out: i64) -> i64 {
-    let mut i: i64 = 0;
-    while i < list_len(c, l) {
-        let n = list_at(c, l, i);
-        let k = nk(c, n);
-        if k == K_LET {
-            vpush(out, na(c, n));
-        } else if k == K_IF {
-            ng_let_names(c, nb(c, n), out);
-            ng_let_names(c, nc(c, n), out);
-        } else if k == K_WHILE {
-            ng_let_names(c, nb(c, n), out);
-        }
-        i = i + 1;
-    }
-    return 0;
 }
 
 // rax = strlen(rax) (0 for null), SSE2 over aligned 16-byte windows;
