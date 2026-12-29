@@ -1,0 +1,27 @@
+# Generic structs must agree on field types even when values are nested.
+t_composite_members() {
+    local init
+    for init in 'Box<[Str; 1]> { val: [7] }' 'Box<(i64, Str)> { val: (1, 7) }' 'Box<(i64, i64)> { val: (1, 2, 3) }'; do
+        write "$T/box.trk" "struct Box<T> { val: T }
+fn main() { let b = $init; }"
+        trackc check "$T/box.trk"
+        rc_is 1 "$init"
+        has "$ERR" "Field 'val' of struct" "$init"
+    done
+
+    write "$T/arg.trk" 'struct Box<T> { val: T }
+fn use_box(b: Box<[Str; 1]>) { print_str(&b.val[0]); }
+fn main() { let b = Box<[i64; 1]> { val: [7] }; use_box(b); }'
+    trackc check "$T/arg.trk"
+    rc_is 1 "array argument"
+    has "$ERR" "Argument 1 of 'use_box' expects struct" "array argument"
+
+    write "$T/width.trk" 'struct Box<T> { val: T }
+fn main() {
+    let b = Box<([i32; 1], i32)> { val: ([7], 8) };
+    print(b.val.0[0] + b.val.1);
+}'
+    trackc_in "$T" run width.trk
+    rc_ok "integer widths"
+    stdout_is '15\n' "integer widths"
+}

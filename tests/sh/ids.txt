@@ -20,6 +20,7 @@ cli/cli_ir_lens_in_a_branch_is_the_branch_value
 cli/cli_ir_repeat_literal_statement_is_lowered
 cli/cli_ir_prints_xor
 cli/cli_all_defined_accepts_a_negative_variant_call
+generics/composite_members
 lang/checker_verdicts
 lang/parser_sources_parse
 lang/bitwise_vs_logical_or_precedence
