@@ -25,7 +25,6 @@ fn vset(v: i64, i: i64, x: i64) -> i64 { return track_i64_collection_set(v, i, x
 fn sb_new() -> i64 { return track_sb_new(); }
 fn sb_add(b: i64, s: i64) -> i64 { return track_sb_push(b, s); }
 fn sb_byte(b: i64, x: i64) -> i64 { return track_sb_push_byte(b, x); }
-fn sb_int(b: i64, n: i64) -> i64 { return track_sb_push_int(b, n); }
 fn sb_text(b: i64) -> i64 { return track_sb_str(b); }
 
 fn text_eq(a: i64, b: i64) -> bool { return str_eq(a, b); }
