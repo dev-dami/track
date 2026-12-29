@@ -421,6 +421,20 @@ late_main='import \"dep\";\nfn g(s: &Str) { exit(s); }\nfn main() -> i64 { let s
 unframe < "$scratch/rt_late.raw" | grep publishDiagnostics > "$scratch/rt_late.out" || true
 check rt_late_name 'grep -q "\"diagnostics\":\[\]" "$scratch/rt_late.out"'
 
+# A runtime name used only by qualified calls in generics nothing
+# instantiates: the full check and the incremental one see the same summary.
+gtail="$scratch/generic_tail"
+mkdir "$gtail"
+printf 'fn u<T>(x: T) { foo::exit(1); }\nfn d() -> i64 { return 0; }\n' > "$gtail/dep.trk"
+gtail_main='import \"dep\";\nfn h<T>(s: &Str, x: T) { bar::exit(s); }\nfn g<T>(x: T) { let s = str_concat(\"a\", \"b\"); h(&s, x); }\nfn main() -> i64 { return d(); }\n'
+printf '%b' "$(printf %s "$gtail_main" | sed 's/\\"/"/g')" > "$gtail/main.trk"
+(cd "$gtail" && "$trackc" check main.trk) > "$scratch/generic_tail.cli" 2>&1 || true
+{ hello; doc didOpen "file://$gtail/main.trk" "$gtail_main"; bye; } |
+    timeout 60 "$trackc" lsp > "$scratch/generic_tail.raw" || true
+unframe < "$scratch/generic_tail.raw" | grep publishDiagnostics > "$scratch/generic_tail.out" || true
+check generic_tail '! grep -q "warning\[\|error\[" "$scratch/generic_tail.cli" &&
+    grep -q "\"diagnostics\":\[\]" "$scratch/generic_tail.out"'
+
 if [ "$update" = 0 ]; then
     echo "lsp sessions: $pass passed, $fail failed"
     [ "$fail" = 0 ]
