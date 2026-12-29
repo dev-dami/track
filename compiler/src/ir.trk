@@ -42,7 +42,7 @@ const IS_RETS = 9;   // the function returns a value
 const IS_NPARAM = 10;
 const IS_LOOPS = 11; // stack of (exit block, next block, IS_AUTO mark)
 const IS_JOWN = 12;  // (site, vreg) of locals some jump frees
-const IS_SCRIPT = 13; // `main` running top-level statements
+const IS_SCRIPT = 13; // `main` binding top-level variables
 const IS_SLOTS = 14;
 
 fn ir_new_reg(s: i64) -> i64 {
@@ -1014,8 +1014,15 @@ fn ir_function(c: i64, s: i64, f: i64, prelude: i64) -> i64 {
     vtrunc(vget(s, IS_TEMPS), 0);
     vset(s, IS_NREG, 0);
     vset(s, IS_SCRIPT, 0);
-    if prelude >= 0 && vlen(prelude) > 0 {
-        vset(s, IS_SCRIPT, 1);
+    if prelude >= 0 {
+        let mut q: i64 = 0;
+        while q < vlen(prelude) {
+            let k = nk(c, vget(prelude, q));
+            if k == K_LET || k == K_LETD {
+                vset(s, IS_SCRIPT, 1);
+            }
+            q = q + 1;
+        }
     }
     let is_main = text_eq(name_text(c, na(c, f)), "main");
     let ret = nd(c, f);

@@ -107,7 +107,7 @@ const NG_ARGREGS = 79; // 1 in the final pass when no slot uses an argument regi
 const NG_ARGOP = 80;   // stack of (kind, value) pairs for nested direct calls
 const NG_LOOPS = 81;     // stack of (breaks, continues, NG_AUTO mark): the loops being generated
 const NG_JOWN = 82;      // (site, slot) of locals some jump frees (`life_jump_frees`)
-const NG_TOPNAMES = 83; // names of the top-level `let`s
+const NG_TOPNAMES = 83; // names of the top-level `let`s (-1: a destructuring one)
 const NG_TOPSLOTS = 84; // (name, slot) of those the current `main` has bound
 const NG_SLOTS = 85;
 const NG_SR_TARGET = 1000000; // a ret-slot target `-NG_SR_TARGET - slot` is a scalarized struct
@@ -4571,8 +4571,7 @@ fn ng_clobbers(c: i64, x: i64, y: i64) -> bool {
 // top-level statements run (`main`'s prelude), an inlined callee may also
 // assign a top-level variable, so anything but arithmetic on operands counts.
 fn ng_may_write(c: i64, n: i64) -> bool {
-    let prelude = ng(c, NG_PRELUDE);
-    if prelude >= 0 && vlen(prelude) > 0 {
+    if ng(c, NG_PRELUDE) >= 0 && vlen(ng(c, NG_TOPNAMES)) > 0 {
         return !ng_arith(c, n, 8);
     }
     return ng_writes(c, n);
@@ -8065,6 +8064,8 @@ fn generate_native_for(c: i64, target: i64) -> i64 {
     while t < vlen(prelude) {
         if nk(c, vget(prelude, t)) == K_LET {
             vpush(ng(c, NG_TOPNAMES), na(c, vget(prelude, t)));
+        } else if nk(c, vget(prelude, t)) == K_LETD {
+            vpush(ng(c, NG_TOPNAMES), -1);
         }
         t = t + 1;
     }
