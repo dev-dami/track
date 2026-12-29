@@ -40,12 +40,12 @@ fn lj_node(kind: i64, x: i64) -> i64 {
     return v;
 }
 
-// Parser state: [bytes, pos, ok].
+// Parser state: [text, pos, ok, length]. The text is read in place: a byte
+// vector of a whole document costs more than parsing it.
 fn lj_peek(st: i64) -> i64 {
-    let bytes = vget(st, 0);
     let pos = vget(st, 1);
-    if pos < vlen(bytes) {
-        return vget(bytes, pos);
+    if pos < vget(st, 3) {
+        return load8(vget(st, 0) + pos);
     }
     return -1;
 }
@@ -108,6 +108,8 @@ fn lj_utf8(sb: i64, cp: i64) -> i64 {
 fn lj_string(st: i64) -> i64 {
     lj_skip(st, 1);
     let sb = sb_new();
+    let text: i64 = vget(st, 0);
+    let len = vget(st, 3);
     let mut b = lj_peek(st);
     while b != 34 {
         if b < 0 {
@@ -132,7 +134,22 @@ fn lj_string(st: i64) -> i64 {
             } else if e == 34 || e == 92 || e == 47 { sb_byte(sb, e); }
             else { return lj_bad(st); }
         } else {
+            // a run of plain bytes
+            let mut pos = vget(st, 1);
             sb_byte(sb, b);
+            while pos < len {
+                let x = load8(text + pos);
+                if x == 34 || x == 92 {
+                    vset(st, 1, pos);
+                    pos = len;
+                } else {
+                    sb_byte(sb, x);
+                    pos = pos + 1;
+                    if pos == len {
+                        vset(st, 1, pos);
+                    }
+                }
+            }
         }
         b = lj_peek(st);
     }
@@ -184,16 +201,16 @@ fn lj_value(st: i64) -> i64 {
     if vget(st, 1) == start {
         return lj_bad(st);
     }
-    return lj_node(LJ_RAW, str_substr(vget(st, 3), start, vget(st, 1) - start));
+    return lj_node(LJ_RAW, str_substr(vget(st, 0), start, vget(st, 1) - start));
 }
 
 // The value `text` holds, or 0 when it is not valid JSON.
 fn lj_parse(text: i64) -> i64 {
     let st = vnew_cap(4);
-    vpush(st, text_bytes(text));
+    vpush(st, text);
     vpush(st, 0);
     vpush(st, 1);
-    vpush(st, text);
+    vpush(st, text_len(text));
     let v = lj_value(st);
     if vget(st, 2) != 1 || lj_ws(st) != -1 {
         return 0;
