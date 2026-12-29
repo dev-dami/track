@@ -291,6 +291,22 @@ if [ "$update" = 0 ] && command -v python3 >/dev/null; then
     done
 fi
 
+# A write in the buffer can give a local an imported handle: the check that
+# reuses the imports' results must see it, as `trackc check` does.
+reused="$scratch/reused"
+mkdir "$reused"
+printf 'struct P { x: i64 }\nfn mk() -> P { return P { x: 7 }; }\nfn dep_init() -> i64 { let mut a = 0; a = 1; return a; }\n' > "$reused/dep.trk"
+reused_doc='import \"dep\";\nfn main() -> i64 {\n    let mut v = 0;\n    v = mk();\n    return match v { P { x } => x, _ => 0 };\n}\n'
+{
+    hello
+    doc didOpen "file://$reused/main.trk" "$reused_doc"
+    await "$scratch/reused.raw" 1
+    doc didChange "file://$reused/main.trk" "$reused_doc"
+    bye
+} | timeout 60 "$trackc" lsp > "$scratch/reused.raw" || true
+unframe < "$scratch/reused.raw" | grep publishDiagnostics > "$scratch/reused.out" || true
+check reused_import '[ "$(grep -c "\"diagnostics\":\[\]" "$scratch/reused.out")" = 2 ]'
+
 if [ "$update" = 0 ]; then
     echo "lsp sessions: $pass passed, $fail failed"
     [ "$fail" = 0 ]
