@@ -1,0 +1,12 @@
+// A read at index -1: the unsigned compare of the array check must still
+// reject it.
+fn main() -> void {
+    let xs = [10, 20, 30, 40];
+    print(xs[0]);
+    let mut n: i64 = 1;
+    while n > -3 {
+        print(xs[n]);
+        n = n - 1;
+    }
+    print(xs[n]);
+}

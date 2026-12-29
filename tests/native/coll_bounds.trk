@@ -1,0 +1,145 @@
+// Collection get/set at the edges of their range, and the loops whose
+// index bounds the native backend reasons about. Every access here is one
+// the backend may turn into a bare load or store: an out-of-range get must
+// still give 0 and an out-of-range set must still store nothing.
+fn edges() -> void {
+    let v: i64 = track_i64_collection_new(4);
+    let mut i: i64 = 0;
+    while i < 4 {
+        track_i64_collection_push(v, i * 10);
+        i = i + 1;
+    }
+    // len - 1 in range, len and -1 out of it
+    print(track_i64_collection_get(v, 3));
+    print(track_i64_collection_get(v, 4));
+    print(track_i64_collection_get(v, -1));
+    print(track_i64_collection_set(v, 3, 99));
+    print(track_i64_collection_set(v, 4, 99));
+    print(track_i64_collection_set(v, -1, 99));
+    print(track_i64_collection_get(v, 3));
+    // a second handle for the same collection
+    let w: i64 = v;
+    print(track_i64_collection_get(w, 3));
+    track_i64_collection_set(w, 2, 7);
+    print(track_i64_collection_get(v, 2));
+    print(track_i64_collection_len(w));
+}
+
+// Step 0, a negative step, and a length that moves under the accesses.
+fn steps() -> void {
+    let v: i64 = track_i64_collection_new(8);
+    let mut i: i64 = 0;
+    while i < 8 {
+        track_i64_collection_push(v, i);
+        i = i + 1;
+    }
+    // the index does not move
+    let mut k: i64 = 0;
+    while k < 3 {
+        track_i64_collection_set(v, 2, 42);
+        k = k + 1;
+    }
+    print(track_i64_collection_get(v, 2));
+    // a negative step
+    let mut j: i64 = 7;
+    while j >= 0 {
+        track_i64_collection_set(v, j, j);
+        j = j - 2;
+    }
+    print(track_i64_collection_get(v, 7));
+    print(track_i64_collection_get(v, 1));
+    // push inside the loop: the length moves
+    let mut p: i64 = 0;
+    while p < 3 {
+        track_i64_collection_push(v, 5);
+        track_i64_collection_set(v, track_i64_collection_len(v) - 1, 6);
+        p = p + 1;
+    }
+    print(track_i64_collection_len(v));
+    print(track_i64_collection_get(v, 10));
+    // pop inside the loop: the last element leaves the range
+    let mut q: i64 = 0;
+    while q < 2 {
+        print(track_i64_collection_pop(v));
+        q = q + 1;
+    }
+    print(track_i64_collection_get(v, 8));
+}
+
+// A limit at the top of i64, whose step overflows it.
+fn wrap() -> void {
+    let v: i64 = track_i64_collection_new(2);
+    track_i64_collection_push(v, 1);
+    let mut hits: i64 = 0;
+    let mut m: i64 = 9223372036854775806;
+    let mut n: i64 = 0;
+    while m <= 9223372036854775807 && n < 4 {
+        hits = hits + track_i64_collection_set(v, m, 1);
+        m = m + 4611686018427387904;
+        n = n + 1;
+    }
+    print(hits);
+    print(m);
+    print(track_i64_collection_get(v, 0));
+}
+
+fn sum_ref(a: &[]i64) -> i64 {
+    let mut s: i64 = 0;
+    for i in 0..array_len(a) {
+        s = s + a[i];
+    }
+    return s;
+}
+
+fn arrays() -> void {
+    let zs = [7, 8, 9];
+    print(sum_ref(&zs));
+    let xs = [10, 20, 30, 40];
+    // the counter itself, over a local array literal
+    let mut s: i64 = 0;
+    for i in 0..array_len(&xs) {
+        s = s + xs[i];
+    }
+    print(s);
+    print(xs[0]);
+    print(xs[array_len(&xs) - 1]);
+    // an index derived from the counter instead of the counter itself
+    let mut t: i64 = 0;
+    for i in 0..array_len(&xs) {
+        let j: i64 = 3 - i;
+        t = t + xs[j];
+    }
+    print(t);
+    // a shadowing inner loop over a shorter array
+    let ys = [1, 2];
+    let mut u: i64 = 0;
+    for i in 0..array_len(&xs) {
+        for i in 0..array_len(&ys) {
+            u = u + ys[i];
+        }
+    }
+    print(u);
+    // a loop that stops short of the length
+    let mut w: i64 = 0;
+    let mut n: i64 = 0;
+    while n < array_len(&xs) - 1 {
+        w = w + xs[n];
+        n = n + 1;
+    }
+    print(w);
+    // a counter that starts below zero: the first read is out of range
+    let mut v: i64 = 0;
+    let mut q: i64 = 0;
+    while q < 3 {
+        v = v + xs[q];
+        q = q + 1;
+    }
+    print(v);
+}
+
+fn main() -> void {
+    edges();
+    steps();
+    wrap();
+    arrays();
+}
