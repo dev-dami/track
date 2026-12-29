@@ -344,5 +344,5 @@ t_trackc_programs_print_the_expected_output() {
         rc_ok "$s: trackc run"
         out_is "$CASES/run_outputs/$s.out" "$s: wrong output"
     done
-    eq "$n" 11 "case count"
+    eq "$n" 12 "case count"
 }

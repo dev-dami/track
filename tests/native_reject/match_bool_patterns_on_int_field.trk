@@ -1,0 +1,17 @@
+// A nested field is judged by its own declared type: x is an i64, so true and
+// false cover nothing and this match has no reachable arm.
+struct Pair { x: i64, y: i64 }
+
+fn pick(p: &Pair) -> i64 {
+    let mut out: i64 = 0;
+    match p {
+        Pair { x: true } => out = 1,
+        Pair { x: false } => out = 2,
+    }
+    return out;
+}
+
+fn main() -> void {
+    let p = Pair { x: 7, y: 0 };
+    print(pick(&p));
+}
