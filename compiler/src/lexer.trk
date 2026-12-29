@@ -1,6 +1,6 @@
 // lexer.trk — tokenizer for Track source files.
 //
-// Mirrors the former Rust bootstrap lexer (`src/lexer/mod.rs`, deleted): whitespace is
+// Token rules: whitespace is
 // [ \t\r\n], `//` comments run to the end of the line, identifiers are
 // ASCII [A-Za-z_][A-Za-z0-9_]*, integers are decimal, `0x`/`0b` with `_`
 // separators, or a one-byte char literal, and strings are unescaped at lex

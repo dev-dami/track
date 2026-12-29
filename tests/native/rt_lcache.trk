@@ -3,8 +3,7 @@
 // for again 10k times stays under a tight memory limit, a cached block
 // serves a smaller request (zeroed, as `alloc` promises), and a small
 // block grows into a cached one with its bytes kept. The output must be
-// the same with runtime/track_runtime.c, with `--rt=track` and with
-// `--native`.
+// the same with `--rt=track` and with `--native`.
 
 import "std" :: { dealloc };
 

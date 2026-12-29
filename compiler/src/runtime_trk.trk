@@ -20,11 +20,10 @@ fn rt_module_name(i: i64) -> i64 {
 fn rt_module_source_0(b: i64) -> i64 {
     sb_line(b, "// rt/mem.trk — Track runtime: process state, allocator, raw memory.");
     sb_line(b, "//");
-    sb_line(b, "// The Track runtime replaces runtime/track_runtime.c with Track code that");
-    sb_line(b, "// needs no libc: it talks to Linux through the `syscall6` builtin and");
+    sb_line(b, "// The Track runtime is written in Track and needs no libc: it talks to Linux through the `syscall6` builtin and");
     sb_line(b, "// reads and writes memory through `load64`/`store64`/`load8`/`store8`");
-    sb_line(b, "// (docs/native.md). Every exported function keeps the name and word-ABI");
-    sb_line(b, "// behaviour of its C counterpart, so generated code calls it unchanged.");
+    sb_line(b, "// (docs/native.md). Every exported function keeps its name and word-ABI");
+    sb_line(b, "// behaviour, so generated code calls it by name.");
     sb_line(b, "//");
     sb_line(b, "// Track has no global variables, so the runtime keeps its state in one");
     sb_line(b, "// page mapped at the fixed address RT_BASE when the process starts.");
@@ -886,7 +885,7 @@ fn rt_module_source_1(b: i64) -> i64 {
     sb_line(b, "}");
     sb_line(b, "");
     sb_line(b, "// Integer division by zero or INT64_MIN / -1: flush what was printed, then");
-    sb_line(b, "// SIGFPE (shell status 136), as runtime/track_runtime.c does.");
+    sb_line(b, "// SIGFPE (shell status 136), as the hardware divide fault would.");
     sb_line(b, "fn track_trap_div() -> i64 {");
     sb_line(b, "    rt_flush();");
     sb_line(b, "    let pid = sys0(SYS_GETPID);");

@@ -1,5 +1,5 @@
 # name	rc	first stderr line prefix ("-" = no error line)	source
-# trackc half of parser_tests.rs: the Rust tests compared stage0 AST
+# trackc half of the old stage0 parser tests: they compared that compiler's AST
 # shapes (no trackc equivalent). Here trackc must parse each source: no
 # lexer (E0001) or parser (E01xx) diagnostic, and the verdict after parsing
 # is pinned (some sources name undeclared variables or modules).

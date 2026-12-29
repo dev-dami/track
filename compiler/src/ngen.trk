@@ -1,7 +1,7 @@
 // ngen.trk — native x86-64 backend: lowers the checked AST straight to
 // machine code (x64.trk) and a static ELF executable (elf.trk).
 //
-// It mirrors cgen.trk construct for construct under the same word ABI.
+// Every construct lowers through the same word ABI (docs/native.md).
 // The design is deliberately simple: every expression leaves its value in
 // rax, operands wait on the machine stack, rcx is the second scratch
 // register, and every Track local or temporary is an rbp-relative frame
@@ -1217,14 +1217,14 @@ const NG_POP_CLASS = 6;
 
 // ------------------------------------------------------------ auto-free
 //
-// Card L12a, the native port of cgen's L9 auto-free: a local whose `let`
+// Card L12a, auto-free from the L9 design: a local whose `let`
 // site the placement plan marks heap-autofree owns its cell until its
 // block ends or a `return` leaves it, and `x = v` frees the old cell after
 // the new one is built. Sites marked deep run drop glue over the child
-// cells their type owns. cgen.trk (`gen_frees`, `gen_drop`) is the
-// specification: both backends free the same cells.
+// cells their type owns. (`gen_frees`, `gen_drop`) is the
+// specification: every site the plan marks is freed.
 
-const NG_DROP_DEPTH = 4; // nesting levels drop glue follows, as cgen's DROP_DEPTH
+const NG_DROP_DEPTH = 4; // nesting levels drop glue follows, as L9 set it
 
 // NG_AUTO index where the innermost function body's (or inlined body's)
 // heap-autofree locals start.
@@ -1385,8 +1385,8 @@ fn ng_dealloc_rax(c: i64) -> i64 {
     return x_patch_here(b, done);
 }
 
-// Free the Str fields deep site `site`'s cell in rax owns (cgen
-// `gen_drop_strs`); rax is kept.
+// Free the Str fields deep site `site`'s cell in rax owns
+// (`gen_drop_strs`); rax is kept.
 fn ng_drop_strs(c: i64, m: i64) -> i64 {
     if m == 0 {
         return 0;
@@ -1405,7 +1405,7 @@ fn ng_drop_strs(c: i64, m: i64) -> i64 {
     return x_pop_rax(b);
 }
 
-// Drop glue for the cell in rax of type `t` (cgen `gen_drop`): free its
+// Drop glue for the cell in rax of type `t` (`gen_drop`): free its
 // owned child cells (struct fields and tuple elements `pl_drop_kind`
 // names, null ones skipped), then the cell.
 fn ng_drop(c: i64, t: i64, depth: i64) -> i64 {
@@ -1443,7 +1443,7 @@ fn ng_drop(c: i64, t: i64, depth: i64) -> i64 {
 
 // ------------------------------------------------------------ return slots
 //
-// Card L12b, the native port of cgen's L10 caller return slots. A function
+// Card L12b, caller return slots (L10). A function
 // `life_ret_slot_fn` marks is emitted twice: `<f>__rs` takes one more
 // argument after its own, the address of the cell its result goes in (in
 // the next argument register, or pushed last when that makes more than
@@ -1527,7 +1527,7 @@ fn ng_assign_rs(c: i64, n: i64) -> bool {
 }
 
 // String literal: identical literals share one copy in the data, so
-// `"abc" == "abc"` holds as with the C backend's literal merging.
+// `"abc" == "abc"` holds.
 fn ng_string(c: i64, s: i64) -> i64 {
     let data = ng(c, NG_DATA);
     let id = intern(c, s);
@@ -5407,7 +5407,7 @@ fn ng_call(c: i64, n: i64, args: i64) -> i64 {
     return 0;
 }
 
-// Free the temporary in rax by its NG_TEMPS code (cgen `gen_free_temp`):
+// Free the temporary in rax by its NG_TEMPS code (`gen_free_temp`):
 // the kind's free, drop glue for a deep cell, or the cell alone.
 fn ng_free_temp(c: i64, code: i64) -> i64 {
     if code > 0 {
