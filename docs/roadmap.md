@@ -177,8 +177,9 @@ values that live on the call stack and are passed around explicitly.
   errors E0211-E0214 and warnings W0301-W0305, and a placement for every
   allocation (stack, caller return slot, or freed where its life ends).
 - Card NOC removed the last of the former C and Rust toolchain. Track is
-  `.trk` only, targets x86-64 Linux only, and bootstraps from a committed
-  native seed binary (`bootstrap/seed/trackc`).
+  `.trk` only, writes its own native executables (a static x86-64 Linux
+  ELF by default on Linux, six `--target`s), and bootstraps from a
+  committed native seed binary (`bootstrap/seed/trackc`).
 
 ### Next
 - Emit native code from the lowered IR (`trackc ir`) instead of the AST, then add the
