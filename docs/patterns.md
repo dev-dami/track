@@ -126,7 +126,7 @@ let p = Point { x: 0, y: 42 };
 match p {
     Point { x: 0, y } => print(y),          // binds y by name
     Point { x, y: 0 } => print(x),
-    _ => print(p.x + p.y),
+    Point { x, y } => print(x + y),
 }
 ```
 
@@ -145,9 +145,10 @@ match response {
 
 ## Rules
 
-- **Exhaustive**: Compiler errors if cases are missing: a match needs an unguarded
-  `_` or binding arm, every declared enum/union variant in unguarded arms, or both
-  `true` and `false` for a bool; other subjects need a wildcard
+- **Exhaustive**: Compiler errors if a value can reach no unguarded arm: an
+  enum or union needs every declared variant with its payloads covered, a bool
+  both `true` and `false`, and integers and strings a `_` or binding arm. A
+  struct or tuple pattern whose parts all bind or ignore covers its type
 - **Complete literals**: A struct literal must name every declared field exactly once
 - **No fallthrough**: Each arm is independent
 - **No hidden control flow**: Compiles to jump table or branches

@@ -1883,37 +1883,51 @@ fn pattern_irrefutable(c: i64, p: i64) -> bool {
     return false;
 }
 
-// 1 for a declared enum, 2 for a declared union, 0 for any other type.
-fn variant_kind(c: i64, t: i64) -> i64 {
+// `t` with references and type aliases removed, or -1 when it is not known:
+// no type, a generic parameter, or an alias cycle.
+fn bare_type(c: i64, t: i64) -> i64 {
     let mut u = t;
-    if u >= 0 && nk(c, u) == T_REF {
-        u = na(c, u);
+    let mut depth: i64 = 0;
+    while depth < 16 {
+        if u < 0 || u == ck(c, CK_TY_UNK) {
+            return -1;
+        }
+        if nk(c, u) == T_REF {
+            u = na(c, u);
+        } else if nk(c, u) == T_CUSTOM && generic_binding(c, na(c, u)) >= 0 {
+            return -1;
+        } else if nk(c, u) == T_CUSTOM && ni(c, na(c, u), NI_TYPEKIND) == 4 {
+            u = ni(c, na(c, u), NI_TYPENODE);
+        } else {
+            return u;
+        }
+        depth = depth + 1;
     }
-    if u < 0 || nk(c, u) != T_CUSTOM {
-        return 0;
-    }
-    let kind = ni(c, na(c, u), NI_TYPEKIND);
-    if kind == 1 || kind == 2 {
-        return kind;
-    }
-    return 0;
+    return -1;
 }
 
-// Declared variant names of enum or union type `t`, qualified the way a
-// pattern names them and in declaration order; empty for any other type.
-fn type_variants(c: i64, t: i64) -> i64 {
+// True when `t` (from bare_type) is a type the checker is sure of.
+fn type_is_known(c: i64, t: i64) -> bool {
+    if t < 0 {
+        return false;
+    }
+    let k = nk(c, t);
+    if k == T_PRIM {
+        return na(c, t) != PRIM_VOID;
+    }
+    if k == T_CUSTOM {
+        return struct_def(c, na(c, t)) >= 0 || is_string_type(c, t);
+    }
+    return k == T_TUPLE || k == T_ARRAY || k == T_SLICE || k == T_PTR || is_string_type(c, t);
+}
+
+// Declared variant names of enum or union `name`, qualified the way a pattern
+// names them and in declaration order; empty for any other name.
+fn declared_variants(c: i64, name: i64) -> i64 {
     let out = vnew();
-    let kind = variant_kind(c, t);
-    if kind == 0 {
-        return out;
-    }
-    let mut u = t;
-    if nk(c, u) == T_REF {
-        u = na(c, u);
-    }
-    let name = na(c, u);
+    let kind = ni(c, name, NI_TYPEKIND);
     let decl = ni(c, name, NI_TYPENODE);
-    if decl < 0 {
+    if (kind != 1 && kind != 2) || decl < 0 {
         return out;
     }
     let mut variants = nb(c, decl);
@@ -1928,48 +1942,208 @@ fn type_variants(c: i64, t: i64) -> i64 {
     return out;
 }
 
-// True when some arm has an irrefutable pattern and no guard, so a value
-// always reaches that body.
-fn match_reaches_a_body(c: i64, arms: i64) -> bool {
-    let mut i: i64 = 0;
-    while i < list_len(c, arms) {
-        if list_at(c, arms, i + 1) < 0 && pattern_irrefutable(c, list_at(c, arms, i)) {
+// Coverage works on a matrix: one row of patterns per unguarded arm, where -1,
+// `_` and a binding match anything.
+fn matches_any(c: i64, p: i64) -> bool {
+    return p < 0 || nk(c, p) == P_WILD || nk(c, p) == P_IDENT;
+}
+
+// A struct pattern naming no declared struct is not tested at run time.
+fn is_untested_struct(c: i64, p: i64) -> bool {
+    return p >= 0 && nk(c, p) == P_STRUCT && struct_def(c, na(c, p)) < 0;
+}
+
+// Append to `out` the row `head` followed by every column of `row` but the first.
+fn push_row(out: i64, head: i64, row: i64) -> i64 {
+    let mut i: i64 = 1;
+    while i < vlen(row) {
+        vpush(head, vget(row, i));
+        i = i + 1;
+    }
+    vpush(out, head);
+    return 0;
+}
+
+// The rows that can match constructor `want` in the first column, that column
+// replaced by the constructor's `arity` sub-patterns. `kind` is P_TUPLE (want
+// unused), P_VARIANT (the qualified name), P_LIT (1 true, 0 false) or -1,
+// which keeps only the rows that match anything there.
+fn specialize(c: i64, rows: i64, kind: i64, want: i64, arity: i64) -> i64 {
+    let out = vnew();
+    let mut r: i64 = 0;
+    while r < vlen(rows) {
+        let row = vget(rows, r);
+        let p = vget(row, 0);
+        let head = vnew();
+        let mut hit = matches_any(c, p) || is_untested_struct(c, p);
+        let mut subs: i64 = -1;
+        if !hit && nk(c, p) == kind {
+            if kind == P_TUPLE {
+                subs = na(c, p);
+                hit = list_len(c, subs) == arity;
+            } else if kind == P_VARIANT {
+                if variant_name(c, na(c, p), nb(c, p)) == want {
+                    subs = nc(c, p);
+                    hit = true;
+                }
+            } else if kind == P_LIT {
+                hit = nk(c, na(c, p)) == K_BOOL && na(c, na(c, p)) == want;
+            }
+        }
+        if hit {
+            let mut i: i64 = 0;
+            while i < arity {
+                let mut sub: i64 = -1;
+                if subs >= 0 && i < list_len(c, subs) {
+                    sub = list_at(c, subs, i);
+                }
+                vpush(head, sub);
+                i = i + 1;
+            }
+            push_row(out, head, row);
+        }
+        r = r + 1;
+    }
+    return out;
+}
+
+// specialize for struct patterns: one column per field any row names.
+fn struct_columns_cover(c: i64, rows: i64, width: i64) -> bool {
+    let fields = vnew();
+    let mut r: i64 = 0;
+    while r < vlen(rows) {
+        let p = vget(vget(rows, r), 0);
+        if !matches_any(c, p) && nk(c, p) == P_STRUCT {
+            let named = nb(c, p);
+            let mut i: i64 = 0;
+            while i < list_len(c, named) {
+                let mut j: i64 = 0;
+                while j < vlen(fields) && vget(fields, j) != list_at(c, named, i) {
+                    j = j + 1;
+                }
+                if j == vlen(fields) {
+                    vpush(fields, list_at(c, named, i));
+                }
+                i = i + 2;
+            }
+        }
+        r = r + 1;
+    }
+    let out = vnew();
+    r = 0;
+    while r < vlen(rows) {
+        let row = vget(rows, r);
+        let p = vget(row, 0);
+        let any = matches_any(c, p) || is_untested_struct(c, p);
+        if any || nk(c, p) == P_STRUCT {
+            let head = vnew();
+            let mut f: i64 = 0;
+            while f < vlen(fields) {
+                let mut sub: i64 = -1;
+                if !any {
+                    let named = nb(c, p);
+                    let mut i: i64 = 0;
+                    while i < list_len(c, named) {
+                        if list_at(c, named, i) == vget(fields, f) {
+                            sub = list_at(c, named, i + 1);
+                        }
+                        i = i + 2;
+                    }
+                }
+                vpush(head, sub);
+                f = f + 1;
+            }
+            push_row(out, head, row);
+        }
+        r = r + 1;
+    }
+    return rows_cover(c, out, width - 1 + vlen(fields));
+}
+
+// True when the rows with variant `want` in the first column match all of it.
+fn variant_covered(c: i64, rows: i64, width: i64, want: i64) -> bool {
+    let mut arity: i64 = 0;
+    let mut r: i64 = 0;
+    while r < vlen(rows) {
+        let p = vget(vget(rows, r), 0);
+        if !matches_any(c, p) && nk(c, p) == P_VARIANT && variant_name(c, na(c, p), nb(c, p)) == want {
+            if list_len(c, nc(c, p)) > arity {
+                arity = list_len(c, nc(c, p));
+            }
+        }
+        r = r + 1;
+    }
+    return rows_cover(c, specialize(c, rows, P_VARIANT, want, arity), width - 1 + arity);
+}
+
+// True when every value of `width` columns matches some row. Errs towards
+// true where the patterns do not say what the values are.
+fn rows_cover(c: i64, rows: i64, width: i64) -> bool {
+    if width == 0 {
+        return vlen(rows) > 0;
+    }
+    let mut head: i64 = -1;
+    let mut r: i64 = 0;
+    while r < vlen(rows) {
+        let row = vget(rows, r);
+        let mut i: i64 = 0;
+        while i < width && matches_any(c, vget(row, i)) {
+            i = i + 1;
+        }
+        if i == width {
             return true;
         }
-        i = i + 3;
+        let p = vget(row, 0);
+        if head < 0 && !matches_any(c, p) && !is_untested_struct(c, p) {
+            head = p;
+        }
+        r = r + 1;
     }
-    return false;
+    if head >= 0 {
+        let k = nk(c, head);
+        if k == P_TUPLE {
+            let arity = list_len(c, na(c, head));
+            return rows_cover(c, specialize(c, rows, P_TUPLE, 0, arity), width - 1 + arity);
+        }
+        if k == P_STRUCT {
+            return struct_columns_cover(c, rows, width);
+        }
+        if k == P_VARIANT {
+            let variants = declared_variants(c, na(c, head));
+            let mut v: i64 = 0;
+            while v < vlen(variants) {
+                if !variant_covered(c, rows, width, vget(variants, v)) {
+                    return false;
+                }
+                v = v + 1;
+            }
+            // Variants of an undeclared owner are unknown: nothing to prove.
+            return true;
+        }
+        if k == P_LIT && nk(c, na(c, head)) == K_BOOL {
+            return rows_cover(c, specialize(c, rows, P_LIT, 1, 0), width - 1) && rows_cover(c, specialize(c, rows, P_LIT, 0, 0), width - 1);
+        }
+    }
+    // Integer and string literals never cover their type by themselves.
+    return rows_cover(c, specialize(c, rows, -1, 0, 0), width - 1);
 }
 
-// True when an unguarded arm names variant `want`.
-fn match_names_variant(c: i64, arms: i64, want: i64) -> bool {
+// The one-column matrix of a match on `t`: its unguarded arm patterns, without
+// the patterns of another struct, which never match.
+fn match_rows(c: i64, t: i64, arms: i64) -> i64 {
+    let rows = vnew();
     let mut i: i64 = 0;
     while i < list_len(c, arms) {
         let pat = list_at(c, arms, i);
-        if list_at(c, arms, i + 1) < 0 && nk(c, pat) == P_VARIANT {
-            if variant_name(c, na(c, pat), nb(c, pat)) == want {
-                return true;
-            }
+        let other = t >= 0 && nk(c, t) == T_CUSTOM && struct_def(c, na(c, t)) >= 0 && nk(c, pat) == P_STRUCT && !is_untested_struct(c, pat) && na(c, pat) != na(c, t);
+        if list_at(c, arms, i + 1) < 0 && !other {
+            let row = vnew();
+            vpush(row, pat);
+            vpush(rows, row);
         }
         i = i + 3;
     }
-    return false;
-}
-
-// True when an unguarded arm is the bool literal `want` (1 true, 0 false).
-fn match_names_bool(c: i64, arms: i64, want: i64) -> bool {
-    let mut i: i64 = 0;
-    while i < list_len(c, arms) {
-        let pat = list_at(c, arms, i);
-        if list_at(c, arms, i + 1) < 0 && nk(c, pat) == P_LIT {
-            let lit = na(c, pat);
-            if nk(c, lit) == K_BOOL && na(c, lit) == want {
-                return true;
-            }
-        }
-        i = i + 3;
-    }
-    return false;
+    return rows;
 }
 
 // `'a', 'b'` for the names in `names`.
@@ -1986,38 +2160,64 @@ fn quoted_names(c: i64, names: i64) -> i64 {
     return out;
 }
 
-// Every value must reach a body. An unguarded irrefutable arm covers them
-// all; an enum or union must name every declared variant unguarded, a bool
-// both true and false, and anything else (scalars, strings, tuples) needs a
-// wildcard or a binding.
+// Every value of the subject must reach a body through unguarded arms. Only a
+// match that provably misses a value is rejected: an enum or union must cover
+// every declared variant (payloads included), a bool both true and false, any
+// other known type needs a wildcard unless its patterns cover it, and a
+// subject of unknown type is accepted.
 fn check_match_covers(c: i64, n: i64, tt: i64, arms: i64) -> i64 {
-    if list_len(c, arms) == 0 || match_reaches_a_body(c, arms) {
+    let t = bare_type(c, tt);
+    if t < 0 {
         return 0;
     }
+    let rows = match_rows(c, t, arms);
     let mut missing = vnew();
-    if variant_kind(c, tt) != 0 {
-        let variants = type_variants(c, tt);
+    let mut variants: i64 = -1;
+    if nk(c, t) == T_CUSTOM {
+        let kind = ni(c, na(c, t), NI_TYPEKIND);
+        if kind == 1 || kind == 2 {
+            variants = declared_variants(c, na(c, t));
+        }
+    }
+    if variants >= 0 {
         let mut i: i64 = 0;
         while i < vlen(variants) {
-            if !match_names_variant(c, arms, vget(variants, i)) {
+            if !variant_covered(c, rows, 1, vget(variants, i)) {
                 vpush(missing, vget(variants, i));
             }
             i = i + 1;
         }
-    } else if is_prim(c, tt, PRIM_BOOL) {
-        if !match_names_bool(c, arms, 1) {
+    } else if rows_cover(c, rows, 1) {
+        return 0;
+    } else if is_prim(c, t, PRIM_BOOL) {
+        if !rows_cover(c, specialize(c, rows, P_LIT, 1, 0), 0) {
             vpush(missing, intern(c, "true"));
         }
-        if !match_names_bool(c, arms, 0) {
+        if !rows_cover(c, specialize(c, rows, P_LIT, 0, 0), 0) {
             vpush(missing, intern(c, "false"));
         }
-    } else {
+    } else if type_is_known(c, t) {
         return cfail(c, n, "Match is not exhaustive: add a '_' arm to cover the remaining values.");
     }
     if vlen(missing) > 0 {
         return cfail(c, n, text_cat3("Match is not exhaustive: missing ", quoted_names(c, missing), "."));
     }
     return 0;
+}
+
+// The struct a literal of type name `name` builds, following aliases, or -1.
+fn literal_struct_def(c: i64, name: i64) -> i64 {
+    let mut s = name;
+    let mut depth: i64 = 0;
+    while depth < 16 && ni(c, s, NI_TYPEKIND) == 4 {
+        let t = ni(c, s, NI_TYPENODE);
+        if t < 0 || nk(c, t) != T_CUSTOM {
+            return -1;
+        }
+        s = na(c, t);
+        depth = depth + 1;
+    }
+    return struct_def(c, s);
 }
 
 // How many times the [name, value]* list of a struct literal names `field`.
@@ -2345,7 +2545,7 @@ fn check_expr(c: i64, n: i64) -> i64 {
     }
     if k == K_SINIT {
         let fields = nb(c, n);
-        let decl = struct_def(c, na(c, n));
+        let decl = literal_struct_def(c, na(c, n));
         if decl >= 0 {
             let mut f: i64 = 0;
             while f < list_len(c, fields) {
