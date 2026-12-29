@@ -201,8 +201,8 @@ doc() {
 hello() { printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}' | frame; }
 bye() { printf '%s\n' '{"jsonrpc":"2.0","id":3,"method":"shutdown"}' '{"jsonrpc":"2.0","method":"exit"}' | frame; }
 
-# Broken edits end the zygote early; no process of the server may remain,
-# its timer included. A private copy of trackc tells its processes apart.
+# Broken edits end the zygote early. No process of the server may remain.
+# A private copy of trackc tells its processes apart.
 own="$scratch/trackc-own"
 cp "$trackc" "$own"
 running() {
@@ -264,6 +264,32 @@ TRACKC_LSP_TIMEOUT=1 timeout 60 "$trackc" lsp < "$scratch/hang.framed" > "$scrat
 took=$(( ($(date +%s%N) - started) / 1000000 ))
 check slow_import_once '[ "$took" -ge 900 ] && [ "$took" -lt 1700 ] &&
     unframe < "$scratch/hang.raw" | grep -q "check timed out after 1s"'
+
+# Start with an idle zygote, then block in either a replacement loader or
+# a cold markdown check. signals.py synchronizes on opening the FIFO.
+if [ "$update" = 0 ] && command -v python3 >/dev/null; then
+    for mode in load cold deadline release; do
+        if [ "$mode" = deadline ] &&
+            ! python3 -I -c 'import os; os.close(os.pidfd_open(os.getpid()))' 2>/dev/null; then
+            echo "skip signal_deadline (Python pidfd support unavailable)"
+            continue
+        fi
+        blocked="$hang/$mode"
+        mkdir "$blocked"
+        mkfifo "$blocked/dep.trk"
+        {
+            hello
+            doc didOpen "file://$blocked/main.trk" 'fn main() -> i64 { return 0; }'
+            if [ "$mode" = cold ]; then
+                doc didOpen "file://$blocked/main.md" '```track\nimport \"dep\";\nfn main() -> i64 { return 0; }\n```'
+            else
+                doc didChange "file://$blocked/main.trk" 'import \"dep\";\nfn main() -> i64 { return 0; }'
+            fi
+            bye
+        } > "$blocked/messages"
+        check "signal_$mode" 'python3 -I "$here/signals.py" "$own" "$blocked/dep.trk" "$mode" < "$blocked/messages"'
+    done
+fi
 
 if [ "$update" = 0 ]; then
     echo "lsp sessions: $pass passed, $fail failed"

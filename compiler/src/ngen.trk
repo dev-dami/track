@@ -103,7 +103,9 @@ const NG_LENHINT = 75; // (string slot, length slot) pairs `ng_len_hints` found 
 const NG_DISCARD = 76; // 1: the collection set being generated has no reader
 const NG_SRMAP = 77;     // slot -> struct node of a scalarized struct whose first field is in that slot (-1)
 const NG_SRCAND = 78;    // `let` nodes of the current function to scalarize (-1: not scanned)
-const NG_SLOTS = 79;
+const NG_ARGREGS = 79; // 1 in the final pass when no slot uses an argument register
+const NG_ARGOP = 80;   // stack of (kind, value) pairs for nested direct calls
+const NG_SLOTS = 81;
 const NG_SR_TARGET = 1000000; // a ret-slot target `-NG_SR_TARGET - slot` is a scalarized struct
 
 // Tags of the runtime and builtin names the backend lowers at the call
@@ -407,6 +409,62 @@ fn ng_call_regs(c: i64, name: i64, nargs: i64) -> i64 {
 // Call a runtime function by name text with `nargs` words pushed.
 fn ng_call_rt(c: i64, text: i64, nargs: i64) -> i64 {
     return ng_call_id(c, intern(c, text), nargs);
+}
+
+// Try direct argument registers. Before emitting anything, prove each
+// deferred operand crosses only literals or arithmetic on simple operands.
+// ng_arith checks both children and rejects all calls (even builtins),
+// assignments and unknown forms. An inlined call can write a visible slot.
+// On failure the caller evaluates and pushes every argument in source order.
+fn ng_call_args_reg(c: i64, args: i64, count: i64) -> bool {
+    let ops = ng(c, NG_ARGOP);
+    let base = vlen(ops);
+    let mut deferred = false;
+    let mut last: i64 = -1;
+    let mut i: i64 = 0;
+    while i < count {
+        let n = list_at(c, args, i);
+        let k = ng_opnd(c, n);
+        vpush(ops, k);
+        vpush(ops, ng(c, NG_OPV));
+        if k > 0 {
+            deferred = true;
+        } else {
+            if deferred && nk(c, n) != K_STR && nk(c, n) != K_INT && !ng_arith(c, n, 4) {
+                vtrunc(ops, base);
+                return false;
+            }
+            last = i;
+        }
+        i = i + 1;
+    }
+    // Only the last complex value can stay in rax. The others must
+    // survive calls and expression scratch (including rdx and rcx).
+    let b = ncode(c);
+    i = 0;
+    while i <= last {
+        if vget(ops, base + i * 2) == 0 {
+            ng_gen(c, list_at(c, args, i));
+            if i == last {
+                x_mov_rr(b, ng_arg_reg(i), 0);
+            } else {
+                x_push_rax(b);
+            }
+        }
+        i = i + 1;
+    }
+    i = count - 1;
+    while i >= 0 {
+        let k = vget(ops, base + i * 2);
+        if k > 0 {
+            ng_opnd_to(c, k, vget(ops, base + i * 2 + 1), ng_arg_reg(i));
+        } else if i != last {
+            x_pop_r(b, ng_arg_reg(i));
+        }
+        i = i - 1;
+    }
+    vtrunc(ops, base);
+    return true;
 }
 
 fn ng_push_imm(c: i64, v: i64) -> i64 {
@@ -4265,14 +4323,16 @@ fn ng_opnd(c: i64, n: i64) -> i64 {
     }
     let mut v: i64 = 0;
     if is_qualified(c, name) {
-        if is_variant(c, name) {
-            if is_payload_variant(c, name) {
-                return 0;
-            }
-            v = variant_disc(c, name);
+        if !is_variant(c, name) || is_payload_variant(c, name) {
+            return 0;
         }
+        v = variant_disc(c, name);
     } else if ni(c, name, NI_CONSTOK) == 1 {
         v = ni(c, name, NI_CONSTVAL);
+    } else {
+        // a constant that does not fold (a string literal) has no immediate:
+        // its value expression is evaluated at each use (`ng_var`)
+        return 0;
     }
     if x_fits32(v) {
         ng_set(c, NG_OPV, v);
@@ -5471,6 +5531,11 @@ fn ng_call_body(c: i64, n: i64, args: i64) -> i64 {
     }
     if builtin >= 0 && ng_mem_builtin(c, target, args) {
         return 0;
+    }
+    if builtin < 0 && !tail && arity == count && arity >= 1 && arity <= 6 && rsarg == -1 {
+        if ng(c, NG_ARGREGS) == 1 && ng_call_args_reg(c, args, count) {
+            return ng_call_regs(c, callee, arity);
+        }
     }
     let mut i: i64 = 0;
     while i < count {
@@ -7227,6 +7292,7 @@ fn ng_function(c: i64, f: i64, prelude: i64) -> i64 {
     ng_set(c, NG_FRAMELESS, 0);
     ng_set(c, NG_CELLFRAME, 0);
     ng_set(c, NG_NSAVE, 0);
+    ng_set(c, NG_ARGREGS, 0);
     vtrunc(ng(c, NG_SAVED), 0);
     vtrunc(ng(c, NG_USE), 0);
     vtrunc(ng(c, NG_REG), 0);
@@ -7254,6 +7320,11 @@ fn ng_function(c: i64, f: i64, prelude: i64) -> i64 {
     }
     let saved = ng(c, NG_SAVED);
     let leaf = ng(c, NG_VOLX) == 0 && np <= 6;
+    // Both leaf allocation and ng_call_guarded can put slots in argument
+    // registers. In either case keep the stack path for parallel moves.
+    if !leaf && vlen(pins) == 0 {
+        ng_set(c, NG_ARGREGS, 1);
+    }
     if leaf {
         // no calls: the argument registers rdi, rsi, r10, r11 are free
         // homes; parameters keep theirs, other hot slots take the rest
@@ -7569,6 +7640,7 @@ fn generate_native_for(c: i64, target: i64) -> i64 {
     ng_set(c, NG_ASSIGNED, -1);
     ng_set(c, NG_ACC, -1);
     ng_set(c, NG_PASS, 2);
+    ng_set(c, NG_ARGOP, vnew());
     ng_set(c, NG_SYMS, vnew());
     ng_set(c, NG_CODELEN, 0);
     ng_set(c, NG_TARGET, target);
