@@ -282,7 +282,7 @@ t_compiler_sources_are_warning_clean() {
 t_trackc_closes_checker_holes() {
     local n
     n=$(verdict_dir "$CASES/trackc_verdicts") || exit 1
-    eq "$n" 46 "verdict count"
+    eq "$n" 50 "verdict count"
 }
 
 # Lifecycle hard errors: exit 1 and the exact first diagnostic line. A case
@@ -312,7 +312,7 @@ t_lifecycle_lookalikes_check_clean() {
         trackc_in "$T" check "$f"
         rc_ok "$(stem "$f") rejected"
     done
-    eq "$n" 10 "case count"
+    eq "$n" 12 "case count"
 }
 
 # A tuple literal that never escapes lives in a stack slot: 20M of them in a

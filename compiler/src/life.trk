@@ -651,6 +651,15 @@ fn ll_new(count: i64) -> i64 {
     return l;
 }
 
+// The state that goes round again: the end of the body when control can
+// reach it, and every `continue`. A `break` path does not come back.
+fn ll_back_edge(c: i64, s: i64, loop_: i64, body: i64) -> i64 {
+    if body_diverges(c, body) {
+        life_restore(c, s, -1);
+    }
+    return life_join(c, s, vget(loop_, LL_NEXT));
+}
+
 // `break` or `continue`: the body's locals end here, and the state goes to
 // the loop's exit or back edge.
 fn ev_jump(c: i64, s: i64, n: i64) -> i64 {
@@ -714,7 +723,7 @@ fn ev_while(c: i64, s: i64, n: i64) -> i64 {
         let pre = life_save(c, s);
         ev(c, s, na(c, n));
         walk_block(c, s, nb(c, n));
-        life_join(c, s, vget(loop_, LL_NEXT));
+        ll_back_edge(c, s, loop_, nb(c, n));
         life_join(c, s, pre);
         done = life_same(c, s, pre);
     }
@@ -740,7 +749,7 @@ fn ev_for(c: i64, s: i64, n: i64) -> i64 {
         }
         walk_block(c, s, nc(c, n));
         truncate_vars(c, count);
-        life_join(c, s, vget(loop_, LL_NEXT));
+        ll_back_edge(c, s, loop_, nc(c, n));
         life_join(c, s, pre);
         done = life_same(c, s, pre);
     }
