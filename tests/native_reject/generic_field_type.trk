@@ -1,0 +1,7 @@
+// The explicit argument fixes the field's type.
+struct Box<T> { val: T }
+
+fn main() {
+    let b = Box<i64> { val: "text" };
+    print(b.val);
+}

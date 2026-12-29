@@ -1,0 +1,8 @@
+// `lift(9)`: a `Box<T>` parameter takes no integer.
+struct Box<T> { val: T }
+struct Pair<T, U> { a: T, b: U }
+fn lift<T>(b: Box<T>) -> Box<Box<T>> { return Box { val: Box { val: b.val } }; }
+fn main() {
+    let l = lift(9);
+    print(l.val.val);
+}

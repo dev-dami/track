@@ -1,0 +1,108 @@
+// Generic structs: type parameters, arguments, inference, lenses, patterns.
+struct Box<T> { val: T }
+struct Pair<T, U> { a: T, b: U }
+struct List<T> { head: T, n: i64 }
+struct Node<T> { v: T, next: Box<Box<T>> }
+
+fn depth<T>(x: T) -> T {
+    let n = Node { v: x, next: Box { val: Box { val: x } } };
+    return n.next.val.val;
+}
+
+fn unwrap<T>(b: Box<T>) -> T {
+    return b.val;
+}
+
+fn peek<T>(b: &Box<T>) -> i64 {
+    return 1;
+}
+
+fn wrap<T>(x: T) -> Box<T> {
+    return Box { val: x };
+}
+
+fn first<T, U>(p: Pair<T, U>) -> T {
+    return p.a;
+}
+
+fn deep<T>(b: Box<Box<T>>) -> T {
+    return b.val.val;
+}
+
+fn lift<T>(b: Box<T>) -> Box<Box<T>> {
+    return Box { val: Box { val: b.val } };
+}
+
+fn len<T>(b: Box<T>) -> i64 {
+    return str_len(b.val);
+}
+
+fn show(x: Str, y: i64) {
+    print(x);
+    print(y);
+}
+
+fn consume(b: Box<Str>) {
+    print(b.val);
+}
+
+fn main() {
+    let a: Box<i64> = Box { val: 5 };
+    print(a.val);
+    let mut m = Box<i64> { val: 7 };
+    m.val = m.val + 1;
+    print(m.val);
+
+    let s: Box<Str> = Box { val: str_concat("he", "llo") };
+    consume(s);
+
+    let p = Pair { a: 3, b: str_concat("x", "y") };
+    print(p.a);
+    print(p.b);
+
+    let q: Pair<i64, bool> = Pair<i64, bool> { a: 9, b: true };
+    print(first(q));
+
+    let n: Box<Box<i64>> = Box { val: Box { val: 41 } };
+    print(n.val.val + 1);
+
+    let w = wrap(11);
+    print(unwrap(w));
+    let u = wrap(str_concat("ge", "n"));
+    print(u.val);
+
+    let k = Box { val: 2 };
+    print(peek(&k));
+
+    let six = Box { val: 6 };
+    match six {
+        Box { val: 6 } => print("six"),
+        Box { val: v } => print(v),
+    }
+    let pq = Pair { a: str_concat("p", "q"), b: 4 };
+    match pq {
+        Pair { a: x, b: y } => show(x, y),
+    }
+
+    let mut lst = List { head: 1, n: 0 };
+    with lst -> l {
+        l.n = l.n + 2;
+        print(l.head + l.n);
+    }
+
+    print(depth(12));
+
+    // the instantiations `deep`, `lift` and `len` accept
+    let two = Box { val: Box { val: 13 } };
+    print(deep(two));
+    let nine = Box { val: 9 };
+    let l = lift(nine);
+    print(l.val.val);
+    let t = Box { val: str_concat("ab", "cde") };
+    print(len(t));
+
+    // an argument of unknown type is not rejected
+    let v: i64 = vec_init(4);
+    vec_push(v, Box { val: 14 });
+    print(unwrap(vec_get(v, 0)));
+}
