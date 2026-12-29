@@ -295,16 +295,15 @@ fn ng_gen_into(c: i64, n: i64, k: i64) -> i64 {
                 // emits (rsp is never handed out as a slot register)
                 return x_rmx(ncode(c), 0, 141, r, ls, ng_reg(c, rv), 0, 0);
             }
-            if ls != r && op == OP_MUL && rk == 1 {
+            if ls >= 0 && op == OP_MUL && rk == 1 && rv != 1 {
                 let b = ncode(c);
                 if rv == 3 || rv == 5 || rv == 9 {
                     // lea r, [ls + ls * (rv - 1)]
                     return x_rmx(b, 0, 141, r, ls, ls, ng_log2(rv - 1), 0);
                 }
-                if rv == 1 {
-                    return x_mov_rr(b, r, ls);
+                if ls != r {
+                    return x_imul_rri(b, r, ls, rv);
                 }
-                return x_imul_rri(b, r, ls, rv);
             }
             // A load into the register the slot already sits in moves nothing.
             if !(lk == 2 && lv == k) {
