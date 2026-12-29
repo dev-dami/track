@@ -192,7 +192,7 @@ fn collect_symbols_from(c: i64, from: i64) -> i64 {
     }
     // Constants are evaluated after every declaration is known, so a
     // constant may refer to one declared later.
-    let mut j: i64 = 0;
+    let mut j: i64 = from;
     while j < vlen(items) {
         let n = vget(items, j);
         if nk(c, n) == K_FN && list_len(c, nb(c, n)) > 0 {

@@ -2134,15 +2134,15 @@ fn check_instantiation(c: i64, f: i64, bindings: i64) -> i64 {
 
 // Check every queued instantiation (which may queue more), then each
 // generic function nothing instantiated, with its parameters linear.
-fn check_instantiations(c: i64) -> i64 {
+fn check_instantiations(c: i64, from: i64, pend: i64) -> i64 {
     let pending = ck(c, CK_PENDING);
-    let mut i: i64 = 0;
+    let mut i: i64 = pend;
     while i < vlen(pending) {
         check_instantiation(c, vget(pending, i), vget(pending, i + 1));
         i = i + 2;
     }
     let items = cx(c, CX_ITEMS);
-    let mut j: i64 = 0;
+    let mut j: i64 = from;
     while j < vlen(items) {
         let f = vget(items, j);
         if nk(c, f) == K_FN && list_len(c, nb(c, f)) > 0 {
@@ -3345,9 +3345,15 @@ fn register_runtime(c: i64) -> i64 {
 // Check the whole loaded program. Exits with a diagnostic on failure.
 fn check_program(c: i64) -> i64 {
     checker_init(c);
+    return check_items(c, 0, 0);
+}
+
+// check_program for the items at index `from` onwards, the earlier ones
+// already checked; `pend` is the length of CK_PENDING then (lsp.trk).
+fn check_items(c: i64, from: i64, pend: i64) -> i64 {
     let items = cx(c, CX_ITEMS);
     // Pass 1: declarations visible to every function.
-    let mut i: i64 = 0;
+    let mut i: i64 = from;
     while i < vlen(items) {
         let n = vget(items, i);
         let k = nk(c, n);
@@ -3367,12 +3373,12 @@ fn check_program(c: i64) -> i64 {
         i = i + 1;
     }
     // Pass 2: check every item in load order.
-    let mut j: i64 = 0;
+    let mut j: i64 = from;
     while j < vlen(items) {
         check_expr(c, vget(items, j));
         j = j + 1;
     }
     // Pass 3: generic function bodies, once per instantiation.
-    check_instantiations(c);
+    check_instantiations(c, from, pend);
     return 0;
 }

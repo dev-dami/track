@@ -1156,6 +1156,11 @@ fn life_component(c: i64, g: i64, from: i64, to: i64) -> i64 {
 // Summaries for every function of the checked program: records in load
 // order, analysed callees first.
 fn life_program(c: i64) -> i64 {
+    life_tables(c);
+    return life_items(c, 0);
+}
+
+fn life_tables(c: i64) -> i64 {
     let nn = name_count(c);
     let table = vnew_cap(7);
     let recs = vnew_cap(4096);
@@ -1168,11 +1173,30 @@ fn life_program(c: i64) -> i64 {
     vpush(table, 0);
     life_errors_init(table);
     ck_set(c, CK_LIFE, table);
-    rt_summaries(c);
+    return rt_summaries(c);
+}
+
+fn life_grow(v: i64, n: i64, x: i64) -> i64 {
+    while vlen(v) < n {
+        vpush(v, x);
+    }
+    return 0;
+}
+
+// Summaries for the functions of the items from index `from` on; the
+// earlier ones keep theirs (lsp.trk).
+fn life_items(c: i64, from: i64) -> i64 {
+    let table = ck(c, CK_LIFE);
+    let recs = vget(table, LT_RECS);
+    let nn = name_count(c);
+    life_grow(vget(table, LT_BYNAME), nn, -1);
+    life_grow(vget(table, LT_RTBYNAME), nn, -1);
+    life_grow(vget(table, LT_CALLEE), nn, C_UNSET);
+    let done = vlen(recs);
     let byname = vget(table, LT_BYNAME);
     let items = cx(c, CX_ITEMS);
     let fns = vnew_cap(1024);
-    let mut i: i64 = 0;
+    let mut i: i64 = from;
     while i < vlen(items) {
         let n = vget(items, i);
         if nk(c, n) == K_FN {
@@ -1186,8 +1210,12 @@ fn life_program(c: i64) -> i64 {
     }
     // The call graph, indexed by record offset.
     let nr = vlen(recs);
-    vset(table, LT_READ, vfill(vnew_cap(nr + 1), nr, 0));
-    vset(table, LT_TWICE, vfill(vnew_cap(nr + 1), nr, 0));
+    if done == 0 {
+        vset(table, LT_READ, vfill(vnew_cap(nr + 1), nr, 0));
+        vset(table, LT_TWICE, vfill(vnew_cap(nr + 1), nr, 0));
+    }
+    life_grow(vget(table, LT_READ), nr, 0);
+    life_grow(vget(table, LT_TWICE), nr, 0);
     let adj = vfill(vnew_cap(nr + 1), nr, 0);
     i = 0;
     while i < vlen(fns) {
@@ -1205,6 +1233,12 @@ fn life_program(c: i64) -> i64 {
     vpush(g, vnew_cap(64));
     vpush(g, 0);
     vpush(g, vnew_cap(vlen(fns) * 2 + 1));
+    // earlier records are finished: visited, and on no stack
+    i = 0;
+    while i < done {
+        vset(vget(g, TG_INDEX), i, 0);
+        i = i + 1;
+    }
     i = 0;
     while i < vlen(fns) {
         let at = vget(fns, i);
@@ -2983,11 +3017,16 @@ fn warn_function(c: i64, w: i64, f: i64) -> i64 {
 
 // Lifecycle warnings for every program function (after `life_program`).
 fn life_warnings(c: i64) -> i64 {
+    return life_warnings_from(c, 0);
+}
+
+// The same for the records from offset `first` on.
+fn life_warnings_from(c: i64, first: i64) -> i64 {
     let recs = life_records(c);
     let w = vfill(vnew_cap(WS_WIDTH), WS_WIDTH, 0);
     vset(w, WS_ROWS, vnew_cap(256));
     vset(w, WS_PURE, vfill(vnew_cap(vlen(recs) + 1), vlen(recs), 0));
-    let mut at: i64 = 0;
+    let mut at: i64 = first;
     while at < vlen(recs) {
         warn_function(c, w, vget(recs, at + LR_FN));
         warn_consume_only_reads(c, at);
