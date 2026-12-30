@@ -1280,8 +1280,197 @@ fn check_instance_fields(c: i64, n: i64, fields: i64) -> i64 {
             if !type_fits(c, want, have, -1, 0) {
                 cfail(c, list_at(c, fields, i + 1), text_cat3("Field ", quoted(c, list_at(c, fields, i)), text_cat3(text_cat3(" of struct ", quoted(c, na(c, n)), " expects "), type_text(c, want), text_cat3(" but got ", type_text(c, have), "."))));
             }
+            check_literal_elements(c, list_at(c, fields, i), na(c, n), want, list_at(c, fields, i + 1));
         }
         i = i + 2;
+    }
+    return 0;
+}
+
+// Whether `t` is known all the way down: no unknown, no stand-in for a
+// generic argument and no type parameter anywhere inside. An unknown value
+// is typed `i32`, and so is every instance built from one (`B<i32>` is one
+// shared instance), so `i32` never counts as known.
+fn type_fully_known(c: i64, t: i64, depth: i64) -> bool {
+    let u = ty_unwrap(c, t);
+    if u < 0 || depth > 16 || u == ck(c, CK_TY_UNK) || u == ck(c, CK_TY_OPAQUE) {
+        return false;
+    }
+    if is_string_type(c, u) {
+        return true;
+    }
+    let k = nk(c, u);
+    if k == T_PRIM {
+        return na(c, u) != PRIM_VOID && na(c, u) != PRIM_I32;
+    }
+    if k == T_PTR || k == T_SLICE || k == T_ARRAY {
+        return type_fully_known(c, na(c, u), depth + 1);
+    }
+    let mut parts: i64 = -1;
+    if k == T_TUPLE {
+        parts = na(c, u);
+    } else if k == T_CUSTOM && generic_binding(c, na(c, u)) < 0 && ni(c, na(c, u), NI_TYPEKIND) != 0 {
+        let s = struct_def(c, na(c, u));
+        if s < 0 {
+            return true;
+        }
+        if is_struct_template(c, s) {
+            return false;
+        }
+        if nd(c, s) >= 0 {
+            parts = nc(c, s);
+        }
+    } else {
+        return false;
+    }
+    let mut i: i64 = 0;
+    while parts >= 0 && i < list_len(c, parts) {
+        if !type_fully_known(c, list_at(c, parts, i), depth + 1) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Whether a generic struct instance appears in `t`.
+fn holds_instance(c: i64, t: i64, depth: i64) -> bool {
+    let u = ty_unwrap(c, t);
+    if u < 0 || depth > 16 {
+        return false;
+    }
+    if instance_of(c, u) >= 0 {
+        return true;
+    }
+    let k = nk(c, u);
+    if k == T_PTR || k == T_SLICE || k == T_ARRAY {
+        return holds_instance(c, na(c, u), depth + 1);
+    }
+    let mut i: i64 = 0;
+    while k == T_TUPLE && i < list_len(c, na(c, u)) {
+        if holds_instance(c, list_at(c, na(c, u), i), depth + 1) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Whether the type of the instance in `name` was written down rather than
+// inferred: every `let` of the name is annotated or builds `Name<..> { .. }`.
+fn written_instance(c: i64, name: i64) -> bool {
+    let slot = lookup(c, name);
+    if slot < 0 {
+        return false;
+    }
+    if vf(c, slot, V_VALUE) == vf(c, slot, V_TYPE) {
+        return true;
+    }
+    let mut found = false;
+    let mut n: i64 = 0;
+    while n < node_count(c) {
+        if nk(c, n) == K_LET && na(c, n) == name {
+            let value = nd(c, n);
+            if nc(c, n) < 0 && (nk(c, value) != K_SINIT || nc(c, value) < 0) {
+                return false;
+            }
+            found = true;
+        }
+        n = n + 1;
+    }
+    return found;
+}
+
+// The value type of `n` is fully known, and so is every value it is built
+// from: `Box { val: vec_get(v, 0) }` only guesses its `T`. With `mixed`,
+// known elements of an array or tuple literal need not agree. An integer
+// literal is known. A branch is not: its locals are not declared yet, so
+// asking for its type would resolve a struct literal too early.
+fn value_fully_known(c: i64, n: i64, mixed: bool) -> bool {
+    let k = nk(c, n);
+    let mut parts: i64 = -1;
+    let mut i: i64 = 0;
+    let mut step: i64 = 1;
+    if k == K_INT {
+        return true;
+    }
+    if k == K_ADDR {
+        return value_fully_known(c, na(c, n), mixed);
+    }
+    if k == K_UN {
+        if !value_fully_known(c, nb(c, n), mixed) {
+            return false;
+        }
+    } else if k == K_BIN {
+        if !value_fully_known(c, nb(c, n), mixed) || !value_fully_known(c, nc(c, n), mixed) {
+            return false;
+        }
+    } else if k == K_FIELD || k == K_TINDEX || k == K_INDEX || k == K_SLICE {
+        if !value_fully_known(c, na(c, n), mixed) {
+            return false;
+        }
+    } else if k == K_ARRAY || k == K_TUPLE || k == K_ARRAY_REP {
+        parts = na(c, n);
+    } else if k == K_SINIT {
+        parts = nb(c, n);
+        i = 1;
+        step = 2;
+    } else if k == K_CALL {
+        let f = ni(c, na(c, n), NI_FN);
+        if f >= 0 && nk(c, f) == K_FN && list_len(c, nb(c, f)) > 0 {
+            parts = nb(c, n);
+        }
+    } else if k != K_BOOL && k != K_STR && k != K_VAR {
+        return false;
+    }
+    while parts >= 0 && i < list_len(c, parts) {
+        if !value_fully_known(c, list_at(c, parts, i), mixed) {
+            return false;
+        }
+        i = i + step;
+    }
+    if k == K_VAR && holds_instance(c, value_type(c, n), 0) && !written_instance(c, na(c, n)) {
+        return false;
+    }
+    return (mixed && (k == K_ARRAY || k == K_TUPLE)) || type_fully_known(c, value_type(c, n), 0);
+}
+
+// The elements of an array or tuple literal field, each against its part of
+// the field's type. An array shares one element type, which may have been
+// guessed from an unknown element, so all of its elements must be known.
+fn check_literal_elements(c: i64, field: i64, sname: i64, want: i64, n: i64) -> i64 {
+    let k = nk(c, n);
+    let w = ty_unwrap(c, want);
+    if k == K_ADDR {
+        return check_literal_elements(c, field, sname, want, na(c, n));
+    }
+    if w < 0 || (k != K_ARRAY && k != K_TUPLE) {
+        return 0;
+    }
+    let elems = na(c, n);
+    let mut i: i64 = 0;
+    while k == K_ARRAY && i < list_len(c, elems) {
+        if !value_fully_known(c, list_at(c, elems, i), true) {
+            return 0;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < list_len(c, elems) {
+        let e = list_at(c, elems, i);
+        let mut part: i64 = -1;
+        if k == K_ARRAY && (nk(c, w) == T_ARRAY || nk(c, w) == T_SLICE) {
+            part = na(c, w);
+        } else if k == K_TUPLE && nk(c, w) == T_TUPLE && i < list_len(c, na(c, w)) {
+            part = list_at(c, na(c, w), i);
+        }
+        if part >= 0 {
+            check_literal_elements(c, field, sname, part, e);
+            if value_fully_known(c, e, false) && type_fully_known(c, part, 0) && !type_fits(c, part, value_type(c, e), -1, 0) {
+                cfail(c, e, text_cat3("Field ", quoted(c, field), text_cat3(text_cat3(" of struct ", quoted(c, sname), " expects "), type_text(c, part), text_cat3(" but got ", type_text(c, value_type(c, e)), "."))));
+            }
+        }
+        i = i + 1;
     }
     return 0;
 }
@@ -3992,6 +4181,9 @@ fn check_call_args(c: i64, n: i64) -> i64 {
             }
             i = i + 1;
         }
+        if list_len(c, nb(c, f)) > 0 {
+            check_generic_args(c, n, f);
+        }
         return 0;
     }
     if is_variant(c, name) || !fn_known(c, target) {
@@ -4024,6 +4216,96 @@ fn check_instance_arg(c: i64, call: i64, i: i64, pty: i64, gens: i64) -> i64 {
         return 0;
     }
     return cfail(c, arg, text_cat3("Argument ", text_of_int(i + 1), text_cat3(" of ", quoted(c, na(c, call)), text_cat3(" expects struct ", quoted(c, na(c, ty_unwrap(c, pty))), text_cat3(" but got '", type_text(c, h), "'.")))));
+}
+
+// Each type parameter's binding, as the result type takes it, against the
+// other arguments. Only fully known types can conflict.
+fn check_generic_args(c: i64, call: i64, f: i64) -> i64 {
+    let generics = nb(c, f);
+    let params = nc(c, f);
+    let args = nb(c, call);
+    let mut g: i64 = 0;
+    while g < list_len(c, generics) {
+        let name = list_at(c, generics, g);
+        let mut from: i64 = -1;
+        let mut p: i64 = 0;
+        while from < 0 && p < list_len(c, params) {
+            let pty = list_at(c, params, p + 1);
+            if nk(c, pty) == T_CUSTOM && na(c, pty) == name {
+                from = p / 2;
+            }
+            p = p + 2;
+        }
+        p = 0;
+        while from < 0 && p < list_len(c, params) {
+            let pty = ty_unwrap(c, list_at(c, params, p + 1));
+            if instance_of(c, pty) >= 0 {
+                // the head bound from this argument or a later one; if this
+                // one is not known, neither is the binding
+                if !value_fully_known(c, list_at(c, args, p / 2), false) {
+                    break;
+                }
+                if match_generic(c, name, pty, infer_type(c, list_at(c, args, p / 2))) >= 0 {
+                    from = p / 2;
+                }
+            }
+            p = p + 2;
+        }
+        g = g + 1;
+        if from < 0 || !value_fully_known(c, list_at(c, args, from), false) {
+            continue;
+        }
+        let bound = match_generic(c, name, ty_unwrap(c, list_at(c, params, from * 2 + 1)), value_type(c, list_at(c, args, from)));
+        if bound < 0 || !type_fully_known(c, bound, 0) {
+            continue;
+        }
+        let mut i: i64 = 0;
+        while i < list_len(c, args) {
+            let arg = list_at(c, args, i);
+            if i != from && value_fully_known(c, arg, false) {
+                check_bound_arg(c, call, i, name, bound, list_at(c, params, i * 2 + 1), value_type(c, arg));
+            }
+            i = i + 1;
+        }
+    }
+    return 0;
+}
+
+// Argument `i`, of type `have`, wherever its parameter type `pty` says `name`.
+fn check_bound_arg(c: i64, call: i64, i: i64, name: i64, bound: i64, pty: i64, have: i64) -> i64 {
+    let h = ty_unwrap(c, have);
+    if pty < 0 || h < 0 {
+        return 0;
+    }
+    let k = nk(c, pty);
+    if k == T_REF {
+        return check_bound_arg(c, call, i, name, bound, na(c, pty), h);
+    }
+    if k == T_CUSTOM && na(c, pty) == name {
+        if !type_fits(c, bound, h, -1, 0) {
+            cfail(c, list_at(c, nb(c, call), i), text_cat3("Argument ", text_of_int(i + 1), text_cat3(" of ", quoted(c, na(c, call)), text_cat3(text_cat3(" expects '", type_text(c, ty_unwrap(c, bound)), "' but got '"), type_text(c, h), "'."))));
+        }
+        return 0;
+    }
+    let mut want: i64 = -1;
+    let mut got: i64 = -1;
+    let ps = instance_of(c, pty);
+    let hs = instance_of(c, h);
+    if ps >= 0 && hs >= 0 && nd(c, ps) == nd(c, hs) {
+        want = nc(c, ps);
+        got = nc(c, hs);
+    } else if k == T_TUPLE && nk(c, h) == T_TUPLE {
+        want = na(c, pty);
+        got = na(c, h);
+    } else if (k == T_PTR || k == T_SLICE || k == T_ARRAY) && nk(c, h) == k {
+        return check_bound_arg(c, call, i, name, bound, na(c, pty), na(c, h));
+    }
+    let mut j: i64 = 0;
+    while want >= 0 && j < list_len(c, want) && j < list_len(c, got) {
+        check_bound_arg(c, call, i, name, bound, list_at(c, want, j), list_at(c, got, j));
+        j = j + 1;
+    }
+    return 0;
 }
 
 // Assignment target `p.x`, `t.0`, or `a[i]`: the root variable must be

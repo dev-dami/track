@@ -169,3 +169,142 @@ fn main() -> void {
     rc_ok "loop walked twice"
     stdout_is 'hi\nhi\nhi\n2\n' "each iteration"
 }
+
+# A generic struct's array and tuple literal fields are checked element by
+# element against the instance's type arguments.
+t_literal_elements_fit_instance() {
+    write "$T/bad.trk" 'struct Box<T> { val: T }
+fn main() { let b = Box<[Str; 2]> { val: ["hello", 7] }; }'
+    trackc check "$T/bad.trk"
+    rc_is 1 "mixed array"
+    has "$ERR" "Field 'val' of struct" "mixed array"
+
+    write "$T/tup.trk" 'struct Box<T> { val: T }
+fn main() { let b = Box<([Str; 2], i64)> { val: (["a", 7], 1) }; }'
+    trackc check "$T/tup.trk"
+    rc_is 1 "mixed array in a tuple"
+
+    write "$T/ok.trk" 'struct Box<T> { val: T }
+fn main() {
+    let a = Box<[Str; 2]> { val: ["hello", "world"] };
+    let b = Box { val: (1, "x") };
+    let c = Box { val: [1, 2, 3] };
+    print_int(c.val[2]);
+}'
+    trackc_in "$T" run ok.trk
+    rc_ok "same-typed elements"
+    stdout_is '3\n' "same-typed elements"
+}
+
+# The arguments of a generic call agree on each type parameter.
+t_generic_args_agree() {
+    write "$T/bad.trk" 'struct Box<T> { val: T }
+fn pick<T>(a: Box<T>, b: Box<T>) -> Box<T> { return b; }
+fn use_box(b: Box<Str>) { print_str(&b.val); }
+fn main() {
+    let a = Box<Str> { val: "hello" };
+    let b = Box<i64> { val: 7 };
+    let c = pick(a, b);
+    use_box(c);
+}'
+    trackc check "$T/bad.trk"
+    rc_is 1 "conflicting boxes"
+    has "$ERR" "Argument 2 of 'pick' expects 'Str' but got 'i64'." "conflicting boxes"
+
+    write "$T/ok.trk" 'struct Box<T> { val: T }
+fn pick<T>(a: Box<T>, b: Box<T>) -> Box<T> { return b; }
+fn one<T>(x: &T) { print_int(1); }
+fn show<T>(b: &Box<T>) { print_int(2); }
+fn add(a: i64, b: i64) -> i64 { return a + b; }
+union U { A(i64), B }
+fn main() {
+    let x = pick(Box { val: 1 }, Box { val: 2 });
+    print_int(x.val);
+    one(1);
+    let b = Box { val: 7 };
+    show(b);
+    let u = U::A(3);
+    match u {
+        U::A(y) => print_int(add(y, y)),
+        U::B => print_int(0),
+    }
+}'
+    trackc_in "$T" run ok.trk
+    rc_ok "matching arguments"
+    stdout_is '2\n1\n2\n6\n' "matching arguments"
+
+    # rej_vec: an untyped first argument binds nothing to check against.
+    write "$T/vec.trk" 'struct P { x: i64 }
+fn p<T>(a: T, b: T) -> void { }
+fn f(v: i64, x: P) -> void { p(vec_get(v, 0), x); }
+fn main() -> void { }'
+    trackc check "$T/vec.trk"
+    rc_ok "unknown argument first"
+}
+
+# A type that was only guessed never conflicts with another argument.
+t_guessed_types_do_not_conflict() {
+    write "$T/unk_instance.trk" 'struct B<T> { v: T }
+fn m<T>(x: (T, i64)) -> B<T> { let (v, _) = x; return B<T> { v: v }; }
+fn p<T>(a: B<T>, b: B<T>) { }
+fn main() {
+    let _k = B<i32> { v: 1 };
+    p(m(("a", 1)), B<Str> { v: "b" });
+}'
+    trackc check "$T/unk_instance.trk"
+    rc_ok "unk_instance"
+
+    write "$T/let_guess.trk" 'struct B<T> { v: T }
+fn p<T>(a: B<T>, b: B<T>) { }
+fn go(v: i64) {
+    let a = B { v: vec_get(v, 0) };
+    p(a, B<Str> { v: "b" });
+}
+fn main() { }'
+    trackc check "$T/let_guess.trk"
+    rc_ok "let_guess"
+
+    write "$T/wrap_guess.trk" 'struct B<T> { v: T }
+fn wrap<T>(x: T) -> B<T> { return B<T> { v: x }; }
+fn p<T>(a: B<T>, b: B<T>) { }
+fn go(v: i64) {
+    let a = wrap(vec_get(v, 0));
+    p(a, B<Str> { v: "b" });
+}
+fn main() { }'
+    trackc check "$T/wrap_guess.trk"
+    rc_ok "wrap_guess"
+
+    write "$T/branch_locals.trk" 'struct B<T> { v: T }
+fn f<T>(a: T, b: T) { }
+fn main() {
+    let a = B<i32> { v: 1 };
+    f(a, if true { let x: i32 = 2; B { v: x } } else { B { v: 3 } });
+}'
+    trackc check "$T/branch_locals.trk"
+    rc_ok "branch_locals"
+
+    write "$T/if_guess.trk" 'struct B<T> { v: T }
+fn p<T>(a: B<T>, b: B<T>) { }
+fn go(v: i64, c: bool, h: i64) {
+    let y = if c { "s" } else { vec_get(v, 0) };
+    let a = B { v: y };
+    p(a, B<i64> { v: h });
+}
+fn main() { }'
+    trackc check "$T/if_guess.trk"
+    rc_ok "if_guess"
+}
+
+# A function-local type alias works as a type argument.
+t_local_alias_type_argument() {
+    write "$T/local.trk" 'struct Box<T> { val: T }
+fn main() {
+    type N = i64;
+    let b = Box<N> { val: 7 };
+    print_int(b.val);
+}'
+    trackc_in "$T" run local.trk
+    rc_ok "local alias"
+    stdout_is '7\n' "local alias"
+}
