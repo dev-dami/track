@@ -203,3 +203,21 @@ fn main() -> i64 { let x = E::Neg(); return x; }
     trackc_in "$T" check --all-defined neg.trk
     rc_ok "check --all-defined"
 }
+
+# Six runs at once: each `trackc run` builds and runs its own temporary
+# binary, so every one prints the number of the program it was given.
+t_cli_parallel_runs_keep_their_own_output() {
+    local i
+    for i in 1 2 3 4 5 6; do
+        write "$T/p$i.trk" "fn main() -> void { print($((i * 11))); }
+"
+    done
+    for i in 1 2 3 4 5 6; do
+        (cd "$T" && "$TRACKC" run "p$i.trk" >"$T/out$i" 2>"$T/err$i") &
+    done
+    wait
+    for i in 1 2 3 4 5 6; do
+        [ -s "$T/out$i" ] || fail "run $i printed nothing: $(head -n 5 "$T/err$i")"
+        eq "$(cat "$T/out$i")" "$((i * 11))" "run $i printed another run's program"
+    done
+}

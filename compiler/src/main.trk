@@ -490,7 +490,10 @@ fn cmd_run(path: i64) -> i64 {
             tmp = t;
         }
     }
-    let exe = text_cat3(tmp, "/trackc_run_", text_of_int(clock_ms()));
+    // The pid keeps parallel runs apart; the clock separates two runs of the
+    // same process that land in the same millisecond.
+    let stamp = text_cat3(text_of_int(process_id()), "_", text_of_int(clock_ms()));
+    let exe = text_cat3(tmp, "/trackc_run_", stamp);
     build_native(path, exe);
     let cmd = sb_new();
     sb_add(cmd, shell_quote(exe));
