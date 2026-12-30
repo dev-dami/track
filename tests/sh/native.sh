@@ -1,5 +1,5 @@
 # Native x86-64 backend (`trackc build`, compiler/src/ngen.trk). Port of
-# tests/native_tests.rs: executables need no C toolchain, print their
+# executables need no C toolchain, print their
 # goldens (tests/cases/native_runs/, recorded from the retired C backend),
 # and the compiler reaches a byte-identical fixed point. Commands run from
 # the repository root.
@@ -49,6 +49,15 @@ t_native_build_rejects_what_check_rejects() {
         rc_fail "$p: build accepted it"
     done
     [ "$n" -ge 12 ] || fail "only $n inputs"
+}
+
+# Exhaustive matches that cannot run as written are checked only.
+t_native_check_accepts_exhaustive_matches() {
+    local p
+    for p in $(trk_files "$ROOT/tests/native_accept"); do
+        in_repo "$TRACKC" check "$p"
+        rc_ok "$p: check rejected it"
+    done
 }
 
 # Tuples stored in a struct, array, union or tuple, returned, or built in a

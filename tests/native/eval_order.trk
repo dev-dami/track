@@ -1,0 +1,190 @@
+// Operands and call arguments evaluate left to right, and a variable is
+// read at its place in that order (SPEC, "Evaluation order"). Every case
+// reads something a later operand assigns. Expected output is written by
+// hand from that rule.
+struct P {
+    a: i64,
+    b: i64,
+}
+
+fn sub(a: i64, b: i64) -> i64 { return a - b; }
+fn a2(p: i64, q: i64) -> i64 { return p * 5 + q; }
+fn a3(p: i64, q: i64, r: i64) -> i64 { return p * 100 + q * 10 + r; }
+fn mk(a: i64, b: i64) -> P { return P { a: a, b: b }; }
+fn rec(n: i64) -> i64 {
+    if n <= 0 { return 0; }
+    while false {}
+    let mut x = 1;
+    return x + rec(if true { x = 10; n - 1 } else { 0 });
+}
+fn bump(p: &P) -> i64 { with p -> q { q.a = 50; } return 0; }
+
+fn operators(k: i64) -> void {
+    let mut x: i64 = k;
+    print(x - if true { x = 10; 0 } else { 0 });
+    x = k;
+    print(x + if true { x = 10; 2 } else { 0 });
+    x = k;
+    print(x * if true { x = 10; 3 } else { 0 });
+    x = k;
+    print(x & if true { x = 0; 1 } else { 0 });
+    x = k;
+    print(x | if true { x = 100; 2 } else { 0 });
+    x = k;
+    print(x / if true { x = 100; 1 } else { 1 });
+    x = k;
+    print(x << if true { x = 8; 4 } else { 0 });
+    x = k;
+    print(x + if true { x = 7; x } else { 0 });
+    print(x);
+}
+
+fn compound_assign(k: i64) -> void {
+    let mut x: i64 = k;
+    x = x + if true { x = 5; 1 } else { 0 };
+    print(x);
+    x = x - if true { x = 100; 1 } else { 0 };
+    print(x);
+    x = x * if true { x = 100; 3 } else { 0 };
+    print(x);
+}
+
+fn conditions(k: i64) -> void {
+    let mut x: i64 = k;
+    if x < if true { x = 10; 5 } else { 0 } { print(1); } else { print(0); }
+    x = k;
+    if x == if true { x = 10; 1 } else { 0 } { print(1); } else { print(0); }
+    x = k;
+    let c: bool = x >= if true { x = 0; 1 } else { 9 };
+    if c { print(1); } else { print(0); }
+    x = k;
+    if x == 1 && x < if true { x = 10; 5 } else { 0 } { print(1); } else { print(0); }
+}
+
+fn calls(k: i64) -> void {
+    let mut x: i64 = k;
+    print(sub(x, if true { x = 10; 0 } else { 0 }));
+    x = k;
+    print(a2(x, if true { x = 2; 3 } else { 4 }));
+    x = k;
+    print(sub(a2(x, if true { x = 4; 0 } else { 0 }), x));
+    x = k;
+    print(sub(x, sub(x, if true { x = 7; 0 } else { 0 })));
+    x = k;
+    print(a3(x, if true { x = 2; x } else { 0 }, x));
+    x = k;
+    print(a3(x, x, if true { x = 9; 3 } else { 0 }));
+    x = k;
+    let q = mk(x, if true { x = 9; 2 } else { 0 });
+    print(q.a * 10 + q.b);
+    print(rec(1));
+}
+
+fn fields(k: i64) -> void {
+    let mut p = P { a: k, b: 2 };
+    print(p.a - if true { p.a = 10; 0 } else { 0 });
+    print(p.a);
+    p.a = k;
+    print(sub(p.a, if true { p.a = 10; 0 } else { 0 }));
+    p.a = k;
+    if p.a < if true { p.a = 10; 5 } else { 0 } { print(1); } else { print(0); }
+    p.a = k;
+    print(p.a - bump(&p));
+    print(p.a);
+    let mut h = mk(k, 2);
+    print(h.a - if true { h = mk(30, 4); 0 } else { 0 });
+    print(h.a);
+}
+
+fn indexes(k: i64) -> void {
+    let mut a = [k, 20, 30];
+    let mut i: i64 = 0;
+    print(a[i] - if true { i = 1; 0 } else { 0 });
+    i = 0;
+    print(a[i] + if true { i = 2; 0 } else { 0 });
+    i = 0;
+    a[i] = 5;
+    print(a[0]);
+    i = 0;
+    print(a[i + if true { i = 2; 0 } else { 0 }]);
+}
+
+fn primitives(k: i64) -> void {
+    let a = track_i64_collection_new(4);
+    track_i64_collection_push(a, k);
+    track_i64_collection_push(a, 7);
+    let b = track_i64_collection_new(4);
+    track_i64_collection_push(b, 2);
+    track_i64_collection_push(b, 8);
+    let mut v = a;
+    print(track_i64_collection_get(v, if true { v = b; 0 } else { 0 }));
+    v = a;
+    track_i64_collection_set(v, if true { v = b; 0 } else { 0 }, 11);
+    print(track_i64_collection_get(a, 0));
+    print(track_i64_collection_get(b, 0));
+    v = a;
+    track_i64_collection_push(v, if true { v = b; 3 } else { 0 });
+    print(track_i64_collection_len(a));
+    print(track_i64_collection_len(b));
+    // a set in a loop (the handle's length is hoisted): index before value
+    let mut i: i64 = 0;
+    let mut n: i64 = 0;
+    while n < 2 {
+        i = n;
+        track_i64_collection_set(a, i, if true { i = 2; 40 + n } else { 0 });
+        n = n + 1;
+    }
+    print(track_i64_collection_get(a, 0));
+    print(track_i64_collection_get(a, 1));
+    print(track_i64_collection_get(a, 2));
+    let mut s = "abc";
+    print(str_char_at(s, if true { s = "xyz"; 0 } else { s = "q"; 0 }));
+}
+
+// A later argument assigns the earlier local before the nested call.
+// change shadows its parameter without assigning the caller's local.
+fn change(gx: i64) -> i64 { let gx: i64 = gx + 1; return gx; }
+fn outer(gx: i64) -> i64 { return change(gx); }
+fn swap(gv: i64) -> i64 { let gv: i64 = 9; return gv; }
+fn two(a: i64, b: i64) -> i64 { return a * 10 + b; }
+fn sub_noinl(a: i64, b: i64) -> i64 { while false {} return a - b; }
+fn own_local() -> void {
+    while false {}
+    let mut gx: i64 = 10;
+    print(change(2));
+    print(gx);
+}
+
+fn main() -> void {
+    operators(1);
+    compound_assign(1);
+    conditions(1);
+    calls(1);
+    fields(1);
+    indexes(1);
+    primitives(1);
+    let mut gx: i64 = 1;
+    print(sub(gx, change(if true { gx = 2; gx } else { 0 })));
+    gx = 1; print(sub_noinl(gx, change(if true { gx = 2; gx } else { 0 })));
+    gx = 1; print(gx - change(if true { gx = 2; gx } else { 0 }));
+    gx = 1; gx = gx + change(if true { gx = 2; gx } else { 0 }); print(gx);
+    // two levels deep
+    gx = 1; print(gx - outer(if true { gx = 2; gx } else { 0 }));
+    gx = 1; print(two(gx, outer(if true { gx = 2; gx } else { 0 })));
+    // in a `while` condition
+    gx = 1;
+    let mut n: i64 = 0;
+    while gx + change(if true { gx = 2; gx } else { 0 }) < 5 { n = n + 1; if n > 5 { gx = 100; } }
+    print(n);
+    gx = 1; let y = gx - change(if true { gx = 2; gx } else { 0 }); print(y);
+    gx = 1; gx = gx * 10 + change(if true { gx = 2; gx } else { 0 }); print(gx);
+    gx = 1; print((gx + 1) * 100 + change(if true { gx = 2; gx } else { 0 }));
+    // A collection reassigned in the argument of a nested call.
+    let mut gv: i64 = track_i64_collection_new(4);
+    let gw: i64 = track_i64_collection_new(4);
+    track_i64_collection_push(gv, 1);
+    let old = gv;
+    print(two(gv - old, swap(if true { gv = gw; gv } else { 0 })));
+    print(track_i64_collection_len(old));
+    own_local();
+}

@@ -1,0 +1,253 @@
+// Small stack structs whose fields live in slots (scalar replacement), and
+// the shapes that must keep a real cell. Each rejecting function has an
+// accepted twin above it or in it.
+struct V { x: i64, y: i64 }
+struct B { pos: i64, vel: i64, mass: i64, on: bool }
+struct One { n: i64 }
+struct W { inner: V, k: i64 }
+struct S { name: str, k: i64 }
+struct Big { a: i64, b: i64, c: i64, d: i64, e: i64 }
+
+fn add(a: &V, b: &V) -> V {
+    return V { x: a.x + b.x, y: a.y + b.y };
+}
+
+fn swapped(a: &V) -> V {
+    return V { x: a.y, y: a.x };
+}
+
+fn dot(a: &V, b: &V) -> i64 {
+    return a.x * b.x + a.y * b.y;
+}
+
+fn stepb(b: &B) -> B {
+    let v: i64 = (b.vel * 3 + b.mass) % 10007;
+    return B { pos: (b.pos + v) % 1000003, vel: v, mass: b.mass, on: !b.on };
+}
+
+fn pick(b: &B) -> B {
+    if b.on {
+        return B { pos: b.pos + 1, vel: b.vel, mass: b.mass, on: false };
+    }
+    return B { pos: b.pos, vel: b.vel + 1, mass: b.mass, on: true };
+}
+
+fn rec(a: &V, n: i64) -> i64 {
+    if n <= 0 {
+        return a.x + a.y;
+    }
+    return rec(a, n - 1) + a.x + n;
+}
+
+fn keep(a: &V) -> i64 {
+    let v: i64 = track_i64_collection_new(4);
+    track_i64_collection_push(v, a.x);
+    return track_i64_collection_get(v, 0);
+}
+
+fn mk(k: i64) -> V {
+    return V { x: k, y: k * 2 };
+}
+
+fn basic() -> void {
+    let mut a = V { x: 1, y: 2 };
+    let d = V { x: 10, y: 20 };
+    let mut i: i64 = 0;
+    while i < 50 {
+        a = add(&a, &d);
+        a.x = a.x % 65536;
+        a.y = a.y - i;
+        i = i + 1;
+    }
+    print(a.x);
+    print(a.y);
+    print(dot(&a, &d));
+    print(d.x + d.y);
+}
+
+fn alias() -> void {
+    let mut a = V { x: 3, y: 5 };
+    let mut i: i64 = 0;
+    while i < 6 {
+        a = add(&a, &a);
+        a = swapped(&a);
+        i = i + 1;
+    }
+    print(a.x);
+    print(a.y);
+    let mut s = V { x: 1, y: 2 };
+    s = swapped(&s);
+    print(s.x);
+    print(s.y);
+}
+
+fn wrap() -> void {
+    let mut a = V { x: 9223372036854775807, y: -9223372036854775807 };
+    a.x = a.x + 1;
+    a.y = a.y - 2;
+    print(a.x);
+    print(a.y);
+    let one = V { x: 1, y: -1 };
+    a = add(&a, &one);
+    print(a.x % 65536);
+    print(a.y % 65536);
+}
+
+fn fields_full() -> void {
+    let mut b = B { pos: 1, vel: 2, mass: 5, on: false };
+    let mut i: i64 = 0;
+    while i < 1000 {
+        b = stepb(&b);
+        b = pick(&b);
+        i = i + 1;
+    }
+    print(b.pos);
+    print(b.vel);
+    print(b.mass);
+    print(b.on);
+    let u = One { n: 4 };
+    let z = B { pos: 7, vel: 0, mass: 0, on: true };
+    print(u.n + z.pos);
+}
+
+fn recursive() -> void {
+    let mut a = V { x: 0, y: 1 };
+    print(rec(&a, 5));
+    print(a.x);
+    let t = V { x: 2, y: 3 };
+    print(keep(&t));
+}
+
+fn stored() -> void {
+    let mut a = V { x: 1, y: 2 };
+    a.x = 100;
+    let w = W { inner: a, k: 7 };
+    print(w.inner.x);
+    print(w.k);
+    let mut b = V { x: 4, y: 5 };
+    b.y = 50;
+    let arr = [b];
+    print(arr[0].y);
+    print(arr[0].x);
+    let mut c = V { x: 8, y: 9 };
+    c.x = 80;
+    let pair = (c, 1);
+    print(pair.0.x);
+    let mut d = V { x: 31, y: 32 };
+    d.x = d.x + 1;
+    let v: i64 = track_i64_collection_new(4);
+    track_i64_collection_push(v, d.x);
+    d.x = 0;
+    print(track_i64_collection_get(v, 0));
+    print(d.x);
+}
+
+fn copied() -> void {
+    let mut a = V { x: 1, y: 2 };
+    a.x = 9;
+    let t = a;
+    print(t.x);
+    let b = V { x: 1, y: 2 };
+    print(b == b);
+    let c = V { x: 6, y: 7 };
+    let d = mk(c.x);
+    print(d.y);
+}
+
+fn give() -> V {
+    let r = V { x: 11, y: 22 };
+    return r;
+}
+
+fn returned() -> void {
+    let g = give();
+    print(g.x + g.y);
+    let mut h = V { x: 0, y: 0 };
+    h = give();
+    print(h.y);
+}
+
+fn nonscalar() -> void {
+    let s = S { name: "n", k: 3 };
+    print(s.name);
+    print(s.k);
+    let v = V { x: 1, y: 2 };
+    let w = W { inner: v, k: 5 };
+    print(w.inner.y + w.k);
+    let b = Big { a: 1, b: 2, c: 3, d: 4, e: 5 };
+    print(b.a + b.e);
+}
+
+fn lensed() -> void {
+    let mut a = V { x: 2, y: 3 };
+    let mut o = V { x: 5, y: 6 };
+    with o -> p {
+        p.x = p.x + a.x;
+        a.y = a.y + p.y;
+    }
+    print(o.x);
+    print(a.y);
+    let mut q = V { x: 1, y: 1 };
+    with q -> r {
+        r.x = 40;
+    }
+    print(q.x);
+}
+
+fn shadow() -> void {
+    let mut a = V { x: 1, y: 2 };
+    let mut i: i64 = 0;
+    while i < 3 {
+        let a = V { x: i, y: i * 10 };
+        print(a.y);
+        i = i + 1;
+    }
+    a.x = a.x + 1;
+    print(a.x);
+    if i > 0 {
+        let q = V { x: 3, y: 4 };
+        print(q.x);
+    }
+    let q = V { x: 30, y: 40 };
+    print(q.y);
+    let mut j: i64 = 0;
+    for k in 0..4 {
+        let m = V { x: k, y: k };
+        j = j + dot(&m, &m);
+    }
+    print(j);
+}
+
+fn args_by_value(n: i64) -> void {
+    let mut a = V { x: n, y: 2 };
+    a = add(&a, &a);
+    print(a.x + a.y);
+    print(sum3(a.x, a.y, dot(&a, &a)));
+}
+
+fn sum3(a: i64, b: i64, c: i64) -> i64 {
+    return a * 100 + b * 10 + c;
+}
+
+fn main() -> void {
+    basic();
+    alias();
+    wrap();
+    fields_full();
+    recursive();
+    stored();
+    copied();
+    returned();
+    nonscalar();
+    lensed();
+    shadow();
+    args_by_value(4);
+    let mut m = V { x: 1, y: 1 };
+    let mut k: i64 = 0;
+    while k < 10 {
+        m = add(&m, &m);
+        k = k + 1;
+    }
+    print(m.x);
+    print(m.y);
+}

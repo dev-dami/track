@@ -40,7 +40,7 @@ tests/yard/run.sh                       # builds yard with trackc, then tests it
 YARD_BIN=./yard tests/yard/run.sh       # tests an existing binary
 ```
 
-Each case matches a test of the deleted Rust suite (`tests/yard_tests.rs`), named in its header.
+Each case is named in its header after the behaviour it pins.
 
 ## Project Structure
 
@@ -120,7 +120,7 @@ yard run
 
 ### `yard check`
 
-Runs `trackc check` (parsing, type and ownership checking, no codegen) on every source file in the project, in parallel. If those pass, it builds the same image `yard build` would, in a scratch directory. So check fails when build would, for example on a call to a function no module defines:
+Checks (parsing, type and ownership checking, no codegen) each source file on its own, as `yard build` does, so a sibling module's name needs an `import`; then the one image `yard build` links (`trackc check --all-defined`; `main.trk`'s own check covers it when `main.trk` imports every module). Nothing is generated. So check fails when build would, for example on a call to a function no module defines:
 
 ```bash
 yard check

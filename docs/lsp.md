@@ -37,17 +37,47 @@ error inside an imported file is reported on line 1 with that file's
 
 trackc stops at the first error by exiting, so the server never runs the
 checker in-process: every analysis writes the buffer and its path to a
-private scratch directory, `$TMPDIR/trackc-lsp-<tag>`, runs
-`trackc lsp --check <tag>` as a child process (through
-`/proc/$PPID/exe`, so Linux only) and reads the child's output. A checker
-crash becomes a diagnostic, never a dead server.
+private scratch directory, `$TMPDIR/trackc-lsp-<tag>`, forks a checker
+process that writes into that directory, and reads its output. Linux
+only. A checker crash becomes a diagnostic, never a dead server.
 
-- **Time limit.** The child runs under `timeout -k 1 <secs>` (exec'd, so
-  no shell sits in between; a watchdog stands in when coreutils `timeout`
-  is missing). `<secs>` is `$TRACKC_LSP_TIMEOUT`, default 10. A check that
-  runs out of time publishes one diagnostic, `trackc: check timed out
-  after <secs>s`, and the server keeps answering. If the server is killed
-  mid-check, the orphaned child still dies at the limit.
+- **Warm zygote.** For a `.trk` document the checker is forked from a
+  zygote: a child of the server that has lexed and parsed the imports of
+  the buffer (transitively) and then waits. Each check forks it and only
+  parses the buffer before checking the whole program. Before using what
+  was loaded, the checker compares the buffer's import list, how every
+  import resolves, and the inode, size, mtime and ctime of every imported
+  file; on any difference the zygote is replaced. The server keeps one
+  zygote, for the last document checked. It exits when the server does.
+- **Reusing the imports' check.** A helper forked from the zygote runs
+  symbols, the checker and lifecycle inference over the imports once, then
+  checks only the buffer's items on top of that. It does so when the buffer
+  adds only functions and constants, all after its last file import, under
+  names the imports neither declare nor call (nor, for a function, within a
+  "did you mean" distance of a call they leave unresolved). Anything else,
+  and imports whose check fails or warns in the type checker (lifecycle
+  warnings are kept and replayed), takes the full check in the warm zygote.
+  Either way the diagnostics are those of `trackc check`.
+- **Cold check.** A markdown block, and any buffer the zygote cannot
+  serve (an import that is missing, broken or raises warnings, an imported
+  file that changes while it loads, a buffer of 16 MiB or more, a buffer
+  that does not parse when the zygote starts), is checked by a plain fork
+  of the server, which loads everything itself. Both paths print the same
+  diagnostics.
+- **Time limit.** A check gets `$TRACKC_LSP_TIMEOUT` seconds, default 10,
+  once from start to end: the zygote's loading, the warm checker and any
+  cold fallback share one deadline. A check that runs out of time publishes
+  one diagnostic, `trackc: check timed out after <secs>s`, and the server
+  keeps answering.
+- **Processes.** The server waits with `ppoll` for the zygote's reply or
+  for a cold checker to exit. If the deadline expires, the server kills
+  and reaps its own child. Each forked helper closes the editor's input
+  and output and asks Linux to send it `SIGKILL` if its parent dies.
+  Killing the server also stops an idle or loading zygote, a warm check
+  running under it, and any cold check.
+- **Redirect failures.** A checker that cannot open its output files (the
+  scratch directory was removed) does not run; the server publishes
+  `trackc: cannot write to the scratch directory`.
 - **Scratch directory.** `<tag>` is a fresh UUID from
   `/proc/sys/kernel/random/uuid`, and the directory is made with
   `mkdir -m 700`, which refuses any existing path (a planted symlink
@@ -80,7 +110,8 @@ Any LSP client: run the command `trackc` with the argument `lsp`, for
 tests/lsp/run.sh path/to/trackc
 ```
 
-replays the recorded sessions in `tests/lsp/cases/`.
+replays the recorded sessions in `tests/lsp/cases/`. It also checks signal
+handling while an import is blocked on a FIFO (`tests/lsp/signals.sh`).
 `--update` re-records them.
 
 ## Syntax Highlighting

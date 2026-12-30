@@ -1,0 +1,4 @@
+// A `Box<Box<T>>` parameter takes no integer.
+struct Box<T> { val: T }
+fn deep<T>(b: Box<Box<T>>) -> T { return b.val.val; }
+fn main() { print(deep(5)); }

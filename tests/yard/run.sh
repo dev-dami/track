@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/yard/run.sh — behaviour tests for the Track yard (tools/yard/*.trk).
 #
-# Needs no cargo. Each case mirrors one test in tests/yard_tests.rs (named in
+# Needs no C or Rust toolchain. Each case pins one behaviour (named in
 # its header), plus a few CLI cases docs/yard.md describes.
 #
 #   tests/yard/run.sh                 build yard with trackc, then test it
@@ -272,6 +272,119 @@ in_dir "$WORK" "$Y" build >"$WORK/cli.out" 2>&1
 check "no Track.toml" contains "$WORK/cli.out" "No Track.toml found"
 in_dir "$P" "$Y" add >"$WORK/cli.out" 2>&1
 check "add usage" contains "$WORK/cli.out" "Usage: yard add <package>"
+finish
+
+# lint rejects a call to a function no module defines, as build does, and
+# prints the same message; it passes once a module defines it.
+begin lint_catches_undefined
+P="$WORK/lintu/app"
+mkdir -p "$WORK/lintu"
+check "init" "$Y" init "$P"
+echo 'fn helper(x: i32) -> i32 { return x+1; }' >"$P/src/h.trk"
+echo 'fn main() -> void { print(missing(2)); }' >"$P/src/main.trk"
+in_dir "$P" "$Y" lint >"$WORK/lintu.out" 2>&1
+check "lint fails" test $? = 1
+check "lint names the function" contains "$WORK/lintu.out" "undefined function 'missing'"
+echo 'fn missing(x: i32) -> i32 { return x*2; }' >"$P/src/m.trk"
+in_dir "$P" "$Y" lint >"$WORK/lintu2.out" 2>&1
+check "lint passes once defined" test $? = 0
+check "lint reports the pass" contains "$WORK/lintu2.out" "No issues found"
+finish
+
+# lint runs `trackc check` only (one per module, main.trk's with
+# --all-defined covering the image): no `trackc build`, so no codegen, and 12
+# modules stay far under a build. main.trk imports every module here.
+begin lint_skips_codegen
+P="$WORK/nogen/app"
+mkdir -p "$WORK/nogen"
+check "init" "$Y" init "$P"
+for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    echo "fn helper$i(x: i32) -> i32 { return x+$i; }" >"$P/src/h$i.trk"
+done
+{
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo "import \"h$i\";"; done
+    echo 'fn main() -> void { print(helper1(1)+helper12(12)); }'
+} >"$P/src/main.trk"
+LOG="$WORK/nogen/log"
+SHIM="$WORK/nogen/trackc"
+{
+    printf '#!/bin/sh\n'
+    printf 'echo "$@" >> %s\n' "$LOG"
+    printf 'exec %s "$@"\n' "$TRACKC"
+} >"$SHIM"
+chmod +x "$SHIM"
+check "lint (recording trackc)" bash -c "cd '$P' && TRACKC='$SHIM' '$Y' lint"
+check "one trackc call per module" test "$(grep -c '' "$LOG")" = 13
+check "all of them checks" bash -c "! grep -qv '^check ' '$LOG'"
+check "one --all-defined, covering the image" test "$(grep -c -- '^check --all-defined --covers ' "$LOG")" = 1
+check "no build" bash -c "! grep -q '^build' '$LOG'"
+start=$(date +%s%N)
+in_dir "$P" "$Y" lint >/dev/null 2>&1
+elapsed=$(( ($(date +%s%N) - start) / 1000000 ))
+check "lint of 13 modules under 20 s (took ${elapsed} ms)" test "$elapsed" -lt 20000
+finish
+
+# yard check passes exactly when yard build's front end does, with the same
+# first error, on every target.
+first_error() { grep -oE '(error\[E[0-9]+\]|trackc: native): .*' "$1" | head -n 1; }
+agree() { # agree <project> <target> <exit code both must have>
+    local p=$1 t=$2 want=$3 b c
+    rm -rf "$p/target"
+    (cd "$p" && TRACKC_TARGET=$t "$Y" build) >"$WORK/agree.build" 2>&1; b=$?
+    (cd "$p" && TRACKC_TARGET=$t "$Y" check) >"$WORK/agree.check" 2>&1; c=$?
+    check "$t ${p##*/}: build exits $want (got $b)" test $b = "$want"
+    check "$t ${p##*/}: check exits $want (got $c)" test $c = "$want"
+    check "$t ${p##*/}: same error: '$(first_error "$WORK/agree.build")' / '$(first_error "$WORK/agree.check")'" \
+        test "$(first_error "$WORK/agree.build")" = "$(first_error "$WORK/agree.check")"
+}
+app() { # app <name> <main.trk text> [<second module text>]
+    "$Y" init "$WORK/agree/$1" >/dev/null 2>&1
+    printf '%s\n' "$2" >"$WORK/agree/$1/src/main.trk"
+    if [ $# -gt 2 ]; then printf '%s\n' "$3" >"$WORK/agree/$1/src/a.trk"; fi
+}
+mkdir -p "$WORK/agree"
+TARGETS="x86_64-linux x86_64-windows aarch64-macos"
+
+# A @macro named after a runtime emitter entry is a duplicate definition.
+begin check_agrees_macro_clash
+app m_alloc '@macro alloc(x: i64) -> i64 { return x; }
+fn main() -> void { print(alloc(8)); }'
+app m_streq '@macro str_eq(x: i64) -> i64 { return x; }
+fn main() -> void { print(str_eq(8)); }'
+for t in $TARGETS; do
+    agree "$WORK/agree/m_alloc" $t 1
+    agree "$WORK/agree/m_streq" $t 1
+done
+finish
+
+# The target OS layer's externs resolve; another OS's do not.
+begin check_agrees_runtime_externs
+app x_mac 'fn main() -> void { c_write(1, 0, 0); }'
+app x_win 'fn main() -> void { print(GetStdHandle(0 - 11) != 0); }'
+agree "$WORK/agree/x_mac" x86_64-linux 1
+agree "$WORK/agree/x_mac" x86_64-windows 1
+agree "$WORK/agree/x_mac" aarch64-macos 0
+agree "$WORK/agree/x_win" x86_64-linux 1
+agree "$WORK/agree/x_win" x86_64-windows 0
+agree "$WORK/agree/x_win" aarch64-macos 1
+finish
+
+# A sibling module's const or struct is not visible without an import, with
+# or without main.trk importing that module itself.
+begin check_agrees_sibling_names
+app s_const 'fn main() -> void { print(LIMIT); }' 'const LIMIT = 7;'
+app s_struct 'fn main() -> void { let p = P { x: 1 }; print(p.x); }' 'struct P { x: i64 }'
+app s_leaf 'import "a";
+fn main() -> void { print(f()); }' 'fn f() -> i64 { return LIMIT; }'
+printf 'const LIMIT = 7;\n' >"$WORK/agree/s_leaf/src/b.trk"
+app s_ok 'import "a";
+fn main() -> void { print(LIMIT); }' 'const LIMIT = 7;'
+for t in $TARGETS; do
+    agree "$WORK/agree/s_const" $t 1
+    agree "$WORK/agree/s_struct" $t 1
+    agree "$WORK/agree/s_leaf" $t 1
+    agree "$WORK/agree/s_ok" $t 0
+done
 finish
 
 echo

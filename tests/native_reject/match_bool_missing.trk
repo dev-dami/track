@@ -1,0 +1,12 @@
+// A bool match must name both true and false: this one names only true.
+fn to_i(b: bool) -> i64 {
+    let mut out: i64 = 0;
+    match b {
+        true => out = 1,
+    }
+    return out;
+}
+
+fn main() -> void {
+    print(to_i(true));
+}

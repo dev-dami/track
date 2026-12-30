@@ -1,0 +1,3 @@
+// The payload of W::V is an i64, not a tuple.
+union W { V(i64), E }
+fn main() -> void { match W::V(3) { W::V((1, 2)) => print(1), _ => print(0) } }

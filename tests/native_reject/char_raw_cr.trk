@@ -1,0 +1,6 @@
+// A char literal cannot hold a raw carriage return.
+
+fn main() -> i64 {
+    print('');
+    return 0;
+}

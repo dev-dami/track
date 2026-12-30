@@ -1,0 +1,5 @@
+const B = A;
+const A = 42;
+let x = B;
+let y = B;
+print(x + y);

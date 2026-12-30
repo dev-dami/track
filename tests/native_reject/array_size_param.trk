@@ -1,0 +1,13 @@
+// A parameter shadows a constant, so an array type naming one is not constant.
+
+const N = 2;
+
+fn first(N: i64) -> i64 {
+    let a: [i64; N + 1] = [0, 0, 0];
+    return a[0];
+}
+
+fn main() -> i64 {
+    print(first(5));
+    return 0;
+}

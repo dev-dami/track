@@ -1,0 +1,11 @@
+struct P { x: i64 }
+fn main() -> void {
+    let a = P { x: 1 };
+    let mut r = &a;
+    if true {
+        let b = P { x: 2 };
+        let mut i = 0;
+        while i < 3 { if i == 1 { r = &b; break; } i = i + 1; }
+    }
+    print_int(r.x);
+}

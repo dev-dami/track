@@ -1,0 +1,12 @@
+fn show(r: &Str) -> void { print_str(r); }
+fn main() -> void {
+    let s = str_concat("a", "b");
+    let t = str_concat("c", "d");
+    let mut r = &s;
+    for i in 0..2 {
+        for j in 0..2 {
+            if i == j { r = &t; } else { r = &t; }
+        }
+        show(r);
+    }
+}

@@ -1,0 +1,16 @@
+// The match names Color::Red and Color::Green but not Color::Blue, and has
+// no '_' arm: `trackc check` must reject it and name the missing variant.
+enum Color { Red, Green, Blue }
+
+fn code(c: Color) -> i64 {
+    let mut out: i64 = -1;
+    match c {
+        Color::Red => out = 1,
+        Color::Green => out = 2,
+    }
+    return out;
+}
+
+fn main() -> void {
+    print(code(Color::Red));
+}

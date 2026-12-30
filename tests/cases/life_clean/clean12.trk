@@ -1,0 +1,12 @@
+struct Point { x: i64 }
+fn main() -> void {
+    let a = Point { x: 1 };
+    let mut r = &a;
+    let mut i = 0;
+    while i < 2 {
+        print_int(r.x);
+        let b = Point { x: 2 };
+        if i == 1 { r = &b; break; }
+        i = i + 1;
+    }
+}

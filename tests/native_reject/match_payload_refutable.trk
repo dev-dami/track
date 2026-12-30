@@ -1,0 +1,13 @@
+// A literal payload does not cover its variant.
+union Value { Int(i64), Nothing }
+
+fn f(v: Value) -> i64 {
+    let mut o: i64 = 0;
+    match v {
+        Value::Int(0) => o = 1,
+        Value::Nothing => o = 2,
+    }
+    return o;
+}
+
+fn main() -> void { print(f(Value::Int(99))); }

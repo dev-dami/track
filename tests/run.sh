@@ -1,5 +1,5 @@
 #!/bin/bash
-# Cargo-free test runner for Track (trackc, its runtimes, the native
+# Test runner for Track (trackc, its runtimes, the native
 # backend, the bootstrap and the tools).
 #
 #   tests/run.sh [-j N] [-t SECS] [-k] [-l] [PATTERN...]
@@ -89,6 +89,12 @@ while getopts 'j:t:kKlh' opt; do
     esac
 done
 shift $((OPTIND - 1))
+
+# The repository keeps Track code only. One `git ls-files` before the first
+# test, so a stray .py/.rs/.ts fails the run instead of sneaking in.
+if [ "$list" = 0 ]; then
+    "$ROOT/scripts/only_track.sh" || exit 1
+fi
 
 ids=$(
     for f in "$here"/sh/*.sh; do

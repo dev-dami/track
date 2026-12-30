@@ -46,7 +46,7 @@ An **Owned Linear** value has exactly one owner at any point during execution.
 A linear resource is consumed (spent) by:
 1. **Move Assignment**: `let y = x;` transfers ownership from `x` to `y`. `x` transitions to state `Spent`.
 2. **Function Call Transfer**: Passing an owned value into a function parameter transfers ownership to the callee.
-3. **Scope Exit**: Manual frees (`free`, `str_free`, `vec_free`, `file_close`) are rejected, so a resource can never be freed twice or used after a free. The compiler inserts the frees instead: the self-hosted `trackc` infers each allocation's lifecycle and places it on the stack or frees it where its life ends ([docs/lifecycles.md](docs/lifecycles.md)); what it cannot prove dead is reclaimed when the process exits. The Rust bootstrap compiler inserts no frees.
+3. **Scope Exit**: Manual frees (`free`, `str_free`, `vec_free`, `file_close`) are rejected, so a resource can never be freed twice or used after a free. The compiler inserts the frees instead: the self-hosted `trackc` infers each allocation's lifecycle and places it on the stack or frees it where its life ends ([docs/lifecycles.md](docs/lifecycles.md)); what it cannot prove dead is reclaimed when the process exits.
 
 ### Struct Ownership & Field Move Policy
 Structs in Track are moved as **atomic units**. Moving any field or the struct itself consumes the entire struct instance, preventing use-after-free or partial double-destruction.
@@ -72,6 +72,13 @@ with u -> user {
 2. **Non-Escaping Guarantee**: A lens reference (`user`) is valid **only** within the lexical boundaries of the `with` block. It cannot be assigned to an outer variable, returned, or stored in a heap structure.
 3. **Zero Lifetime Annotations**: Lens exclusivity is enforced purely by block scope boundaries without lifetime parameter syntax (`'a`).
 
+What the checker enforces: while the lens is active the target cannot be
+moved, borrowed, read or assigned. The `with` body is a block: bindings made in
+it end with it, borrow states update after each statement, and leaving an inner
+lens releases only that lens's target. A lens writes (`user.age = 1`) only if
+its target is a `let mut` binding, a reference (`&T`) or a writable lens;
+otherwise it is read-only. A lens alias itself is never reassigned (§10).
+
 ---
 
 ## 5. Control-Flow Merge Rules & Loop Back-Edge Propagation
@@ -96,6 +103,11 @@ The ownership state after a loop is the merge of:
 2. the fixed-point state reached through the loop body and back-edge.
 
 A variable is usable after the loop only if the merged state is consistent across all possible iteration counts, including zero iterations. If a variable can be `Active` when the loop is skipped but `Spent` after one or more iterations, the post-loop state is rejected unless the loop body restores the variable on every back-edge path.
+
+A `break` is a second way out of the loop: the state after the loop is the
+join of the normal exit and the state at every `break`, so a value moved on a
+path that breaks is moved after the loop. A `continue` is a back edge: a
+value from outside the loop may not be moved on the way to it.
 
 ---
 
@@ -150,8 +162,8 @@ Generic functions are **templates** monomorphized at call sites.
 - **Syntax**: `fn name<T, U>(x: T, y: U) -> T { ... }`.
 - **Inference**: Type parameters are inferred from argument types (variable bindings, literals). Annotate `let x: i64 = ...` when inference is ambiguous.
 - **Monomorphization**: Each distinct instantiation (`identity<i32>`, `identity<i64>`) produces a mangled concrete function (`identity__Ti32`). Call sites are rewritten; only instances are checked and emitted. No boxing, no runtime cost.
-- **Self-hosted backend**: because every value is a machine word (§11), `trackc` emits one C function per generic template; it behaves exactly like the per-instance functions the former Rust compiler emitted.
-- **Limitations (v0.6.0)**: Generic functions are fully supported. Generic structs (`struct Stack<T>`) header-parsing is reserved for a follow-on; `Stack<T>` as a type argument is not yet monomorphized.
+- **Self-hosted backend**: because every value is a machine word (§11), `trackc` emits one machine-code function per generic template, specialised per instantiation.
+- **Generic structs**: `struct Box<T> { val: T }`, `struct Pair<T, U> { a: T, b: U }`. A type takes all its arguments: `Box<i64>`, `Box<Box<Str>>`; `Box` alone or a wrong count is an error. A literal infers them from its fields (`Box { val: 5 }`) or states them (`Box<i64> { val: 5 }`). Each `Box<X>` is an ordinary struct with `X` for `T`, so moves and drop glue follow `X`: the `Str` in a `Box<Str>` is freed with it. Patterns name the struct without arguments (`Box { val: v }`). Generic functions may take and return `Box<T>`.
 
 ---
 
@@ -163,10 +175,24 @@ destructuring pattern). Mutability belongs to the binding: a later
 out of scope at the end of its block. Parameters, `for` loop variables, and
 lens aliases are immutable. Assigning to an undeclared name is an error.
 
+A top-level `let` binds a local visible only to subsequent top-level
+statements. These statements run before the body of `fn main`. Functions,
+including `main` and generic functions, cannot access those locals. Pass a
+value as an argument or declare a top-level `const`, which is visible in
+functions too.
+
 `for x in a..b { ... }` binds `x` to `a`, `a + 1`, ..., `b - 1`.
 `for x in arr { ... }` binds `x` to each element of the array (or slice)
 `arr` in order; `arr` moves into the loop, so iterate `&arr` to keep using
 it. trackc rejects a scalar iterable (count with `for i in 0..n`).
+
+`break` leaves the innermost `while` or `for`; `continue` starts its next
+iteration (in a `for`, with the next element). There are no labels and no
+`break` with a value. Both must stand as statements of the loop body, or of an
+`if` branch or `match` arm that is itself such a statement, not inside a value
+(`let x = if c { break; } ..`). Neither may leave a `with` block: a loop
+inside a `with` block may jump, a `with` block inside a loop may not be
+jumped out of. The values owned by the scopes a jump leaves are freed there.
 
 ## 11. Runtime Value Model
 
@@ -180,6 +206,41 @@ shift amounts are taken modulo 64, `>>` is logical, and `/` or `%` by zero, or o
 `INT64_MIN` by `-1` (the one quotient that does not fit), traps: stdout is flushed,
 then `SIGFPE` (shell status 136; on Windows exit code `0xC0000094`, STATUS_INTEGER_DIVIDE_BY_ZERO). trackc lowers to static x86-64 Linux executables and links
 the runtime written in Track (`compiler/rt/`); see [docs/bootstrap.md](docs/bootstrap.md).
+
+### Operator Precedence
+
+From tightest to loosest. Binary operators on one row are left associative.
+
+| Level | Operators |
+|---|---|
+| 1 | postfix: `.0`, `.method(..)`, `[..]`, call |
+| 2 | unary `-` `!` `*` `&` `&mut` |
+| 3 | `*` `/` `%` |
+| 4 | `+` `-` |
+| 5 | `<<` `>>` |
+| 6 | `&` |
+| 7 | `^` |
+| 8 | `\|` |
+| 9 | `==` `!=` `<` `>` `<=` `>=` |
+| 10 | `&&` |
+| 11 | `\|\|` |
+| 12 | `..` (does not chain) |
+
+The bitwise levels follow Rust, C and Go: `1 | 2 & 4` is `1 | (2 & 4)`.
+Comparisons are looser than all of them, as in Rust and unlike C, so
+`x & 1 == 1` is `(x & 1) == 1`.
+
+### Evaluation order
+
+Operands, indexes, call arguments, and the elements of array, tuple and struct
+literals (in the order written) are evaluated left to right. A variable or
+field is read at its place in that order, so in
+`x - if c { x = 10; 0 } else { 0 }` the left side is the value `x` had before
+the `if` ran. `&&` and `||` evaluate the right side only when needed. An
+assignment evaluates its right side first, then the target. No optimization,
+inlining included, changes this order. One gap: an owned heap local that a
+later operand reassigns is not kept (the assignment frees it), so do not rely
+on the result of such an expression.
 
 ## 12. Diagnostics & Error Reporting
 

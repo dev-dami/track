@@ -58,34 +58,63 @@ t_winarm_examples_and_trackc_parse() {
 # pair loads is one of the IAT's slots.
 t_winarm_import_calls_load_iat_slots() {
     need_llvm
-    have python3 || skip "python3 not found"
     in_repo "$TRACKC" build --target aarch64-windows examples/stdlib_demo.trk -o "$T/demo.exe"
     rc_ok "build"
     llvm-readobj --coff-imports "$T/demo.exe" >"$T/imp" || fail "llvm-readobj"
     llvm-objdump -d "$T/demo.exe" >"$T/dis" || fail "llvm-objdump"
-    cap python3 -I - "$T/imp" "$T/dis" <<'PY'
-import re, sys
-imp = open(sys.argv[1]).read()
-slots = {}
-for block in imp.split("Import {")[1:]:
-    iat = int(re.search(r"ImportAddressTableRVA: (0x[0-9A-Fa-f]+)", block).group(1), 16)
-    for k, sym in enumerate(re.findall(r"Symbol: (\S+)", block)):
-        slots[0x140000000 + iat + 8 * k] = sym
-lines = open(sys.argv[2]).read().splitlines()
-calls = 0
-for i, l in enumerate(lines):
-    if not re.search(r"\tblr\tx16$", l):
-        continue
-    a = re.search(r"\tadrp\tx16, (0x[0-9a-f]+)$", lines[i - 2])
-    b = re.search(r"\tldr\tx16, \[x16, #(0x[0-9a-f]+)\]$", lines[i - 1])
-    if not a or not b:
-        sys.exit("blr x16 not after adrp + ldr: " + l)
-    slot = int(a.group(1), 16) + int(b.group(1), 16)
-    if slot not in slots:
-        sys.exit("call through 0x%x, not an IAT slot" % slot)
-    calls += 1
-print("ok %d import calls" % calls)
-PY
+    # The IAT slot of every imported symbol is 0x140000000 + its block's
+    # ImportAddressTableRVA + 8 * (its index in that block); every `blr x16`
+    # must sit right after an `adrp x16` + `ldr x16, [x16, #n]` pair that
+    # loads one of those slots.
+    cap awk '
+function hex(s,   i, v) {
+    sub(/^0x/, "", s)
+    v = 0
+    for (i = 1; i <= length(s); i++) v = v * 16 + index("0123456789abcdef", tolower(substr(s, i, 1))) - 1
+    return v
+}
+function slot_key(n) { return sprintf("%.0f", n) }
+function hex0x(n,   h, d) {
+    h = ""
+    while (n > 0) { d = n % 16; h = substr("0123456789abcdef", d + 1, 1) h; n = int(n / 16) }
+    return "0x" (h == "" ? "0" : h)
+}
+FNR == NR {
+    if ($1 == "Import") { nb++; nsym[nb] = 0; next }
+    if (nb == 0) next
+    if ($1 == "ImportAddressTableRVA:") { iat[nb] = hex($2); next }
+    if ($1 == "Symbol:") { nsym[nb]++; sym[nb, nsym[nb]] = $2; next }
+}
+{ line[FNR] = $0 }
+END {
+    for (b = 1; b <= nb; b++)
+        for (k = 1; k <= nsym[b]; k++)
+            slots[slot_key(5368709120 + iat[b] + 8 * (k - 1))] = sym[b, k]
+    calls = 0
+    for (i = 3; i <= FNR; i++) {
+        n = split(line[i], t, "\t")
+        if (n != 3 || t[2] != "blr" || t[3] != "x16") continue
+        na = split(line[i - 2], a, "\t")
+        nl = split(line[i - 1], l, "\t")
+        if (na != 3 || a[2] != "adrp" || a[3] !~ /^x16, 0x[0-9a-f]+$/ ||
+            nl != 3 || l[2] != "ldr" || l[3] !~ /^x16, \[x16, #0x[0-9a-f]+\]$/) {
+            print "blr x16 not after adrp + ldr: " line[i] > "/dev/stderr"
+            exit 1
+        }
+        base = a[3]
+        sub(/^x16, /, "", base)
+        off = l[3]
+        sub(/^.*#/, "", off)
+        sub(/\]$/, "", off)
+        slot = hex(base) + hex(off)
+        if (!(slot_key(slot) in slots)) {
+            print "call through " hex0x(slot) ", not an IAT slot" > "/dev/stderr"
+            exit 1
+        }
+        calls++
+    }
+    print "ok " calls " import calls"
+}' "$T/imp" "$T/dis"
     rc_ok "$OUT"
     has "$OUT" "ok " "verdict"
 }

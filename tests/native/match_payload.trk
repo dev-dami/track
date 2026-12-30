@@ -1,0 +1,117 @@
+// Match arms with refutable payload patterns (card m1): an arm matches only
+// when the tag and every payload sub-pattern match, then its guard runs.
+union Wrap { Flip(bool), N(i64), Empty }
+union Inner { A(i64), B }
+union Outer { In(Inner), Out(i64), Pair((i64, i64)), Two((i64, bool)) }
+struct Point { x: i64, y: i64 }
+union Shape { At(Point), None }
+type Alias = Point;
+type Alias2 = Alias;
+
+fn flip(w: Wrap) -> i64 {
+    match w {
+        Wrap::Flip(true) => return 1,
+        Wrap::Flip(false) => return 2,
+        Wrap::N(0) => return 3,
+        Wrap::N(k) => return 4 + k,
+        Wrap::Empty => return 0
+    }
+}
+
+fn nested(o: Outer) -> i64 {
+    match o {
+        Outer::In(Inner::A(7)) => return 1,
+        Outer::In(Inner::A(n)) => return 100 + n,
+        Outer::In(Inner::B) => return 2,
+        Outer::Out(5) => return 3,
+        Outer::Pair((0, y)) => return 200 + y,
+        Outer::Pair((x, 0)) => return 300 + x,
+        Outer::Two((1, true)) => return 4,
+        Outer::Two((n, true)) => return 400 + n,
+        _ => return 9
+    }
+}
+
+fn shape(s: Shape) -> i64 {
+    match s {
+        Shape::At(Point { x: 0, y }) => return 100 + y,
+        Shape::At(Point { x, y: 0 }) => return 200 + x,
+        Shape::At(Point { x, y }) => return x * 10 + y,
+        Shape::None => return 0
+    }
+}
+
+fn guarded(w: Wrap, lim: i64) -> i64 {
+    match w {
+        Wrap::N(5) if lim > 0 => return 1,
+        Wrap::N(k) if k > lim => return 2,
+        Wrap::N(5) => return 3,
+        Wrap::Flip(true) if lim > 0 => return 4,
+        _ => return 5
+    }
+}
+
+fn order(w: Wrap) -> i64 {
+    match w {
+        Wrap::N(k) => return 10 + k,
+        Wrap::N(1) => return 99,
+        _ => return 8
+    }
+}
+
+fn aliased(p: Point) -> i64 {
+    match p {
+        Alias2 { x: 0, y } => return 100 + y,
+        Alias { x, y } => return x * 10 + y
+    }
+}
+
+fn main() -> void {
+    // the f5b repro: Flip(false) skips the `true` arm; N(3) fails `N(0)` and
+    // binds k = 3 (4 + 3); N(0) takes `N(0)`; the rest hit their own arm
+    print(flip(Wrap::Flip(false)));         // 2
+    print(flip(Wrap::N(3)));                // 7
+    print(flip(Wrap::N(0)));                // 3
+    print(flip(Wrap::Flip(true)));          // 1
+    print(flip(Wrap::Empty));               // 0
+
+    // nested variants: inner tag and inner payload are both tested
+    print(nested(Outer::In(Inner::A(7))));  // 1: A(7)
+    print(nested(Outer::In(Inner::A(8))));  // 108: binding arm
+    print(nested(Outer::In(Inner::B)));     // 2: not an A at all
+    print(nested(Outer::Out(5)));           // 3
+    print(nested(Outer::Out(6)));           // 9: no Out arm fits, `_`
+    // tuple payloads, literal mixed with binding
+    print(nested(Outer::Pair((0, 4))));     // 204: first is 0
+    print(nested(Outer::Pair((6, 0))));     // 306: second is 0
+    print(nested(Outer::Pair((0, 0))));     // 200: first arm in order wins
+    print(nested(Outer::Pair((1, 2))));     // 9
+    // a second tuple payload, int and bool both literal or mixed
+    print(nested(Outer::Two((1, true))));     // 4
+    print(nested(Outer::Two((2, true))));     // 402: first word is not 1
+    print(nested(Outer::Two((1, false))));    // 9: second word is not true
+
+    // struct patterns with literal fields, inside a variant
+    print(shape(Shape::At(Point { x: 0, y: 3 })));  // 103
+    print(shape(Shape::At(Point { x: 4, y: 0 })));  // 204
+    print(shape(Shape::At(Point { x: 4, y: 3 })));  // 43
+    print(shape(Shape::None));                      // 0
+
+    // guards run only after the whole pattern matched
+    print(guarded(Wrap::N(5), 1));          // 1: N(5) and lim > 0
+    print(guarded(Wrap::N(6), 1));          // 2: not 5, 6 > 1
+    print(guarded(Wrap::N(5), 0));          // 2: guard 1 false, 5 > 0
+    print(guarded(Wrap::N(5), 9));          // 1: lim > 0
+    print(guarded(Wrap::N(5), -1));         // 2: 5 > -1
+    print(guarded(Wrap::N(0), 0));          // 5: falls to `_`
+    print(guarded(Wrap::Flip(true), 1));    // 4
+    print(guarded(Wrap::Flip(false), 1));   // 5: pattern fails before guard
+
+    // first match wins: the binding arm precedes `N(1)`
+    print(order(Wrap::N(1)));               // 11
+    print(order(Wrap::Empty));              // 8
+
+    // a struct pattern naming an alias tests and binds like the struct
+    print(aliased(Point { x: 0, y: 5 }));   // 105
+    print(aliased(Point { x: 2, y: 3 }));   // 23
+}

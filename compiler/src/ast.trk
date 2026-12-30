@@ -24,7 +24,7 @@ const K_INDEX = 10;     // a = target, b = index expression
 const K_SLICE = 11;     // a = target, b = start (-1), c = end (-1)
 const K_RANGE = 12;     // a = start, b = end
 const K_ADDR = 13;      // a = target
-const K_SINIT = 14;     // a = type name, b = [field name, value]*
+const K_SINIT = 14;     // a = type name, b = [field name, value]*, c = `Name<..>` type (-1)
 const K_LENS = 15;      // a = target name, b = lens name, c = body
 const K_CALL = 16;      // a = callee name, b = arguments
 const K_IF = 17;        // a = condition, b = then body, c = else body
@@ -43,9 +43,13 @@ const K_LETD = 29;      // a = pattern, b = mutable, c = value
 const K_ENUM = 30;      // a = name, b = underlying type (-1), c = [name, value (-1)]*
 const K_UNION = 31;     // a = name, b = [name, payload type (-1)]*
 const K_MATCH = 32;     // a = target, b = [pattern, guard (-1), body]*
-const K_STRUCT = 33;    // a = name, b = [field name, type]*
+const K_STRUCT = 33;    // a = name, b = [field name, type]*, c = type parameters (-1);
+                        // an instance has c = type arguments, d = its template
 const K_FIELD = 34;     // a = target, b = field name
 const K_EXTERN = 35;    // a = name, b = library text, c = [name, type]*, d = return type (-1), e = symbol text (`as "sym"`, -1: the name)
+const K_BREAK = 36;     // leave the innermost loop
+const K_CONTINUE = 37;  // next iteration of the innermost loop
+const K_ARRAY_REP = 38; // a = [value] (one element), b = count of copies
 
 // Patterns
 const P_IDENT = 40;     // a = name
@@ -60,9 +64,9 @@ const T_PRIM = 50;      // a = primitive code (PRIM_*)
 const T_PTR = 51;       // a = inner
 const T_REF = 52;       // a = inner
 const T_SLICE = 53;     // a = inner
-const T_ARRAY = 54;     // a = inner, b = length
+const T_ARRAY = 54;     // a = inner, b = length (an expression node while parsing), c = that expression once folded
 const T_TUPLE = 55;     // a = element types
-const T_CUSTOM = 56;    // a = name
+const T_CUSTOM = 56;    // a = name, b = type arguments (-1)
 
 const PRIM_U8 = 1;
 const PRIM_I8 = 2;
@@ -91,6 +95,7 @@ const OP_BAND = 14;
 const OP_BOR = 15;
 const OP_SHL = 16;
 const OP_SHR = 17;
+const OP_BXOR = 18;
 
 // Unary operators
 const OP_NEG = 1;
@@ -134,6 +139,8 @@ fn nc(c: i64, n: i64) -> i64 { return vget(cx(c, CX_NODES), n * N_WIDTH + 3); }
 fn nd(c: i64, n: i64) -> i64 { return vget(cx(c, CX_NODES), n * N_WIDTH + 4); }
 fn ne(c: i64, n: i64) -> i64 { return vget(cx(c, CX_NODES), n * N_WIDTH + 5); }
 fn npos(c: i64, n: i64) -> i64 { return vget(cx(c, CX_NODES), n * N_WIDTH + 6); }
+fn nc_set(c: i64, n: i64, v: i64) -> i64 { return vset(cx(c, CX_NODES), n * N_WIDTH + 3, v); }
+fn nb_set(c: i64, n: i64, v: i64) -> i64 { return vset(cx(c, CX_NODES), n * N_WIDTH + 2, v); }
 
 fn prim_type(c: i64, code: i64) -> i64 {
     return node1(c, T_PRIM, code, -1);
@@ -151,4 +158,10 @@ fn is_prim(c: i64, ty: i64, code: i64) -> bool {
 
 fn is_comparison_op(op: i64) -> bool {
     return op >= OP_EQ && op <= OP_GTE;
+}
+
+// An operator that answers with a bool: it compares its operands or combines
+// their truth, so their integer does not come through.
+fn is_bool_op(op: i64) -> bool {
+    return is_comparison_op(op) || op == OP_AND || op == OP_OR;
 }

@@ -1,0 +1,3 @@
+// An i32 is never a struct.
+struct P { x: i64 }
+fn main() -> void { let z: i32 = 42; match z { P { x: 1 } => print(1), _ => print(0) } }

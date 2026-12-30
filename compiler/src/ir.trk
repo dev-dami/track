@@ -1,0 +1,1509 @@
+// ir.trk — the lowered IR (docs/aot.md): each function as basic blocks of
+// three-address instructions over virtual registers. Lowered from the
+// checked AST after `life_place_program`; `trackc build` does not use it yet.
+
+import "base";
+import "ast";
+import "symbols";
+import "life";
+
+// An instruction is IR_W words [op, dst, a, b, c]; dst is -1 when it
+// defines nothing. `args` is (offset, count) into the argument pool.
+const IR_W = 5;
+const IR_CONST = 1;    // a = value
+const IR_STR = 2;      // a = literal text
+const IR_COPY = 3;     // a = vreg
+const IR_BIN = 4;      // a = OP_*, b, c = vregs
+const IR_UN = 5;       // a = OP_*, b = vreg
+const IR_FIELD = 6;    // a = base, b = field name
+const IR_SETFIELD = 7; // a = base, b = field name, c = value
+const IR_INDEX = 8;    // a = base, b = index (bounds checked)
+const IR_SETINDEX = 9; // a = base, b = index, c = value
+const IR_LOAD = 10;    // a = base, b = word offset
+const IR_STORE = 11;   // a = base, b = word offset, c = value
+const IR_ALLOC = 12;   // a = PL_*, b, c = args (the cell's words)
+const IR_CALL = 13;    // a = callee name, b, c = args
+const IR_FREE = 14;    // a = vreg, b = HK_*, 0 cell, -1 cell and children
+const IR_JMP = 15;     // a = block
+const IR_BR = 16;      // a = condition, b = block if true, c = if false
+const IR_RET = 17;     // a = vreg or -1
+
+// Lowering state, one vector reused for every function.
+const IS_INS = 0;    // instructions
+const IS_ARGS = 1;   // argument pool
+const IS_BLK = 2;    // (start, end) instruction index per block
+const IS_CUR = 3;    // open block, -1 after a terminator
+const IS_NREG = 4;
+const IS_BOUND = 5;  // scope stack: (name, previous NI_CVAR)
+const IS_AUTO = 6;   // (vreg, site) heap-autofree locals in scope
+const IS_TEMPS = 7;  // (consumer node, vreg, site) temporaries not yet freed
+const IS_UNL = 8;    // count of constructs left unlowered
+const IS_RETS = 9;   // the function returns a value
+const IS_NPARAM = 10;
+const IS_LOOPS = 11; // stack of (exit block, next block, IS_AUTO mark)
+const IS_JOWN = 12;  // (site, vreg) of locals some jump frees
+const IS_SLOTS = 13;
+
+fn ir_new_reg(s: i64) -> i64 {
+    let r = vget(s, IS_NREG);
+    vset(s, IS_NREG, r + 1);
+    return r;
+}
+
+fn ir_new_block(s: i64) -> i64 {
+    let blocks = vget(s, IS_BLK);
+    let id = vlen(blocks) / 2;
+    vpush(blocks, -1);
+    vpush(blocks, -1);
+    return id;
+}
+
+fn ir_begin(s: i64, b: i64) -> i64 {
+    vset(vget(s, IS_BLK), b * 2, vlen(vget(s, IS_INS)) / IR_W);
+    return vset(s, IS_CUR, b);
+}
+
+// Append an instruction; code after a terminator opens an unreachable block.
+fn ir_emit(s: i64, op: i64, dst: i64, a: i64, b: i64, d: i64) -> i64 {
+    if vget(s, IS_CUR) < 0 {
+        ir_begin(s, ir_new_block(s));
+    }
+    let ins = vget(s, IS_INS);
+    vpush(ins, op);
+    vpush(ins, dst);
+    vpush(ins, a);
+    vpush(ins, b);
+    vpush(ins, d);
+    if op >= IR_JMP {
+        vset(vget(s, IS_BLK), vget(s, IS_CUR) * 2 + 1, vlen(ins) / IR_W);
+        vset(s, IS_CUR, -1);
+    }
+    return dst;
+}
+
+// Emit a value-producing instruction into a fresh register.
+fn ir_val(s: i64, op: i64, a: i64, b: i64, d: i64) -> i64 {
+    return ir_emit(s, op, ir_new_reg(s), a, b, d);
+}
+
+fn ir_const(s: i64, v: i64) -> i64 { return ir_val(s, IR_CONST, v, -1, -1); }
+
+// Fall into block `b` from the open block, if there is one.
+fn ir_jmp(s: i64, b: i64) -> i64 {
+    if vget(s, IS_CUR) >= 0 {
+        ir_emit(s, IR_JMP, -1, b, -1, -1);
+    }
+    return 0;
+}
+
+fn ir_copy_to(s: i64, dst: i64, v: i64) -> i64 {
+    if vget(s, IS_CUR) >= 0 {
+        ir_emit(s, IR_COPY, dst, v, -1, -1);
+    }
+    return dst;
+}
+
+fn ir_list_op(s: i64, op: i64, a: i64, vals: i64) -> i64 {
+    let pool = vget(s, IS_ARGS);
+    let at = vlen(pool);
+    let mut i: i64 = 0;
+    while i < vlen(vals) {
+        vpush(pool, vget(vals, i));
+        i = i + 1;
+    }
+    return ir_val(s, op, a, at, vlen(vals));
+}
+
+fn ir_call_text(c: i64, s: i64, name: i64, vals: i64) -> i64 {
+    return ir_list_op(s, IR_CALL, intern(c, name), vals);
+}
+
+// --------------------------------------------------------------- scopes
+
+fn ir_bind(c: i64, s: i64, name: i64, v: i64) -> i64 {
+    let bound = vget(s, IS_BOUND);
+    vpush(bound, name);
+    vpush(bound, ni(c, name, NI_CVAR));
+    return ni_set(c, name, NI_CVAR, v);
+}
+
+fn ir_scope_end(c: i64, s: i64, mark: i64) -> i64 {
+    let bound = vget(s, IS_BOUND);
+    while vlen(bound) > mark {
+        let prev = vpop(bound);
+        ni_set(c, vpop(bound), NI_CVAR, prev);
+    }
+    return 0;
+}
+
+// --------------------------------------------------------------- frees
+
+// The FREE kind of allocation site `n`.
+fn ir_free_kind(c: i64, n: i64) -> i64 {
+    let hk = life_auto_handle(c, n);
+    if hk > 0 {
+        return hk;
+    }
+    if life_auto_deep(c, n) {
+        return -1;
+    }
+    return 0;
+}
+
+fn ir_free(c: i64, s: i64, v: i64, site: i64) -> i64 {
+    return ir_emit(s, IR_FREE, -1, v, ir_free_kind(c, site), -1);
+}
+
+// Free the autofree locals from IS_AUTO index `from` on, newest first.
+fn ir_frees(c: i64, s: i64, from: i64) -> i64 {
+    let auto = vget(s, IS_AUTO);
+    let mut i = vlen(auto) - 2;
+    while i >= from {
+        ir_free(c, s, vget(auto, i), vget(auto, i + 1));
+        i = i - 2;
+    }
+    return 0;
+}
+
+// Node `n` left its value in `v`: free the temporaries `n` consumes, then
+// keep `v` for its own consumer when the plan makes it a temporary.
+fn ir_temps(c: i64, s: i64, n: i64, v: i64) -> i64 {
+    let temps = vget(s, IS_TEMPS);
+    let k = nk(c, n);
+    if k == K_CALL || k == K_MACROCALL {
+        let mut i: i64 = 0;
+        while i < vlen(temps) {
+            if vget(temps, i) == n {
+                ir_free(c, s, vget(temps, i + 1), vget(temps, i + 2));
+                vset(temps, i, -1);
+            }
+            i = i + 3;
+        }
+        while vlen(temps) > 0 && vget(temps, vlen(temps) - 3) == -1 {
+            vtrunc(temps, vlen(temps) - 3);
+        }
+    }
+    let consumer = life_temp_of(c, n);
+    if consumer == n {
+        ir_free(c, s, v, n);
+    } else if consumer >= 0 && life_place_of(c, n) != PL_STACK {
+        vpush(temps, consumer);
+        vpush(temps, v);
+        vpush(temps, n);
+    }
+    return v;
+}
+
+// --------------------------------------------------------------- values
+
+// Whether evaluating `n` may assign a local (so an earlier operand that is
+// a variable's register must be copied first).
+fn ir_may_assign(c: i64, n: i64) -> bool {
+    if n < 0 {
+        return false;
+    }
+    let k = nk(c, n);
+    if k == K_INT || k == K_BOOL || k == K_STR || k == K_VAR || k == K_BREAK || k == K_CONTINUE {
+        return false;
+    }
+    if k == K_ARRAY_REP {
+        return ir_may_assign(c, list_at(c, na(c, n), 0));
+    }
+    if k == K_BIN {
+        return ir_may_assign(c, nb(c, n)) || ir_may_assign(c, nc(c, n));
+    }
+    if k == K_UN {
+        return ir_may_assign(c, nb(c, n));
+    }
+    if k == K_FIELD || k == K_TINDEX || k == K_ADDR {
+        return ir_may_assign(c, na(c, n));
+    }
+    if k == K_INDEX {
+        return ir_may_assign(c, na(c, n)) || ir_may_assign(c, nb(c, n));
+    }
+    if k == K_CALL {
+        let args = nb(c, n);
+        let mut i: i64 = 0;
+        while i < list_len(c, args) {
+            if ir_may_assign(c, list_at(c, args, i)) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+    return true;
+}
+
+// Register `v` is a heap-autofree local.
+fn ir_is_auto(s: i64, v: i64) -> bool {
+    let auto = vget(s, IS_AUTO);
+    let mut i: i64 = 0;
+    while i < vlen(auto) {
+        if vget(auto, i) == v {
+            return true;
+        }
+        i = i + 2;
+    }
+    return false;
+}
+
+// Evaluate `nodes` (a vector of AST nodes) in order into registers.
+fn ir_operands(c: i64, s: i64, nodes: i64) -> i64 {
+    let out = vnew();
+    let mut i: i64 = 0;
+    while i < vlen(nodes) {
+        let mut v = ir_expr(c, s, vget(nodes, i));
+        let mut j = i + 1;
+        while j < vlen(nodes) && !ir_may_assign(c, vget(nodes, j)) {
+            j = j + 1;
+        }
+        // (a heap-autofree local is read late, as in ngen's ng_clobbers:
+        // the assignment frees the cell a copy would point to)
+        if j < vlen(nodes) && !ir_is_auto(s, v) {
+            v = ir_val(s, IR_COPY, v, -1, -1);
+        }
+        vpush(out, v);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Every `step`th node of list `l` from index `from`.
+fn ir_nodes(c: i64, l: i64, from: i64, step: i64) -> i64 {
+    let out = vnew();
+    let mut i = from;
+    while i < list_len(c, l) {
+        vpush(out, list_at(c, l, i));
+        i = i + step;
+    }
+    return out;
+}
+
+fn ir_pair(x: i64, y: i64) -> i64 {
+    let out = vnew();
+    vpush(out, x);
+    vpush(out, y);
+    return out;
+}
+
+fn ir_unlowered(s: i64) -> i64 {
+    vset(s, IS_UNL, vget(s, IS_UNL) + 1);
+    return ir_const(s, 0);
+}
+
+fn ir_alloc(c: i64, s: i64, n: i64, words: i64) -> i64 {
+    let mut place = life_place_of(c, n);
+    if place == PL_NONE {
+        place = PL_HEAP;
+    }
+    return ir_list_op(s, IR_ALLOC, place, words);
+}
+
+fn ir_var(c: i64, s: i64, n: i64) -> i64 {
+    let name = na(c, n);
+    let local = ni(c, name, NI_CVAR);
+    if local >= 0 {
+        return local;
+    }
+    if is_qualified(c, name) {
+        if !is_variant(c, name) {
+            return ir_unlowered(s);
+        }
+        let disc = variant_disc(c, name);
+        if is_payload_variant(c, name) {
+            return ir_temps(c, s, n, ir_alloc(c, s, n, ir_pair(ir_const(s, disc), ir_const(s, 0))));
+        }
+        return ir_const(s, disc);
+    }
+    if ni(c, name, NI_CONSTOK) == 1 {
+        return ir_const(s, ni(c, name, NI_CONSTVAL));
+    }
+    if ni(c, name, NI_CONSTOK) == 3 {
+        return ir_expr(c, s, nb(c, ni(c, name, NI_CONST)));
+    }
+    return ir_unlowered(s);
+}
+
+fn ir_call(c: i64, s: i64, n: i64) -> i64 {
+    let name = na(c, n);
+    let vals = ir_operands(c, s, ir_nodes(c, nb(c, n), 0, 1));
+    if is_qualified(c, name) && is_variant(c, name) {
+        let disc = ir_const(s, variant_disc(c, name));
+        if !is_payload_variant(c, name) {
+            return disc;
+        }
+        let words = vnew();
+        vpush(words, disc);
+        let mut i: i64 = 0;
+        while i < vlen(vals) {
+            vpush(words, vget(vals, i));
+            i = i + 1;
+        }
+        return ir_temps(c, s, n, ir_alloc(c, s, n, words));
+    }
+    let mut target = name;
+    if ni(c, name, NI_FN) < 0 {
+        target = last_segment(c, name);
+    }
+    return ir_temps(c, s, n, ir_list_op(s, IR_CALL, target, vals));
+}
+
+fn ir_struct_init(c: i64, s: i64, n: i64) -> i64 {
+    let fields = nb(c, n);
+    let vals = ir_operands(c, s, ir_nodes(c, fields, 1, 2));
+    let words = vnew();
+    vpush(words, ir_const(s, struct_tag(c, na(c, n))));
+    let decl = struct_def(c, na(c, n));
+    if decl < 0 {
+        let mut j: i64 = 0;
+        while j < vlen(vals) {
+            vpush(words, vget(vals, j));
+            j = j + 1;
+        }
+    } else {
+        // the cell is [tag, fields in declaration order]; unnamed ones are 0
+        let order = nb(c, decl);
+        let mut f: i64 = 0;
+        while f < list_len(c, order) {
+            let mut v: i64 = -1;
+            let mut k: i64 = 0;
+            while k < vlen(vals) {
+                if list_at(c, fields, k * 2) == list_at(c, order, f) {
+                    v = vget(vals, k);
+                }
+                k = k + 1;
+            }
+            if v < 0 {
+                v = ir_const(s, 0);
+            }
+            vpush(words, v);
+            f = f + 2;
+        }
+    }
+    return ir_temps(c, s, n, ir_alloc(c, s, n, words));
+}
+
+// Branch to `t` or `f` on condition `n`, short-circuiting `&&`, `||`, `!`.
+fn ir_cond(c: i64, s: i64, n: i64, t: i64, f: i64) -> i64 {
+    let k = nk(c, n);
+    if k == K_BIN && (na(c, n) == OP_AND || na(c, n) == OP_OR) {
+        let mid = ir_new_block(s);
+        if na(c, n) == OP_AND {
+            ir_cond(c, s, nb(c, n), mid, f);
+        } else {
+            ir_cond(c, s, nb(c, n), t, mid);
+        }
+        ir_begin(s, mid);
+        return ir_cond(c, s, nc(c, n), t, f);
+    }
+    if k == K_UN && na(c, n) == OP_NOT {
+        return ir_cond(c, s, nb(c, n), f, t);
+    }
+    let v = ir_expr(c, s, n);
+    return ir_emit(s, IR_BR, -1, v, t, f);
+}
+
+// A block's statements in their own scope; returns the last one's value
+// (`want`), else -1.
+fn ir_block(c: i64, s: i64, body: i64, want: bool) -> i64 {
+    let mark = vlen(vget(s, IS_BOUND));
+    let amark = vlen(vget(s, IS_AUTO));
+    let n = list_len(c, body);
+    let mut v: i64 = -1;
+    let mut i: i64 = 0;
+    while i < n {
+        if want && i + 1 == n {
+            v = ir_expr(c, s, list_at(c, body, i));
+        } else {
+            ir_stmt(c, s, list_at(c, body, i));
+        }
+        i = i + 1;
+    }
+    if want && n == 0 {
+        v = ir_const(s, 0);
+    }
+    if vlen(vget(s, IS_AUTO)) > amark {
+        // the value is read before the locals that may hold it go
+        if want {
+            v = ir_val(s, IR_COPY, v, -1, -1);
+        }
+        if vget(s, IS_CUR) >= 0 {
+            ir_frees(c, s, amark);
+        }
+        vtrunc(vget(s, IS_AUTO), amark);
+    }
+    ir_scope_end(c, s, mark);
+    return v;
+}
+
+fn ir_if(c: i64, s: i64, n: i64, want: bool) -> i64 {
+    let mut r: i64 = -1;
+    if want {
+        r = ir_new_reg(s);
+    }
+    let then_b = ir_new_block(s);
+    let else_b = ir_new_block(s);
+    let end_b = ir_new_block(s);
+    ir_cond(c, s, na(c, n), then_b, else_b);
+    let mut side: i64 = 0;
+    while side < 2 {
+        let mut body = nb(c, n);
+        if side == 0 {
+            ir_begin(s, then_b);
+        } else {
+            ir_begin(s, else_b);
+            body = nc(c, n);
+        }
+        let v = ir_block(c, s, body, want);
+        if want {
+            ir_copy_to(s, r, v);
+        }
+        ir_jmp(s, end_b);
+        side = side + 1;
+    }
+    ir_begin(s, end_b);
+    return r;
+}
+
+fn ir_while(c: i64, s: i64, n: i64) -> i64 {
+    let head = ir_new_block(s);
+    let body = ir_new_block(s);
+    let exit = ir_new_block(s);
+    ir_jmp(s, head);
+    ir_begin(s, head);
+    ir_cond(c, s, na(c, n), body, exit);
+    ir_begin(s, body);
+    ir_loop_begin(s, exit, head);
+    ir_block(c, s, nb(c, n), false);
+    ir_loop_end(s);
+    ir_jmp(s, head);
+    return ir_begin(s, exit);
+}
+
+fn ir_for(c: i64, s: i64, n: i64) -> i64 {
+    let iter = nb(c, n);
+    let i = ir_new_reg(s);
+    let mut arr: i64 = -1;
+    let mut end: i64 = -1;
+    if nk(c, iter) == K_RANGE {
+        let v = ir_operands(c, s, ir_pair(na(c, iter), nb(c, iter)));
+        ir_copy_to(s, i, vget(v, 0));
+        end = ir_val(s, IR_COPY, vget(v, 1), -1, -1);
+    } else {
+        // an array `[length, elements...]`
+        arr = ir_val(s, IR_COPY, ir_expr(c, s, iter), -1, -1);
+        end = ir_val(s, IR_LOAD, arr, 0, -1);
+        ir_emit(s, IR_CONST, i, 0, -1, -1);
+    }
+    let head = ir_new_block(s);
+    let body = ir_new_block(s);
+    let exit = ir_new_block(s);
+    ir_jmp(s, head);
+    ir_begin(s, head);
+    ir_emit(s, IR_BR, -1, ir_val(s, IR_BIN, OP_LT, i, end), body, exit);
+    ir_begin(s, body);
+    let mark = vlen(vget(s, IS_BOUND));
+    if arr < 0 {
+        ir_bind(c, s, na(c, n), ir_val(s, IR_COPY, i, -1, -1));
+    } else {
+        ir_bind(c, s, na(c, n), ir_val(s, IR_INDEX, arr, i, -1));
+    }
+    let next = ir_new_block(s);
+    ir_loop_begin(s, exit, next);
+    ir_block(c, s, nc(c, n), false);
+    ir_loop_end(s);
+    ir_scope_end(c, s, mark);
+    ir_jmp(s, next);
+    ir_begin(s, next);
+    if vget(s, IS_CUR) >= 0 {
+        ir_emit(s, IR_BIN, i, OP_ADD, i, ir_const(s, 1));
+    }
+    ir_jmp(s, head);
+    return ir_begin(s, exit);
+}
+
+// ------------------------------------------------------------- patterns
+
+fn ir_load(s: i64, base: i64, word: i64) -> i64 {
+    return ir_val(s, IR_LOAD, base, word, -1);
+}
+
+// Go on when `v` equals `want`, else to block `fail`.
+fn ir_expect(s: i64, v: i64, want: i64, fail: i64) -> i64 {
+    let next = ir_new_block(s);
+    ir_emit(s, IR_BR, -1, ir_val(s, IR_BIN, OP_EQ, v, want), next, fail);
+    return ir_begin(s, next);
+}
+
+fn ir_pattern_test(c: i64, s: i64, p: i64, v: i64, fail: i64) -> i64 {
+    let pk = nk(c, p);
+    if pk == P_LIT {
+        let lit = na(c, p);
+        let want = ir_expr(c, s, lit);
+        if nk(c, lit) == K_STR {
+            let next = ir_new_block(s);
+            ir_emit(s, IR_BR, -1, ir_call_text(c, s, "str_eq", ir_pair(v, want)), next, fail);
+            return ir_begin(s, next);
+        }
+        return ir_expect(s, v, want, fail);
+    }
+    if pk == P_VARIANT {
+        let vname = variant_name(c, na(c, p), nb(c, p));
+        let mut disc: i64 = 0;
+        if is_variant(c, vname) {
+            disc = variant_disc(c, vname);
+        }
+        let mut tag = v;
+        if is_payload_union(c, na(c, p)) {
+            tag = ir_load(s, v, 0);
+        }
+        ir_expect(s, tag, ir_const(s, disc), fail);
+        if is_payload_union(c, na(c, p)) && pattern_proven(c, p) {
+            let subs = nc(c, p);
+            let mut i: i64 = 0;
+            while i < list_len(c, subs) {
+                if ng_testable(c, list_at(c, subs, i)) {
+                    ir_pattern_test(c, s, list_at(c, subs, i), ir_load(s, v, i + 1), fail);
+                }
+                i = i + 1;
+            }
+        }
+        return 0;
+    }
+    if pk == P_TUPLE {
+        let pats = na(c, p);
+        let mut i: i64 = 0;
+        while i < list_len(c, pats) {
+            let sub = list_at(c, pats, i);
+            if nk(c, sub) != P_IDENT && nk(c, sub) != P_WILD {
+                ir_pattern_test(c, s, sub, ir_load(s, v, i), fail);
+            }
+            i = i + 1;
+        }
+        return 0;
+    }
+    if pk == P_STRUCT {
+        let decl = pattern_struct_def(c, p);
+        if decl < 0 {
+            return 0;
+        }
+        ir_expect(s, ir_load(s, v, 0), ir_const(s, struct_tag(c, na(c, decl))), fail);
+        let fields = nb(c, p);
+        let mut i: i64 = 0;
+        while i < list_len(c, fields) {
+            let idx = struct_field_index(c, decl, list_at(c, fields, i));
+            let sub = list_at(c, fields, i + 1);
+            if idx >= 0 && nk(c, sub) != P_IDENT && nk(c, sub) != P_WILD {
+                ir_pattern_test(c, s, sub, ir_load(s, v, idx + 1), fail);
+            }
+            i = i + 2;
+        }
+    }
+    return 0;
+}
+
+fn ir_bind_pattern(c: i64, s: i64, p: i64, v: i64) -> i64 {
+    let pk = nk(c, p);
+    if pk == P_IDENT {
+        return ir_bind(c, s, na(c, p), ir_val(s, IR_COPY, v, -1, -1));
+    }
+    if pk == P_TUPLE {
+        let pats = na(c, p);
+        let mut i: i64 = 0;
+        while i < list_len(c, pats) {
+            ir_bind_pattern(c, s, list_at(c, pats, i), ir_load(s, v, i));
+            i = i + 1;
+        }
+    } else if pk == P_VARIANT {
+        let bindings = nc(c, p);
+        let mut i: i64 = 0;
+        while i < list_len(c, bindings) {
+            let mut sub = v;
+            if is_payload_union(c, na(c, p)) {
+                sub = ir_load(s, v, i + 1);
+            }
+            ir_bind_pattern(c, s, list_at(c, bindings, i), sub);
+            i = i + 1;
+        }
+    } else if pk == P_STRUCT && pattern_struct_def(c, p) >= 0 {
+        let fields = nb(c, p);
+        let mut i: i64 = 0;
+        while i < list_len(c, fields) {
+            let idx = struct_field_index(c, pattern_struct_def(c, p), list_at(c, fields, i));
+            if idx >= 0 {
+                ir_bind_pattern(c, s, list_at(c, fields, i + 1), ir_load(s, v, idx + 1));
+            }
+            i = i + 2;
+        }
+    }
+    return 0;
+}
+
+fn ir_match(c: i64, s: i64, n: i64) -> i64 {
+    let m = ir_val(s, IR_COPY, ir_expr(c, s, na(c, n)), -1, -1);
+    let r = ir_new_reg(s);
+    let end = ir_new_block(s);
+    let arms = nb(c, n);
+    let mut i: i64 = 0;
+    while i < list_len(c, arms) {
+        let fail = ir_new_block(s);
+        let guard = list_at(c, arms, i + 1);
+        ir_pattern_test(c, s, list_at(c, arms, i), m, fail);
+        let mark = vlen(vget(s, IS_BOUND));
+        ir_bind_pattern(c, s, list_at(c, arms, i), m);
+        if guard >= 0 {
+            let body = ir_new_block(s);
+            ir_cond(c, s, guard, body, fail);
+            ir_begin(s, body);
+        }
+        ir_copy_to(s, r, ir_expr(c, s, list_at(c, arms, i + 2)));
+        ir_jmp(s, end);
+        ir_scope_end(c, s, mark);
+        ir_begin(s, fail);
+        i = i + 3;
+    }
+    ir_emit(s, IR_CONST, r, 0, -1, -1);
+    ir_jmp(s, end);
+    ir_begin(s, end);
+    return r;
+}
+
+// ----------------------------------------------------------- statements
+
+// The lens name is the target's register for the block, whose last value
+// is the lens's (ngen's ng_lens).
+fn ir_lens(c: i64, s: i64, n: i64, want: bool) -> i64 {
+    let mark = vlen(vget(s, IS_BOUND));
+    let target = ni(c, na(c, n), NI_CVAR);
+    if target >= 0 {
+        ir_bind(c, s, nb(c, n), target);
+    }
+    let v = ir_block(c, s, nc(c, n), want);
+    ir_scope_end(c, s, mark);
+    return v;
+}
+
+fn ir_let(c: i64, s: i64, n: i64) -> i64 {
+    let value = nd(c, n);
+    let v = ir_val(s, IR_COPY, ir_expr(c, s, value), -1, -1);
+    ir_bind(c, s, na(c, n), v);
+    if life_place_of(c, value) == PL_AUTO {
+        let auto = vget(s, IS_AUTO);
+        vpush(auto, v);
+        vpush(auto, value);
+    }
+    if life_jump_owned(c, value) {
+        vpush(vget(s, IS_JOWN), value);
+        vpush(vget(s, IS_JOWN), v);
+    }
+    return v;
+}
+
+fn ir_letd(c: i64, s: i64, n: i64) -> i64 {
+    let pattern = na(c, n);
+    let value = nc(c, n);
+    if nk(c, value) == K_TUPLE && nk(c, pattern) == P_TUPLE && list_len(c, na(c, value)) == list_len(c, na(c, pattern)) {
+        // `let (a, b) = (x, y)` binds the elements and makes no cell
+        let vals = ir_operands(c, s, ir_nodes(c, na(c, value), 0, 1));
+        let mut i: i64 = 0;
+        while i < vlen(vals) {
+            ir_bind_pattern(c, s, list_at(c, na(c, pattern), i), vget(vals, i));
+            i = i + 1;
+        }
+        return 0;
+    }
+    return ir_bind_pattern(c, s, pattern, ir_expr(c, s, value));
+}
+
+fn ir_assign(c: i64, s: i64, n: i64) -> i64 {
+    let target = na(c, n);
+    let k = nk(c, target);
+    let mut v = ir_expr(c, s, nb(c, n));
+    if k != K_VAR {
+        // as ngen's ng_temp before ng_assign_place: the target's
+        // subexpressions may assign the variable `v` came from
+        v = ir_val(s, IR_COPY, v, -1, -1);
+    }
+    if k == K_VAR {
+        let local = ni(c, na(c, target), NI_CVAR);
+        if local < 0 {
+            return ir_unlowered(s);
+        }
+        let auto = vget(s, IS_AUTO);
+        let mut i: i64 = 0;
+        while i < vlen(auto) {
+            if vget(auto, i) == local {
+                // `x = v` on a heap-autofree local frees the old cell
+                ir_free(c, s, local, vget(auto, i + 1));
+            }
+            i = i + 2;
+        }
+        return ir_copy_to(s, local, v);
+    }
+    if k == K_FIELD {
+        let base = ir_expr(c, s, na(c, target));
+        ir_emit(s, IR_SETFIELD, -1, base, nb(c, target), v);
+    } else if k == K_TINDEX {
+        let base = ir_expr(c, s, na(c, target));
+        ir_emit(s, IR_STORE, -1, base, nb(c, target), v);
+    } else if k == K_INDEX {
+        let at = ir_operands(c, s, ir_pair(na(c, target), nb(c, target)));
+        ir_emit(s, IR_SETINDEX, -1, vget(at, 0), vget(at, 1), v);
+    } else {
+        return ir_unlowered(s);
+    }
+    return v;
+}
+
+fn ir_return(c: i64, s: i64, n: i64) -> i64 {
+    let value = na(c, n);
+    let mut v: i64 = -1;
+    if value >= 0 {
+        v = ir_expr(c, s, value);
+    }
+    if vlen(vget(s, IS_AUTO)) > 0 {
+        if v >= 0 {
+            v = ir_val(s, IR_COPY, v, -1, -1);
+        }
+        ir_frees(c, s, 0);
+    }
+    if vget(s, IS_RETS) == 0 {
+        v = -1;
+    }
+    ir_emit(s, IR_RET, -1, v, -1, -1);
+    return 0;
+}
+
+fn ir_loop_begin(s: i64, exit: i64, next: i64) -> i64 {
+    let loops = vget(s, IS_LOOPS);
+    vpush(loops, exit);
+    vpush(loops, next);
+    return vpush(loops, vlen(vget(s, IS_AUTO)));
+}
+
+fn ir_loop_end(s: i64) -> i64 {
+    let loops = vget(s, IS_LOOPS);
+    return vtrunc(loops, vlen(loops) - 3);
+}
+
+// The frees jump `n` has of its own (as ngen's ng_jump_owned).
+fn ir_jump_owned(c: i64, s: i64, n: i64) -> i64 {
+    let out = life_jump_frees(c);
+    let own = vget(s, IS_JOWN);
+    let mut i = vlen(out) - 5;
+    while i >= 0 {
+        if vget(out, i) == n {
+            let mut j = vlen(own) - 2;
+            while j >= 0 && vget(own, j) != vget(out, i + 1) {
+                j = j - 2;
+            }
+            if j >= 0 {
+                let mut kind = vget(out, i + 2);
+                if kind == 0 && vget(out, i + 3) == 1 {
+                    kind = -1;
+                }
+                ir_emit(s, IR_FREE, -1, vget(own, j + 1), kind, -1);
+            }
+        }
+        i = i - 5;
+    }
+    return 0;
+}
+
+// `break` / `continue`: the body's autofree locals go, and what else is
+// still owned, then the jump.
+fn ir_loop_jump(c: i64, s: i64, n: i64) -> i64 {
+    let k = nk(c, n);
+    let loops = vget(s, IS_LOOPS);
+    let at = vlen(loops) - 3;
+    ir_frees(c, s, vget(loops, at + 2));
+    ir_jump_owned(c, s, n);
+    let mut to = vget(loops, at);
+    if k == K_CONTINUE {
+        to = vget(loops, at + 1);
+    }
+    ir_emit(s, IR_JMP, -1, to, -1, -1);
+    return 0;
+}
+
+// A statement: its value is unused.
+fn ir_stmt(c: i64, s: i64, n: i64) -> i64 {
+    let k = nk(c, n);
+    if k == K_LET {
+        return ir_let(c, s, n);
+    }
+    if k == K_IF {
+        return ir_if(c, s, n, false);
+    }
+    if k == K_WHILE {
+        return ir_while(c, s, n);
+    }
+    if k == K_FOR {
+        return ir_for(c, s, n);
+    }
+    if k == K_RETURN {
+        return ir_return(c, s, n);
+    }
+    if k == K_BREAK || k == K_CONTINUE {
+        return ir_loop_jump(c, s, n);
+    }
+    if k == K_LETD {
+        return ir_letd(c, s, n);
+    }
+    if k == K_LENS {
+        return ir_lens(c, s, n, false);
+    }
+    if k == K_FN || k == K_USE || k == K_CONST || k == K_TYPEDEF || k == K_MACRODEF
+        || k == K_ENUM || k == K_UNION || k == K_STRUCT || k == K_EXTERN {
+        return 0; // a declaration in a body produces no code
+    }
+    return ir_expr(c, s, n);
+}
+
+fn ir_expr(c: i64, s: i64, n: i64) -> i64 {
+    let k = nk(c, n);
+    if k == K_INT || k == K_BOOL {
+        return ir_const(s, na(c, n));
+    }
+    if k == K_STR {
+        return ir_val(s, IR_STR, na(c, n), -1, -1);
+    }
+    if k == K_VAR {
+        return ir_var(c, s, n);
+    }
+    if k == K_BIN {
+        let op = na(c, n);
+        if op == OP_AND || op == OP_OR {
+            let r = ir_new_reg(s);
+            let t = ir_new_block(s);
+            let f = ir_new_block(s);
+            let end = ir_new_block(s);
+            ir_cond(c, s, n, t, f);
+            ir_begin(s, t);
+            ir_emit(s, IR_CONST, r, 1, -1, -1);
+            ir_jmp(s, end);
+            ir_begin(s, f);
+            ir_emit(s, IR_CONST, r, 0, -1, -1);
+            ir_jmp(s, end);
+            ir_begin(s, end);
+            return r;
+        }
+        let v = ir_operands(c, s, ir_pair(nb(c, n), nc(c, n)));
+        return ir_val(s, IR_BIN, op, vget(v, 0), vget(v, 1));
+    }
+    if k == K_UN {
+        return ir_val(s, IR_UN, na(c, n), ir_expr(c, s, nb(c, n)), -1);
+    }
+    if k == K_ADDR {
+        return ir_expr(c, s, na(c, n));
+    }
+    if k == K_CALL || k == K_MACROCALL {
+        return ir_call(c, s, n);
+    }
+    if k == K_FIELD {
+        return ir_val(s, IR_FIELD, ir_expr(c, s, na(c, n)), nb(c, n), -1);
+    }
+    if k == K_TINDEX {
+        return ir_load(s, ir_expr(c, s, na(c, n)), nb(c, n));
+    }
+    if k == K_INDEX {
+        let v = ir_operands(c, s, ir_pair(na(c, n), nb(c, n)));
+        return ir_val(s, IR_INDEX, vget(v, 0), vget(v, 1), -1);
+    }
+    if k == K_TUPLE {
+        let vals = ir_operands(c, s, ir_nodes(c, na(c, n), 0, 1));
+        return ir_temps(c, s, n, ir_alloc(c, s, n, vals));
+    }
+    if k == K_ARRAY_REP {
+        let val = ir_expr(c, s, list_at(c, na(c, n), 0));
+        let words = vnew();
+        vpush(words, ir_const(s, nb(c, n)));
+        let mut i: i64 = 0;
+        while i < nb(c, n) {
+            vpush(words, val);
+            i = i + 1;
+        }
+        return ir_temps(c, s, n, ir_alloc(c, s, n, words));
+    }
+    if k == K_ARRAY {
+        let vals = ir_operands(c, s, ir_nodes(c, na(c, n), 0, 1));
+        let words = vnew();
+        vpush(words, ir_const(s, vlen(vals)));
+        let mut i: i64 = 0;
+        while i < vlen(vals) {
+            vpush(words, vget(vals, i));
+            i = i + 1;
+        }
+        return ir_temps(c, s, n, ir_alloc(c, s, n, words));
+    }
+    if k == K_SINIT {
+        return ir_struct_init(c, s, n);
+    }
+    if k == K_SLICE {
+        let nodes = vnew();
+        vpush(nodes, na(c, n));
+        if nb(c, n) >= 0 {
+            vpush(nodes, nb(c, n));
+        }
+        if nc(c, n) >= 0 {
+            vpush(nodes, nc(c, n));
+        }
+        let vals = ir_operands(c, s, nodes);
+        let args = vnew();
+        vpush(args, vget(vals, 0));
+        if nb(c, n) >= 0 {
+            vpush(args, vget(vals, 1));
+        } else {
+            vpush(args, ir_const(s, 0));
+        }
+        if nc(c, n) >= 0 {
+            vpush(args, vlast(vals));
+        } else {
+            vpush(args, ir_const(s, -1));
+        }
+        return ir_temps(c, s, n, ir_call_text(c, s, "track_array_slice", args));
+    }
+    if k == K_RANGE {
+        let v = ir_operands(c, s, ir_pair(na(c, n), nb(c, n)));
+        return ir_val(s, IR_BIN, OP_SUB, vget(v, 1), vget(v, 0));
+    }
+    if k == K_IF {
+        return ir_if(c, s, n, true);
+    }
+    if k == K_MATCH {
+        return ir_match(c, s, n);
+    }
+    if k == K_ASSIGN {
+        return ir_assign(c, s, n);
+    }
+    // a statement that ends a block: ngen (ng_gen) leaves the lens block's
+    // value or the `let`'s value in rax, and 0 for the rest
+    if k == K_LENS {
+        return ir_lens(c, s, n, true);
+    }
+    if k == K_LET {
+        return ir_let(c, s, n);
+    }
+    if k == K_LETD || k == K_WHILE || k == K_FOR || k == K_RETURN || k == K_BREAK || k == K_CONTINUE {
+        ir_stmt(c, s, n);
+        return ir_const(s, 0);
+    }
+    if k == K_FN || k == K_MACRODEF || k == K_STRUCT || k == K_ENUM || k == K_UNION || k == K_CONST || k == K_TYPEDEF || k == K_USE || k == K_EXTERN {
+        return ir_const(s, 0);
+    }
+    return ir_unlowered(s);
+}
+
+// ------------------------------------------------------------ functions
+
+// Lower function `f` (node), running the top-level statements `prelude`
+// first when it is `main`.
+fn ir_function(c: i64, s: i64, f: i64, prelude: i64) -> i64 {
+    vtrunc(vget(s, IS_INS), 0);
+    vtrunc(vget(s, IS_ARGS), 0);
+    vtrunc(vget(s, IS_BLK), 0);
+    vtrunc(vget(s, IS_AUTO), 0);
+    vtrunc(vget(s, IS_JOWN), 0);
+    vtrunc(vget(s, IS_TEMPS), 0);
+    vset(s, IS_NREG, 0);
+    let is_main = text_eq(name_text(c, na(c, f)), "main");
+    let ret = nd(c, f);
+    let returns = is_main || (ret >= 0 && !is_prim(c, ret, PRIM_VOID));
+    vset(s, IS_RETS, 0);
+    if returns {
+        vset(s, IS_RETS, 1);
+    }
+    ir_begin(s, ir_new_block(s));
+    let mark = vlen(vget(s, IS_BOUND));
+    let params = nc(c, f);
+    let mut i: i64 = 0;
+    while i < list_len(c, params) {
+        ir_bind(c, s, list_at(c, params, i), ir_new_reg(s));
+        i = i + 2;
+    }
+    vset(s, IS_NPARAM, vget(s, IS_NREG));
+    if prelude >= 0 {
+        let script = vlen(vget(s, IS_BOUND));
+        let mut p: i64 = 0;
+        while p < vlen(prelude) {
+            ir_stmt(c, s, vget(prelude, p));
+            p = p + 1;
+        }
+        ir_scope_end(c, s, script);
+    }
+    let want = returns && !is_main;
+    let v = ir_block(c, s, ne(c, f), want);
+    if vget(s, IS_CUR) >= 0 {
+        let mut r: i64 = -1;
+        if want {
+            r = v;
+        } else if is_main {
+            r = ir_const(s, 0);
+        }
+        ir_emit(s, IR_RET, -1, r, -1, -1);
+    }
+    return ir_scope_end(c, s, mark);
+}
+
+// --------------------------------------------------------------- verify
+
+// The registers instruction `at` (word offset) reads, onto `out`.
+fn ir_uses(s: i64, at: i64, out: i64) -> i64 {
+    let ins = vget(s, IS_INS);
+    let op = vget(ins, at);
+    let a = vget(ins, at + 2);
+    let b = vget(ins, at + 3);
+    let d = vget(ins, at + 4);
+    vtrunc(out, 0);
+    if op == IR_ALLOC || op == IR_CALL {
+        let mut i: i64 = 0;
+        while i < d {
+            vpush(out, vget(vget(s, IS_ARGS), b + i));
+            i = i + 1;
+        }
+        return 0;
+    }
+    if op == IR_BIN {
+        vpush(out, b);
+        return vpush(out, d);
+    }
+    if op == IR_UN {
+        return vpush(out, b);
+    }
+    if op == IR_CONST || op == IR_STR || op == IR_JMP || (op == IR_RET && a < 0) {
+        return 0;
+    }
+    vpush(out, a);
+    if op == IR_INDEX || op == IR_SETINDEX {
+        vpush(out, b);
+    }
+    if op == IR_SETFIELD || op == IR_STORE || op == IR_SETINDEX {
+        vpush(out, d);
+    }
+    return 0;
+}
+
+fn ir_bit(set: i64, base: i64, r: i64) -> bool {
+    return (vget(set, base + r / 64) & (1 << (r % 64))) != 0;
+}
+
+fn ir_bit_set(set: i64, base: i64, r: i64) -> i64 {
+    let at = base + r / 64;
+    return vset(set, at, vget(set, at) | (1 << (r % 64)));
+}
+
+// The blocks instruction `at` can go to, onto `out`.
+fn ir_succs(s: i64, at: i64, out: i64) -> i64 {
+    let ins = vget(s, IS_INS);
+    let op = vget(ins, at);
+    vtrunc(out, 0);
+    if op == IR_JMP {
+        vpush(out, vget(ins, at + 2));
+    } else if op == IR_BR {
+        vpush(out, vget(ins, at + 3));
+        vpush(out, vget(ins, at + 4));
+    }
+    return 0;
+}
+
+// 0 when the function in `s` is well formed, else what is wrong: every
+// block ends in one terminator, edges name real blocks, and every register
+// is defined before its use on every path from the entry.
+fn ir_verify(s: i64) -> i64 {
+    let ins = vget(s, IS_INS);
+    let blocks = vget(s, IS_BLK);
+    let nb = vlen(blocks) / 2;
+    let nreg = vget(s, IS_NREG);
+    let succ = vnew();
+    let mut b: i64 = 0;
+    while b < nb {
+        let start = vget(blocks, b * 2);
+        let end = vget(blocks, b * 2 + 1);
+        if start < 0 || end <= start || end * IR_W > vlen(ins) {
+            return ir_bad("block has no code or no terminator", b);
+        }
+        let mut i = start;
+        while i < end {
+            let op = vget(ins, i * IR_W);
+            if (op >= IR_JMP) != (i + 1 == end) {
+                return ir_bad("block does not end in exactly one terminator", b);
+            }
+            i = i + 1;
+        }
+        ir_succs(s, (end - 1) * IR_W, succ);
+        let mut k: i64 = 0;
+        while k < vlen(succ) {
+            if vget(succ, k) < 0 || vget(succ, k) >= nb {
+                return ir_bad("edge to a block that does not exist", b);
+            }
+            k = k + 1;
+        }
+        b = b + 1;
+    }
+    // forward dataflow: a register is defined at a block's entry when it is
+    // at the exit of every predecessor (the entry block: the parameters)
+    let w = nreg / 64 + 1;
+    let ins_at = vfill(vnew_cap(nb * w + 1), nb * w, -1);
+    let gen = vfill(vnew_cap(nb * w + 1), nb * w, 0);
+    let uses = vnew();
+    let mut q: i64 = 0;
+    while q < w {
+        vset(ins_at, q, 0);
+        q = q + 1;
+    }
+    let mut p: i64 = 0;
+    while p < vget(s, IS_NPARAM) {
+        ir_bit_set(ins_at, 0, p);
+        p = p + 1;
+    }
+    b = 0;
+    while b < nb {
+        let mut i = vget(blocks, b * 2);
+        while i < vget(blocks, b * 2 + 1) {
+            let dst = vget(ins, i * IR_W + 1);
+            if dst >= nreg {
+                return ir_bad("definition of a register that does not exist", b);
+            }
+            if dst >= 0 {
+                ir_bit_set(gen, b * w, dst);
+            }
+            i = i + 1;
+        }
+        b = b + 1;
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        b = 0;
+        while b < nb {
+            ir_succs(s, (vget(blocks, b * 2 + 1) - 1) * IR_W, succ);
+            let mut k: i64 = 0;
+            while k < vlen(succ) {
+                let t = vget(succ, k);
+                let mut j: i64 = 0;
+                while t != 0 && j < w {
+                    let old = vget(ins_at, t * w + j);
+                    let new = old & (vget(ins_at, b * w + j) | vget(gen, b * w + j));
+                    if new != old {
+                        vset(ins_at, t * w + j, new);
+                        changed = true;
+                    }
+                    j = j + 1;
+                }
+                k = k + 1;
+            }
+            b = b + 1;
+        }
+    }
+    b = 0;
+    while b < nb {
+        let mut i = vget(blocks, b * 2);
+        while i < vget(blocks, b * 2 + 1) {
+            ir_uses(s, i * IR_W, uses);
+            let mut k: i64 = 0;
+            while k < vlen(uses) {
+                let r = vget(uses, k);
+                if r < 0 || r >= nreg || !ir_bit(ins_at, b * w, r) {
+                    return ir_bad(text_cat3("v", text_of_int(r), " used before it is defined"), b);
+                }
+                k = k + 1;
+            }
+            let dst = vget(ins, i * IR_W + 1);
+            if dst >= 0 {
+                // this block's own definitions join its entry set as they
+                // happen; the fixed point above already used them
+                ir_bit_set(ins_at, b * w, dst);
+            }
+            i = i + 1;
+        }
+        b = b + 1;
+    }
+    return 0;
+}
+
+fn ir_bad(what: i64, b: i64) -> i64 {
+    return text_cat3(what, " in b", text_of_int(b));
+}
+
+// ----------------------------------------------------------------- dump
+
+fn ir_reg_text(sb: i64, r: i64) -> i64 {
+    sb_byte(sb, 118);
+    return sb_int(sb, r);
+}
+
+fn ir_quote(sb: i64, text: i64) -> i64 {
+    let bytes = text_bytes(text);
+    sb_byte(sb, 34);
+    let mut i: i64 = 0;
+    while i < vlen(bytes) {
+        let x = vget(bytes, i);
+        if x == 34 || x == 92 {
+            sb_byte(sb, 92);
+            sb_byte(sb, x);
+        } else if x >= 32 && x < 127 {
+            sb_byte(sb, x);
+        } else {
+            sb_byte(sb, 92);
+            sb_byte(sb, 48 + (x / 64) % 8);
+            sb_byte(sb, 48 + (x / 8) % 8);
+            sb_byte(sb, 48 + x % 8);
+        }
+        i = i + 1;
+    }
+    return sb_byte(sb, 34);
+}
+
+fn ir_op_text(op: i64) -> i64 {
+    if op == OP_ADD { return "add"; }
+    if op == OP_SUB { return "sub"; }
+    if op == OP_MUL { return "mul"; }
+    if op == OP_DIV { return "div"; }
+    if op == OP_MOD { return "mod"; }
+    if op == OP_EQ { return "eq"; }
+    if op == OP_NEQ { return "ne"; }
+    if op == OP_LT { return "lt"; }
+    if op == OP_GT { return "gt"; }
+    if op == OP_LTE { return "le"; }
+    if op == OP_GTE { return "ge"; }
+    if op == OP_BAND { return "and"; }
+    if op == OP_BOR { return "or"; }
+    if op == OP_BXOR { return "xor"; }
+    if op == OP_SHL { return "shl"; }
+    if op == OP_SHR { return "shr"; }
+    return "?";
+}
+
+fn ir_un_text(op: i64) -> i64 {
+    if op == OP_NEG { return "neg"; }
+    if op == OP_NOT { return "not"; }
+    return "deref";
+}
+
+fn ir_place_text(p: i64) -> i64 {
+    if p == PL_STACK { return "stack"; }
+    if p == PL_RET { return "ret"; }
+    if p == PL_AUTO { return "auto"; }
+    if p == PL_TEMP { return "temp"; }
+    return "heap";
+}
+
+fn ir_free_text(k: i64) -> i64 {
+    if k == HK_STR { return "str"; }
+    if k == HK_VEC { return "vec"; }
+    if k == HK_COLL { return "collection"; }
+    if k == HK_SB { return "builder"; }
+    if k < 0 { return "deep"; }
+    return "cell";
+}
+
+fn ir_args_text(s: i64, sb: i64, off: i64, n: i64) -> i64 {
+    let mut i: i64 = 0;
+    while i < n {
+        if i > 0 {
+            sb_add(sb, ", ");
+        }
+        ir_reg_text(sb, vget(vget(s, IS_ARGS), off + i));
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn ir_word(sb: i64, r: i64) -> i64 {
+    sb_byte(sb, 32);
+    return ir_reg_text(sb, r);
+}
+
+fn ir_target(sb: i64, b: i64) -> i64 {
+    sb_add(sb, " b");
+    return sb_int(sb, b);
+}
+
+fn ir_print_ins(c: i64, s: i64, sb: i64, at: i64) -> i64 {
+    let ins = vget(s, IS_INS);
+    let op = vget(ins, at);
+    let dst = vget(ins, at + 1);
+    let a = vget(ins, at + 2);
+    let b = vget(ins, at + 3);
+    let d = vget(ins, at + 4);
+    sb_add(sb, "  ");
+    if dst >= 0 {
+        ir_reg_text(sb, dst);
+        sb_add(sb, " = ");
+    }
+    if op == IR_CONST {
+        sb_add(sb, "const ");
+        sb_int(sb, a);
+    } else if op == IR_STR {
+        sb_add(sb, "str ");
+        ir_quote(sb, a);
+    } else if op == IR_COPY {
+        sb_add(sb, "copy");
+        ir_word(sb, a);
+    } else if op == IR_BIN {
+        sb_add(sb, ir_op_text(a));
+        ir_word(sb, b);
+        ir_word(sb, d);
+    } else if op == IR_UN {
+        sb_add(sb, ir_un_text(a));
+        ir_word(sb, b);
+    } else if op == IR_FIELD || op == IR_SETFIELD {
+        if op == IR_FIELD {
+            sb_add(sb, "field");
+        } else {
+            sb_add(sb, "setfield");
+        }
+        ir_word(sb, a);
+        sb_add(sb, " .");
+        sb_add(sb, name_text(c, b));
+        if op == IR_SETFIELD {
+            ir_word(sb, d);
+        }
+    } else if op == IR_INDEX || op == IR_SETINDEX {
+        if op == IR_INDEX {
+            sb_add(sb, "index");
+        } else {
+            sb_add(sb, "setindex");
+        }
+        ir_word(sb, a);
+        ir_word(sb, b);
+        if op == IR_SETINDEX {
+            ir_word(sb, d);
+        }
+    } else if op == IR_LOAD || op == IR_STORE {
+        if op == IR_LOAD {
+            sb_add(sb, "load");
+        } else {
+            sb_add(sb, "store");
+        }
+        ir_word(sb, a);
+        sb_byte(sb, 32);
+        sb_int(sb, b);
+        if op == IR_STORE {
+            ir_word(sb, d);
+        }
+    } else if op == IR_ALLOC {
+        sb_add(sb, "alloc ");
+        sb_add(sb, ir_place_text(a));
+        sb_add(sb, " [");
+        ir_args_text(s, sb, b, d);
+        sb_add(sb, "]");
+    } else if op == IR_CALL {
+        sb_add(sb, "call ");
+        sb_add(sb, name_text(c, a));
+        sb_add(sb, "(");
+        ir_args_text(s, sb, b, d);
+        sb_add(sb, ")");
+    } else if op == IR_FREE {
+        sb_add(sb, "free");
+        ir_word(sb, a);
+        sb_byte(sb, 32);
+        sb_add(sb, ir_free_text(b));
+    } else if op == IR_JMP {
+        sb_add(sb, "jmp");
+        ir_target(sb, a);
+    } else if op == IR_BR {
+        sb_add(sb, "br");
+        ir_word(sb, a);
+        ir_target(sb, b);
+        ir_target(sb, d);
+    } else {
+        sb_add(sb, "ret");
+        if a >= 0 {
+            ir_word(sb, a);
+        }
+    }
+    return sb_byte(sb, 10);
+}
+
+fn ir_print(c: i64, s: i64, sb: i64, f: i64) -> i64 {
+    sb_add(sb, "fn ");
+    sb_add(sb, name_text(c, na(c, f)));
+    sb_add(sb, "(");
+    let mut p: i64 = 0;
+    while p < vget(s, IS_NPARAM) {
+        if p > 0 {
+            sb_add(sb, ", ");
+        }
+        ir_reg_text(sb, p);
+        p = p + 1;
+    }
+    sb_add(sb, ")\n");
+    let blocks = vget(s, IS_BLK);
+    let mut b: i64 = 0;
+    while b < vlen(blocks) / 2 {
+        sb_add(sb, "b");
+        sb_int(sb, b);
+        sb_add(sb, ":\n");
+        let mut i = vget(blocks, b * 2);
+        while i < vget(blocks, b * 2 + 1) {
+            ir_print_ins(c, s, sb, i * IR_W);
+            i = i + 1;
+        }
+        b = b + 1;
+    }
+    return 0;
+}
+
+// -------------------------------------------------------------- program
+
+// Lower and verify every function of the loaded program (runtime modules
+// included; they are not printed). Returns (the dump, verify failures,
+// constructs left unlowered); the failures are reported on stderr.
+fn ir_program(c: i64) -> (i64, i64, i64) {
+    let s = vfill(vnew_cap(IS_SLOTS), IS_SLOTS, 0);
+    vset(s, IS_INS, vnew_cap(4096));
+    vset(s, IS_ARGS, vnew());
+    vset(s, IS_BLK, vnew());
+    vset(s, IS_BOUND, vnew());
+    vset(s, IS_AUTO, vnew());
+    vset(s, IS_JOWN, vnew());
+    vset(s, IS_LOOPS, vnew());
+    vset(s, IS_TEMPS, vnew());
+    let items = cx(c, CX_ITEMS);
+    let files = cx(c, CX_ITEMFILE);
+    let root = cx(c, CX_MAINFILE);
+    let prelude = vnew();
+    let mut main_fn: i64 = -1;
+    let mut i: i64 = 0;
+    while i < vlen(items) {
+        let n = vget(items, i);
+        if vget(files, i) == root && nk(c, n) != K_FN && nk(c, n) != K_MACRODEF {
+            vpush(prelude, n);
+        }
+        if nk(c, n) == K_FN && text_eq(name_text(c, na(c, n)), "main") {
+            main_fn = n;
+        }
+        i = i + 1;
+    }
+    let count = vlen(items);
+    if main_fn < 0 {
+        // as ngen: an empty `main` runs the top-level statements
+        vpush(items, node_new(c, K_FN, intern(c, "main"), 0, 0, -1, 0, -1));
+        vpush(files, root);
+    }
+    let sb = sb_new();
+    let mut failures: i64 = 0;
+    let mut j: i64 = 0;
+    while j < vlen(items) {
+        let f = vget(items, j);
+        if nk(c, f) == K_FN || nk(c, f) == K_MACRODEF {
+            let mut pre: i64 = -1;
+            if f == main_fn || j >= count {
+                pre = prelude;
+            }
+            ir_function(c, s, f, pre);
+            let bad = ir_verify(s);
+            if bad != 0 {
+                failures = failures + 1;
+                err(text_cat3("trackc: ir: ", name_text(c, na(c, f)), text_cat3(": ", bad, "\n")));
+            }
+            if !text_starts(vget(cx(c, CX_PATHS), vget(files, j)), "rt/") {
+                ir_print(c, s, sb, f);
+            }
+        }
+        j = j + 1;
+    }
+    return (sb_text(sb), failures, vget(s, IS_UNL));
+}

@@ -1,0 +1,10 @@
+// The annotation names a local, even though its value has the right length.
+struct Box<T> { v: T }
+const N = 1;
+
+fn main() -> i64 {
+    let N = 9;
+    let b: Box<[i64; N]> = Box<[i64; 1]> { v: [3] };
+    print(array_len(&b.v) * 10 + N);
+    return 0;
+}

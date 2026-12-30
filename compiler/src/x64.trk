@@ -203,6 +203,7 @@ fn x_binop(b: i64, op: i64) -> i64 {
     }
     if op == 14 { return x_bytes3(b, 72, 33, 200); }  // and rax, rcx
     if op == 15 { return x_bytes3(b, 72, 9, 200); }   // or rax, rcx
+    if op == 18 { return x_bytes3(b, 72, 49, 200); }  // xor rax, rcx
     if op == 16 { return x_bytes3(b, 72, 211, 224); } // shl rax, cl
     if op == 17 { return x_bytes3(b, 72, 211, 232); } // shr rax, cl
     // comparisons: cmp rax, rcx; setcc al; movzx rax, al
@@ -391,6 +392,19 @@ fn x_imul_ri(b: i64, reg: i64, imm: i64) -> i64 {
     }
     x_byte(b, 105);
     x_byte(b, 192 + ((reg & 7) << 3) + (reg & 7));
+    return x_u32(b, imm);
+}
+
+// imul dst, src, imm (imm8 0x6B or imm32 0x69, sign-extended)
+fn x_imul_rri(b: i64, dst: i64, src: i64, imm: i64) -> i64 {
+    x_byte(b, 72 + ((dst >> 3) << 2) + (src >> 3));
+    if x_fits8(imm) {
+        x_byte(b, 107);
+        x_byte(b, 192 + ((dst & 7) << 3) + (src & 7));
+        return x_byte(b, imm);
+    }
+    x_byte(b, 105);
+    x_byte(b, 192 + ((dst & 7) << 3) + (src & 7));
     return x_u32(b, imm);
 }
 

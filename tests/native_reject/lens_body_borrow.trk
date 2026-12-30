@@ -1,0 +1,10 @@
+// Borrow states update after each statement inside a with block.
+fn main() -> void {
+    let mut o = [0];
+    with o -> l {
+        let a = [1, 2];
+        let r = &a;
+        let b = a;
+        print(r[0] + b[0] + l[0]);
+    }
+}

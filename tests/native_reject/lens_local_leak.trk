@@ -1,0 +1,9 @@
+// A binding made inside a with block ends with the block.
+fn main() -> void {
+    let mut xs = [1, 2];
+    with xs -> view {
+        let inner = 3;
+        print(inner + view[0]);
+    }
+    print(inner);
+}

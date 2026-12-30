@@ -1,4 +1,4 @@
-# Self-hosted compiler (compiler/), part 1. Port of tests/selfhost_tests.rs
+# Self-hosted compiler (compiler/), part 1. Port of the stage0 selfhost suite
 # up to trackc_programs_print_the_expected_output. The Rust suite compared
 # trackc with the Rust stage0 compiler; here trackc is checked alone, against
 # the same expectations (stage0 behaviour of examples/ is frozen in
@@ -119,7 +119,7 @@ $(ctx)"
 t_checkers_agree_on_accepted_and_rejected_programs() {
     local n
     n=$(verdict_dir "$CASES/verdicts") || exit 1
-    eq "$n" 34 "verdict count"
+    eq "$n" 35 "verdict count"
 }
 
 # A constant `/` or `%` that would trap is E0200; trackc must not fold it.
@@ -282,7 +282,7 @@ t_compiler_sources_are_warning_clean() {
 t_trackc_closes_checker_holes() {
     local n
     n=$(verdict_dir "$CASES/trackc_verdicts") || exit 1
-    eq "$n" 46 "verdict count"
+    eq "$n" 62 "verdict count"
 }
 
 # Lifecycle hard errors: exit 1 and the exact first diagnostic line. A case
@@ -301,7 +301,7 @@ t_lifecycle_hard_errors_print_the_catalogue_texts() {
         rc_is 1 "$src"
         eq "$(head -n 1 "$T/.err")" "$(cat "$w")" "$src: first diagnostic line"
     done
-    eq "$n" 19 "case count"
+    eq "$n" 20 "case count"
 }
 
 # Look-alikes of the lifecycle hard errors that are correct.
@@ -312,7 +312,7 @@ t_lifecycle_lookalikes_check_clean() {
         trackc_in "$T" check "$f"
         rc_ok "$(stem "$f") rejected"
     done
-    eq "$n" 10 "case count"
+    eq "$n" 16 "case count"
 }
 
 # A tuple literal that never escapes lives in a stack slot: 20M of them in a
@@ -344,5 +344,5 @@ t_trackc_programs_print_the_expected_output() {
         rc_ok "$s: trackc run"
         out_is "$CASES/run_outputs/$s.out" "$s: wrong output"
     done
-    eq "$n" 10 "case count"
+    eq "$n" 13 "case count"
 }

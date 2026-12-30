@@ -1,5 +1,5 @@
 // rt_smoke.trk — exercises the runtime functions. The output must be the
-// same with runtime/track_runtime.c and with `--rt=track` (compiler/rt/).
+// same with `--rt=track` (compiler/rt/).
 
 fn show(label: i64, v: i64) -> i64 {
     track_out(label);

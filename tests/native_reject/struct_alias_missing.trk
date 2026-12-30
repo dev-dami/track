@@ -1,0 +1,8 @@
+// A literal through a type alias names every field too.
+struct Point { x: i64, y: i64 }
+type Pt = Point;
+
+fn main() -> void {
+    let p = Pt { x: 1 };
+    print(p.x);
+}

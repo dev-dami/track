@@ -24,20 +24,22 @@ const ST_ACTIVE = 0;
 const ST_LOCKED = 1;
 const ST_SPENT = 2;
 
-const VW = 9;
+const VW = 11;
 const V_NAME = 0;
 const V_STATE = 1;
 const V_TYPE = 2;
 const V_MUT = 3;
-const V_LENS = 4;
+const V_LENS = 4;    // 0: not a lens, 1: writable lens, 2: read-only lens
 const V_PREV = 5;
 const V_BORROWS = 6;
 const V_DEAD = 7;
 const V_ORIGIN = 8;  // life.trk: origin set of the value (see life.trk)
+const V_VALUE = 9;   // what is known about the value (`value_type`), or -1
+const V_MAYBE = 10;  // names in V_BORROWS held on some paths only, or -1
 
 // Checker state slots (vector stored in CX_CHK)
 const CK_VARS = 0;
-const CK_LENSLOCK = 1;   // names currently locked by a lens
+const CK_LENSLOCK = 1;   // slots currently locked by a lens
 const CK_LENSCOUNT = 2;  // live lens aliases
 const CK_FLOOR = 3;      // slots below this index are invisible (macro bodies)
 const CK_RET = 4;        // current return type (-1 = none)
@@ -50,7 +52,7 @@ const CK_TY_BOOL = 10;
 const CK_TY_VOID = 11;
 const CK_TY_STRLIT = 12;
 const CK_TY_I64 = 13;
-const CK_NBORROW = 14;   // slots that ever stored provenance
+const CK_NBORROW = 14;   // slots that hold provenance
 const CK_UNDO = 15;      // undo log: (slot, field, old value) triples
 const CK_NLOCKED = 16;   // slots whose state is ST_LOCKED
 const CK_SEEN = 17;      // scratch: per-slot stamp for touched_slots
@@ -61,7 +63,22 @@ const CK_INSTS = 21;     // instantiation keys already queued (see `note_instant
 const CK_PENDING = 22;   // queued instantiations: (fn node, bindings vector) pairs
 const CK_TY_OPAQUE = 23; // stand-in for a generic argument whose type is linear or unknown
 const CK_LIFE = 24;      // life.trk: lifecycle summary table
-const CK_SLOTS = 25;
+const CK_NOSUGGEST = 25; // (name, function count) pairs whose scan found no near name
+const CK_ID_FREE = 26;       // interned names compared on every call:
+const CK_ID_STR_FREE = 27;   // ids are unique per text, so no string compare
+const CK_ID_VEC_FREE = 28;
+const CK_ID_FILE_CLOSE = 29;
+const CK_ID_ABORT = 30;
+const CK_REUSED = 31;    // per name: 1 when some assignment may store a handle in it
+const CK_LOOP = 32;      // the innermost loop being checked (LP_*), -1 outside one
+const CK_JUMPS = 33;     // `break`/`continue` nodes standing as statements of a loop body
+const CK_LIFELOOP = 34;  // life.trk: the innermost loop being walked (LL_*), -1 outside one
+const CK_CONSTSLOTS = 35; // variable slots of the top-level constants
+const CK_TOPLETS = 36;    // names of script locals, for diagnostics after their scope closes
+const CK_SCRIPT = 37;     // checking top-level statements, including their nested blocks
+const CK_IMPORTS = 38;    // single-item std imports: alias name -> exported name
+const CK_WRITTEN = 39;    // per call node: the alias name the rewrite replaced (-1: none)
+const CK_SLOTS = 40;
 
 fn ck(c: i64, slot: i64) -> i64 { return vget(cx(c, CX_CHK), slot); }
 fn ck_set(c: i64, slot: i64, v: i64) -> i64 { return vset(cx(c, CX_CHK), slot, v); }
@@ -75,10 +92,117 @@ fn cfail(c: i64, n: i64, message: i64) -> i64 {
 }
 
 fn quoted(c: i64, name: i64) -> i64 {
-    return text_cat3("'", name_text(c, name), "'");
+    return text_cat3("'", source_name(c, name), "'");
+}
+
+// How many copies a `[value; n]` literal makes, folding its count once and
+// keeping the value in the node so later passes read an integer.
+fn array_rep_count(c: i64, n: i64) -> i64 {
+    let v = nb(c, n);
+    if v >= 0 && v <= MAX_ARRAY_LEN {
+        return v;
+    }
+    let count = size_fold(c, v, npos(c, n), MAX_ARRAY_LEN);
+    if v <= -2 {
+        nc_set(c, n, -2 - v); // the checker looks for locals in it
+    }
+    return nb_set(c, n, count);
+}
+
+// Sizes are folded from the program's constants alone, so a size expression
+// that names a local or parameter (which shadows a constant) is rejected here,
+// where the scope is known.
+fn check_size_expr(c: i64, e: i64, pos: i64) -> i64 {
+    let k = nk(c, e);
+    if k == K_VAR {
+        let name = na(c, e);
+        let slot = lookup(c, name);
+        if slot >= 0 && !is_qualified(c, name) && !is_const_slot(c, slot) {
+            return fail_at(c, pos, "E0200", text_cat3("array size must be a constant expression: ", quoted(c, name), " is a local variable"));
+        }
+    } else if k == K_UN {
+        return check_size_expr(c, nb(c, e), pos);
+    } else if k == K_BIN {
+        check_size_expr(c, nb(c, e), pos);
+        return check_size_expr(c, nc(c, e), pos);
+    }
+    return 0;
+}
+
+// check_size_expr for every array size written in the type `t`.
+fn check_type_sizes(c: i64, t: i64) -> i64 {
+    if t < 0 {
+        return 0;
+    }
+    let k = nk(c, t);
+    if k == T_ARRAY {
+        if nc(c, t) >= 0 {
+            check_size_expr(c, nc(c, t), npos(c, t));
+        }
+        return check_type_sizes(c, na(c, t));
+    }
+    if k == T_PTR || k == T_REF || k == T_SLICE {
+        return check_type_sizes(c, na(c, t));
+    }
+    if k == T_TUPLE || k == T_CUSTOM {
+        // resolve_generics rewrites the name but keeps each use's original
+        // arguments. Check those in this scope, even for a cached instance.
+        let mut types = na(c, t);
+        if k == T_CUSTOM {
+            types = nb(c, t);
+        }
+        let mut i: i64 = 0;
+        while i < list_len(c, types) {
+            check_type_sizes(c, list_at(c, types, i));
+            i = i + 1;
+        }
+    }
+    return 0;
+}
+
+// The slots of top-level constants: every other visible name is a local.
+fn is_const_slot(c: i64, slot: i64) -> bool {
+    let slots = ck(c, CK_CONSTSLOTS);
+    let mut i: i64 = 0;
+    while i < vlen(slots) {
+        if vget(slots, i) == slot {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Whether `v` may be copied, by the rule the move checker applies to a name:
+// `[x; 2]` is accepted exactly when `[x, x]` is.
+fn repeat_is_copy(c: i64, v: i64) -> bool {
+    if nk(c, v) == K_VAR {
+        let slot = lookup(c, na(c, v));
+        if slot >= 0 {
+            return is_copy_name(c, na(c, v), slot);
+        }
+    }
+    // the type a `let` of this value would give its binding
+    let t = infer_type(c, v);
+    if t >= 0 && !ty_is_copy(c, unaliased(c, t)) {
+        return false;
+    }
+    return ty_is_copy(c, unaliased(c, value_type(c, v)));
 }
 
 // ------------------------------------------------------------------ types
+
+// `t` through `type A = B;` aliases, local ones included. References and
+// generic bindings stay as written.
+fn unaliased(c: i64, t: i64) -> i64 {
+    let mut u = t;
+    let mut depth: i64 = 0;
+    while u >= 0 && depth < 32 && nk(c, u) == T_CUSTOM && generic_binding(c, na(c, u)) < 0 && ni(c, na(c, u), NI_TYPEKIND) == 4 {
+        u = ni(c, na(c, u), NI_TYPENODE);
+        depth = depth + 1;
+    }
+    return u;
+}
 
 fn ty_custom(c: i64, text: i64) -> i64 {
     return node1(c, T_CUSTOM, intern(c, text), -1);
@@ -155,7 +279,89 @@ fn struct_name_of(c: i64, t: i64) -> i64 {
     if u < 0 || nk(c, u) != T_CUSTOM || struct_def(c, na(c, u)) < 0 {
         return -1;
     }
-    return na(c, u);
+    return type_canon(c, na(c, u));
+}
+
+// `t` as messages write it.
+fn type_text(c: i64, t: i64) -> i64 {
+    let k = nk(c, t);
+    if t == ck(c, CK_TY_STRLIT) {
+        return "Str";
+    }
+    if k == T_CUSTOM {
+        return source_name(c, na(c, t));
+    }
+    if k == T_REF {
+        return text_cat("&", type_text(c, na(c, t)));
+    }
+    if k == T_SLICE {
+        return text_cat("[]", type_text(c, na(c, t)));
+    }
+    if k == T_ARRAY {
+        return text_cat3(text_cat("[", type_text(c, na(c, t))), "; ", text_cat(text_of_int(nb(c, t)), "]"));
+    }
+    if k == T_PTR {
+        return text_cat3("ptr<", type_text(c, na(c, t)), ">");
+    }
+    if k == T_PRIM {
+        let p = na(c, t);
+        if p == PRIM_U8 { return "u8"; }
+        if p == PRIM_I8 { return "i8"; }
+        if p == PRIM_I32 { return "i32"; }
+        if p == PRIM_U32 { return "u32"; }
+        if p == PRIM_U64 { return "u64"; }
+        if p == PRIM_BOOL { return "bool"; }
+        return "i64";
+    }
+    return "_";
+}
+
+// Whether a value of type `ty` has the declared type that struct or variant
+// pattern `p` names. False when that is not known; a type that `p` can
+// never match is an error. An enum without payloads is a plain integer.
+fn check_pattern_type(c: i64, p: i64, ty: i64) -> bool {
+    let is_struct = nk(c, p) == P_STRUCT;
+    let mut want = na(c, p);
+    if is_struct {
+        want = pattern_canon(c, want);
+    }
+    let kind = ni(c, want, NI_TYPEKIND);
+    let t = ty_unwrap(c, ty);
+    if t < 0 || t == ck(c, CK_TY_UNK) || kind < 1 || kind > 3 {
+        return false;
+    }
+    let k = nk(c, t);
+    let mut wrong = k == T_TUPLE || k == T_ARRAY || k == T_SLICE || is_prim(c, t, PRIM_BOOL) || is_string_type(c, t);
+    if k == T_CUSTOM {
+        if generic_binding(c, na(c, t)) >= 0 {
+            return false;
+        }
+        // `Box { .. }` matched on a `Box<i64>` reads that instance
+        let inst = instance_of(c, t);
+        if is_struct && inst >= 0 && struct_def(c, want) == nd(c, inst) {
+            node_set_a(c, p, na(c, t));
+            return true;
+        }
+        if na(c, t) == want && is_struct == (kind == 3) {
+            return true;
+        }
+        let have = ni(c, na(c, t), NI_TYPEKIND);
+        wrong = wrong || (have >= 1 && have <= 3);
+    }
+    if ty_known_scalar(c, t) && (is_struct || is_payload_union(c, want)) {
+        wrong = true;
+    }
+    if wrong {
+        cfail(c, p, text_cat3("Pattern of ", quoted(c, na(c, p)), text_cat3(" cannot match a value of type '", type_text(c, ty), "'.")));
+    }
+    return false;
+}
+
+// Record that pattern `p` only ever sees values of the type it names
+// (`pattern_proven`). A generic body is checked once per instantiation, but
+// nothing is ever proven about its type parameters, so the marks agree.
+fn mark_proven(c: i64, p: i64) -> i64 {
+    return vset(cx(c, CX_NODES), p * N_WIDTH + 5, 1);
 }
 
 // ----------------------------------------------------- function table
@@ -364,6 +570,42 @@ fn std_exports(c: i64, path: i64) -> i64 {
     return e;
 }
 
+// The namespace a `use` of `path` without an alias gives its exports.
+fn default_namespace(path: i64) -> i64 {
+    let slash = last_slash(path);
+    if slash >= 0 {
+        return str_substr(path, slash + 1, text_len(path) - slash - 1);
+    }
+    return path;
+}
+
+// Whether check_use on `n`, a `use` without alias or export list, would add
+// to the function table or change a return type in it.
+fn use_changes_functions(c: i64, n: i64) -> bool {
+    let path = na(c, n);
+    let norm = normalize_path_text(path);
+    if !builtin_namespace(norm) {
+        return false;
+    }
+    let exports = std_exports(c, norm);
+    let prefix = default_namespace(path);
+    let mut j: i64 = 0;
+    while j < vlen(exports) {
+        let name = intern(c, text_cat3(prefix, "::", vget(exports, j)));
+        if !fn_known(c, name) {
+            return true;
+        }
+        let old = ni(c, name, NI_FNRET);
+        let new = vget(exports, j + 1);
+        // std_exports makes a new pointer type node on every call
+        if old != new && !(old >= 0 && nk(c, old) == T_PTR && nk(c, new) == T_PTR && na(c, old) == na(c, new)) {
+            return true;
+        }
+        j = j + 2;
+    }
+    return false;
+}
+
 // Index of `name` (text) in an exports vector, or -1.
 fn export_index(exports: i64, name: i64) -> i64 {
     let mut i: i64 = 0;
@@ -385,11 +627,6 @@ fn check_use(c: i64, n: i64) -> i64 {
     let exports = std_exports(c, norm);
     let imports = nb(c, n);
     let alias = nc(c, n);
-    let mut default_ns = path;
-    let slash = last_slash(path);
-    if slash >= 0 {
-        default_ns = str_substr(path, slash + 1, text_len(path) - slash - 1);
-    }
     if imports >= 0 {
         let mut i: i64 = 0;
         while i < list_len(c, imports) {
@@ -400,6 +637,11 @@ fn check_use(c: i64, n: i64) -> i64 {
             }
             if alias >= 0 && list_len(c, imports) == 1 {
                 fn_register(c, alias, vget(exports, idx + 1));
+                let aliases = ck(c, CK_IMPORTS);
+                while vlen(aliases) <= alias {
+                    vpush(aliases, -1);
+                }
+                vset(aliases, alias, item);
             } else if alias >= 0 {
                 fn_register(c, intern(c, text_cat3(name_text(c, alias), "::", name_text(c, item))), vget(exports, idx + 1));
             } else {
@@ -409,7 +651,7 @@ fn check_use(c: i64, n: i64) -> i64 {
         }
         return 0;
     }
-    let mut prefix = default_ns;
+    let mut prefix = default_namespace(path);
     if alias >= 0 {
         prefix = name_text(c, alias);
     }
@@ -464,6 +706,10 @@ fn lookup(c: i64, name: i64) -> i64 {
 }
 
 fn declare(c: i64, name: i64, ty: i64, mutable: i64) -> i64 {
+    // Branch and loop bindings disappear before the script scope closes.
+    if ck(c, CK_SCRIPT) == 1 {
+        set_add(ck(c, CK_TOPLETS), name);
+    }
     let v = vars(c);
     let slot = var_count(c);
     vpush(v, name);
@@ -475,6 +721,8 @@ fn declare(c: i64, name: i64, ty: i64, mutable: i64) -> i64 {
     vpush(v, -1);
     vpush(v, 0);
     vpush(v, 0);
+    vpush(v, ty);
+    vpush(v, -1);
     ni_set(c, name, NI_VARSLOT, slot);
     return slot;
 }
@@ -486,7 +734,7 @@ fn kill_slot(c: i64, slot: i64) -> i64 {
         ni_set(c, name, NI_VARSLOT, vf(c, slot, V_PREV));
     }
     vf_set(c, slot, V_DEAD, 1);
-    if vf(c, slot, V_LENS) == 1 {
+    if vf(c, slot, V_LENS) != 0 {
         ck_set(c, CK_LENSCOUNT, ck(c, CK_LENSCOUNT) - 1);
     }
     return 0;
@@ -501,6 +749,9 @@ fn truncate_vars(c: i64, count: i64) -> i64 {
         if vf(c, slot, V_STATE) == ST_LOCKED {
             ck_set(c, CK_NLOCKED, ck(c, CK_NLOCKED) - 1);
         }
+        if vf(c, slot, V_BORROWS) >= 0 {
+            ck_set(c, CK_NBORROW, ck(c, CK_NBORROW) - 1);
+        }
         slot = slot - 1;
     }
     vtrunc(vars(c), count * VW);
@@ -508,7 +759,7 @@ fn truncate_vars(c: i64, count: i64) -> i64 {
 }
 
 // Write a snapshotted field (state, type or borrows) without logging,
-// keeping the locked-slot count in step.
+// keeping the locked-slot and borrowing-slot counts in step.
 fn sraw(c: i64, slot: i64, field: i64, x: i64) -> i64 {
     if field == V_STATE {
         let old = vf(c, slot, V_STATE);
@@ -517,6 +768,13 @@ fn sraw(c: i64, slot: i64, field: i64, x: i64) -> i64 {
         }
         if x == ST_LOCKED {
             ck_set(c, CK_NLOCKED, ck(c, CK_NLOCKED) + 1);
+        }
+    } else if field == V_BORROWS {
+        let had = vf(c, slot, V_BORROWS) >= 0;
+        if had && x < 0 {
+            ck_set(c, CK_NBORROW, ck(c, CK_NBORROW) - 1);
+        } else if !had && x >= 0 {
+            ck_set(c, CK_NBORROW, ck(c, CK_NBORROW) + 1);
         }
     }
     return vf_set(c, slot, field, x);
@@ -626,10 +884,21 @@ fn is_copy_name(c: i64, name: i64, slot: i64) -> bool {
     return ty_is_copy(c, vf(c, slot, V_TYPE));
 }
 
+fn top_let_error(c: i64, n: i64, name: i64) -> i64 {
+    return cfail(c, n, text_cat(quoted(c, name), " is a top-level variable; functions can't use it (pass it as a parameter or make it a const)"));
+}
+
+fn missing_variable(c: i64, n: i64, name: i64) -> i64 {
+    if ck(c, CK_SCRIPT) == 0 && set_has(ck(c, CK_TOPLETS), name) {
+        return top_let_error(c, n, name);
+    }
+    return cfail(c, n, text_cat3("Undeclared variable ", quoted(c, name), "."));
+}
+
 fn read_or_move(c: i64, n: i64, name: i64) -> i64 {
     let slot = lookup(c, name);
     if slot < 0 {
-        return cfail(c, n, text_cat3("Undeclared variable ", quoted(c, name), "."));
+        return missing_variable(c, n, name);
     }
     let st = vf(c, slot, V_STATE);
     if st == ST_SPENT {
@@ -644,11 +913,11 @@ fn read_or_move(c: i64, n: i64, name: i64) -> i64 {
     return 0;
 }
 
-fn lens_locked_name(c: i64, name: i64) -> bool {
+fn lens_locked_slot(c: i64, slot: i64) -> bool {
     let locks = ck(c, CK_LENSLOCK);
     let mut i: i64 = 0;
     while i < vlen(locks) {
-        if vget(locks, i) == name {
+        if vget(locks, i) == slot {
             return true;
         }
         i = i + 1;
@@ -674,12 +943,6 @@ fn update_borrow_states(c: i64) -> i64 {
     }
     let stamp = ck(c, CK_STAMP) + 1;
     ck_set(c, CK_STAMP, stamp);
-    let locks = ck(c, CK_LENSLOCK);
-    let mut l: i64 = 0;
-    while l < vlen(locks) {
-        ni_set(c, vget(locks, l), NI_MARK, stamp);
-        l = l + 1;
-    }
     let mut i = floor;
     while i < n {
         let b = vf(c, i, V_BORROWS);
@@ -695,7 +958,7 @@ fn update_borrow_states(c: i64) -> i64 {
     let mut s = floor;
     while s < n {
         if slot_visible(c, s) {
-            let locked = ni(c, vf(c, s, V_NAME), NI_MARK) == stamp;
+            let locked = ni(c, vf(c, s, V_NAME), NI_MARK) == stamp || lens_locked_slot(c, s);
             let st = vf(c, s, V_STATE);
             if locked && st == ST_ACTIVE {
                 sset(c, s, V_STATE, ST_LOCKED);
@@ -708,12 +971,144 @@ fn update_borrow_states(c: i64) -> i64 {
     return 0;
 }
 
-fn set_borrows(c: i64, slot: i64, prov: i64) -> i64 {
+fn set_borrows(c: i64, slot: i64, prov: i64, maybe: i64) -> i64 {
     sset(c, slot, V_BORROWS, prov);
-    if prov >= 0 {
-        ck_set(c, CK_NBORROW, ck(c, CK_NBORROW) + 1);
-    }
+    sset(c, slot, V_MAYBE, maybe);
     return 0;
+}
+
+// Gives `slot` the borrows of `value`. A name stays "maybe" when every way
+// the value can reach it goes through a reference that only may borrow it.
+fn bind_borrows(c: i64, slot: i64, value: i64) -> i64 {
+    let prov = provenance(c, value, false);
+    let sure = provenance(c, value, true);
+    let maybe = vnew();
+    let mut i: i64 = 0;
+    while i < vlen(prov) {
+        if !prov_has(sure, vget(prov, i)) {
+            prov_add(maybe, vget(prov, i));
+        }
+        i = i + 1;
+    }
+    return set_borrows(c, slot, prov, none_if_empty(maybe));
+}
+
+fn none_if_empty(v: i64) -> i64 {
+    if vlen(v) == 0 {
+        return -1;
+    }
+    return v;
+}
+
+fn prov_len(v: i64) -> i64 {
+    if v < 0 {
+        return 0;
+    }
+    return vlen(v);
+}
+
+fn surely_borrows(prov: i64, maybe: i64, name: i64) -> bool {
+    return prov_has(prov, name) && !prov_has(maybe, name);
+}
+
+// Joins another path's borrows into `slot`: it may borrow what either path
+// left, and surely borrows only what both did. True when that changed it.
+// New vectors: the old ones may still be in the undo log.
+fn join_borrows(c: i64, slot: i64, prov: i64, maybe: i64) -> bool {
+    let cur = vf(c, slot, V_BORROWS);
+    let cur_maybe = vf(c, slot, V_MAYBE);
+    if cur < 0 && prov < 0 {
+        return false;
+    }
+    let both = vnew();
+    if cur >= 0 {
+        prov_merge(both, cur);
+    }
+    if prov >= 0 {
+        prov_merge(both, prov);
+    }
+    let some = vnew();
+    let mut i: i64 = 0;
+    while i < vlen(both) {
+        let name = vget(both, i);
+        if !(surely_borrows(cur, cur_maybe, name) && surely_borrows(prov, maybe, name)) {
+            vpush(some, name);
+        }
+        i = i + 1;
+    }
+    // both sets only grow, so their lengths tell whether anything changed
+    if cur >= 0 && vlen(both) == vlen(cur) && vlen(some) == prov_len(cur_maybe) {
+        return false;
+    }
+    set_borrows(c, slot, both, none_if_empty(some));
+    return true;
+}
+
+// Adds names from a path that says nothing about what is surely borrowed.
+fn widen_borrows(c: i64, slot: i64, prov: i64) -> i64 {
+    let cur = vf(c, slot, V_BORROWS);
+    if prov < 0 {
+        return 0;
+    }
+    let both = vnew();
+    let some = vnew();
+    if cur >= 0 {
+        prov_merge(both, cur);
+    }
+    if vf(c, slot, V_MAYBE) >= 0 {
+        prov_merge(some, vf(c, slot, V_MAYBE));
+    }
+    let mut i: i64 = 0;
+    while i < vlen(prov) {
+        if !prov_has(cur, vget(prov, i)) {
+            prov_add(both, vget(prov, i));
+            prov_add(some, vget(prov, i));
+        }
+        i = i + 1;
+    }
+    return set_borrows(c, slot, both, none_if_empty(some));
+}
+
+// True when `slot` is below `limit` and is the newest live slot of its name:
+// not killed, and not shadowed by a later slot below `limit`. A shadowed
+// slot is dead to name lookup, so its borrows bind nothing. References a
+// branch declares (>= `limit`) end with it and shadow nothing.
+fn slot_live_below(c: i64, slot: i64, limit: i64) -> bool {
+    if vf(c, slot, V_DEAD) == 1 {
+        return false;
+    }
+    let name = vf(c, slot, V_NAME);
+    let mut i = slot + 1;
+    while i < limit {
+        if vf(c, i, V_DEAD) == 0 && vf(c, i, V_NAME) == name {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// True when `slot` is locked only because a merge of paths left some
+// reference maybe borrowing it: no lens holds it, and no live reference
+// below `limit` surely borrows it.
+fn pseudo_locked(c: i64, slot: i64, limit: i64) -> bool {
+    if lens_locked_slot(c, slot) {
+        return false;
+    }
+    let name = vf(c, slot, V_NAME);
+    let mut some = false;
+    let mut i = ck(c, CK_FLOOR);
+    while i < limit {
+        let prov = vf(c, i, V_BORROWS);
+        if prov >= 0 && vf(c, i, V_STATE) != ST_SPENT && slot_live_below(c, i, limit) && prov_has(prov, name) {
+            if !prov_has(vf(c, i, V_MAYBE), name) {
+                return false;
+            }
+            some = true;
+        }
+        i = i + 1;
+    }
+    return some;
 }
 
 // --------------------------------------------------------- type inference
@@ -747,6 +1142,9 @@ fn subst_generic(c: i64, ty: i64, f: i64, args: i64) -> i64 {
     if ty < 0 {
         return -1;
     }
+    if instance_of(c, ty) >= 0 {
+        return subst_instance(c, ty, f, args);
+    }
     if nk(c, ty) == T_CUSTOM {
         let generics = nb(c, f);
         let name = na(c, ty);
@@ -762,7 +1160,7 @@ fn subst_generic(c: i64, ty: i64, f: i64, args: i64) -> i64 {
                     }
                     p = p + 2;
                 }
-                return ck(c, CK_TY_UNK);
+                return bind_through_instance(c, name, f, args);
             }
             g = g + 1;
         }
@@ -780,6 +1178,430 @@ fn subst_generic(c: i64, ty: i64, f: i64, args: i64) -> i64 {
         return node1(c, T_TUPLE, list_end(c, mark), -1);
     }
     return ty;
+}
+
+// The type of generic `name` found inside a `Box<name>` parameter of `f`.
+fn bind_through_instance(c: i64, name: i64, f: i64, args: i64) -> i64 {
+    let params = nc(c, f);
+    let mut p: i64 = 0;
+    while p < list_len(c, params) && p / 2 < list_len(c, args) {
+        let pty = ty_unwrap(c, list_at(c, params, p + 1));
+        if instance_of(c, pty) >= 0 {
+            let r = match_generic(c, name, pty, infer_type(c, list_at(c, args, p / 2)));
+            if r >= 0 {
+                return r;
+            }
+        }
+        p = p + 2;
+    }
+    return ck(c, CK_TY_UNK);
+}
+
+// A generic function's `Box<T>` result at this call.
+fn subst_instance(c: i64, ty: i64, f: i64, args: i64) -> i64 {
+    let generics = nb(c, f);
+    let found = vnew();
+    let mut i: i64 = 0;
+    while i < list_len(c, generics) {
+        vpush(found, subst_generic(c, node1(c, T_CUSTOM, list_at(c, generics, i), -1), f, args));
+        i = i + 1;
+    }
+    let mark = list_begin(c);
+    i = 0;
+    while i < vlen(found) {
+        list_item(c, vget(found, i));
+        i = i + 1;
+    }
+    return subst_params(c, ty, generics, list_end(c, mark), 0);
+}
+
+// ------------------------------------------------------- generic structs
+
+// Name the instance a `Box { .. }` literal builds: each type parameter
+// from the first field value whose declared type mentions it.
+fn sinit_resolve(c: i64, n: i64) -> i64 {
+    if vget(c, CX_GINST) == 0 {
+        return 0;
+    }
+    let s = struct_def(c, na(c, n));
+    if s < 0 || !is_struct_template(c, s) {
+        return 0;
+    }
+    let params = nc(c, s);
+    let decl = nb(c, s);
+    let fields = nb(c, n);
+    let found = vnew();
+    let mut p: i64 = 0;
+    while p < list_len(c, params) {
+        let name = list_at(c, params, p);
+        let mut bound: i64 = -1;
+        let mut i: i64 = 0;
+        while i < list_len(c, fields) && bound < 0 {
+            let idx = struct_field_index(c, s, list_at(c, fields, i));
+            if idx >= 0 {
+                let mut t = infer_type(c, list_at(c, fields, i + 1));
+                if t >= 0 && t == ck(c, CK_TY_STRLIT) {
+                    t = ty_custom(c, "Str");
+                }
+                if t >= 0 && !is_prim(c, t, PRIM_VOID) {
+                    bound = match_generic(c, name, list_at(c, decl, idx * 2 + 1), t);
+                }
+            }
+            i = i + 2;
+        }
+        if bound < 0 {
+            cfail(c, n, text_cat3("Cannot infer type argument ", quoted(c, name), text_cat3(" of struct ", quoted(c, na(c, s)), "; write it as `Name<..> { .. }`.")));
+        }
+        vpush(found, bound);
+        p = p + 1;
+    }
+    let mark = list_begin(c);
+    let mut j: i64 = 0;
+    while j < vlen(found) {
+        list_item(c, vget(found, j));
+        j = j + 1;
+    }
+    return node_set_a(c, n, generic_instance(c, s, list_end(c, mark), 0));
+}
+
+// `let b: Box<i64> = Box { val: 5 };` builds the declared instance.
+fn sinit_adopt(c: i64, value: i64, want: i64) -> i64 {
+    if vget(c, CX_GINST) == 0 || nk(c, value) != K_SINIT {
+        return 0;
+    }
+    let s = struct_def(c, na(c, value));
+    let t = instance_of(c, ty_unwrap(c, want));
+    if s >= 0 && is_struct_template(c, s) && t >= 0 && nd(c, t) == s {
+        node_set_a(c, value, na(c, t));
+    }
+    return 0;
+}
+
+// Each value of an instance literal must fit the field's type.
+fn check_instance_fields(c: i64, n: i64, fields: i64) -> i64 {
+    let s = struct_def(c, na(c, n));
+    if s < 0 || nd(c, s) < 0 {
+        return 0;
+    }
+    let mut i: i64 = 0;
+    while i < list_len(c, fields) {
+        let idx = struct_field_index(c, s, list_at(c, fields, i));
+        if idx >= 0 {
+            let want = list_at(c, nb(c, s), idx * 2 + 1);
+            let have = value_type(c, list_at(c, fields, i + 1));
+            if !type_fits(c, want, have, -1, 0) {
+                cfail(c, list_at(c, fields, i + 1), text_cat3("Field ", quoted(c, list_at(c, fields, i)), text_cat3(text_cat3(" of struct ", quoted(c, na(c, n)), " expects "), type_text(c, want), text_cat3(" but got ", type_text(c, have), "."))));
+            }
+            check_literal_elements(c, list_at(c, fields, i), na(c, n), want, list_at(c, fields, i + 1));
+        }
+        i = i + 2;
+    }
+    return 0;
+}
+
+// Whether `t` is known all the way down: no unknown, no stand-in for a
+// generic argument and no type parameter anywhere inside. An unknown value
+// is typed `i32`, and so is every instance built from one (`B<i32>` is one
+// shared instance), so `i32` never counts as known.
+fn type_fully_known(c: i64, t: i64, depth: i64) -> bool {
+    let u = ty_unwrap(c, t);
+    if u < 0 || depth > 16 || u == ck(c, CK_TY_UNK) || u == ck(c, CK_TY_OPAQUE) {
+        return false;
+    }
+    if is_string_type(c, u) {
+        return true;
+    }
+    let k = nk(c, u);
+    if k == T_PRIM {
+        return na(c, u) != PRIM_VOID && na(c, u) != PRIM_I32;
+    }
+    if k == T_PTR || k == T_SLICE || k == T_ARRAY {
+        return type_fully_known(c, na(c, u), depth + 1);
+    }
+    let mut parts: i64 = -1;
+    if k == T_TUPLE {
+        parts = na(c, u);
+    } else if k == T_CUSTOM && generic_binding(c, na(c, u)) < 0 && ni(c, na(c, u), NI_TYPEKIND) != 0 {
+        let s = struct_def(c, na(c, u));
+        if s < 0 {
+            return true;
+        }
+        if is_struct_template(c, s) {
+            return false;
+        }
+        if nd(c, s) >= 0 {
+            parts = nc(c, s);
+        }
+    } else {
+        return false;
+    }
+    let mut i: i64 = 0;
+    while parts >= 0 && i < list_len(c, parts) {
+        if !type_fully_known(c, list_at(c, parts, i), depth + 1) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Whether a generic struct instance appears in `t`.
+fn holds_instance(c: i64, t: i64, depth: i64) -> bool {
+    let u = ty_unwrap(c, t);
+    if u < 0 || depth > 16 {
+        return false;
+    }
+    if instance_of(c, u) >= 0 {
+        return true;
+    }
+    let k = nk(c, u);
+    if k == T_PTR || k == T_SLICE || k == T_ARRAY {
+        return holds_instance(c, na(c, u), depth + 1);
+    }
+    let mut i: i64 = 0;
+    while k == T_TUPLE && i < list_len(c, na(c, u)) {
+        if holds_instance(c, list_at(c, na(c, u), i), depth + 1) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Whether the type of the instance in `name` was written down rather than
+// inferred: every `let` of the name is annotated or builds `Name<..> { .. }`.
+fn written_instance(c: i64, name: i64) -> bool {
+    let slot = lookup(c, name);
+    if slot < 0 {
+        return false;
+    }
+    if vf(c, slot, V_VALUE) == vf(c, slot, V_TYPE) {
+        return true;
+    }
+    let mut found = false;
+    let mut n: i64 = 0;
+    while n < node_count(c) {
+        if nk(c, n) == K_LET && na(c, n) == name {
+            let value = nd(c, n);
+            if nc(c, n) < 0 && (nk(c, value) != K_SINIT || nc(c, value) < 0) {
+                return false;
+            }
+            found = true;
+        }
+        n = n + 1;
+    }
+    return found;
+}
+
+// A primitive type arithmetic can be done in: an integer, not a bool and not
+// void.
+fn is_integer_type(c: i64, t: i64) -> bool {
+    if t < 0 || nk(c, t) != T_PRIM {
+        return false;
+    }
+    let p = na(c, t);
+    return p != PRIM_BOOL && p != PRIM_VOID;
+}
+
+// An integer literal, a const naming one, or arithmetic on these: an `i32`
+// that was written, not guessed. A comparison, `&&` and `||` answer with a
+// bool instead of the integer their operands hold, and so does anything else
+// typed otherwise than an integer: none of those is known.
+fn known_integer(c: i64, n: i64, depth: i64) -> bool {
+    let k = nk(c, n);
+    if depth > 16 {
+        return false;
+    }
+    if k == K_INT {
+        return true;
+    }
+    if k != K_UN && k != K_BIN && k != K_VAR {
+        return false;
+    }
+    if !is_integer_type(c, value_type(c, n)) {
+        return false;
+    }
+    if k == K_UN {
+        return na(c, n) == OP_NEG && known_integer(c, nb(c, n), depth + 1);
+    }
+    if k == K_BIN {
+        return !is_bool_op(na(c, n)) && known_integer(c, nb(c, n), depth + 1) && known_integer(c, nc(c, n), depth + 1);
+    }
+    let slot = lookup(c, na(c, n));
+    let item = ni(c, na(c, n), NI_CONST);
+    return item >= 0 && slot >= 0 && is_const_slot(c, slot) && known_integer(c, nb(c, item), depth + 1);
+}
+
+// The value type of `n` is fully known, and so is every value it is built
+// from: `Box { val: vec_get(v, 0) }` only guesses its `T`. With `mixed`,
+// known elements of an array or tuple literal need not agree. An integer
+// expression written from literals and consts is known. A branch is not: its locals are not declared yet, so
+// asking for its type would resolve a struct literal too early.
+fn value_fully_known(c: i64, n: i64, mixed: bool) -> bool {
+    let k = nk(c, n);
+    let mut parts: i64 = -1;
+    let mut i: i64 = 0;
+    let mut step: i64 = 1;
+    if known_integer(c, n, 0) {
+        return true;
+    }
+    if k == K_ADDR {
+        return value_fully_known(c, na(c, n), mixed);
+    }
+    if k == K_UN {
+        if !value_fully_known(c, nb(c, n), mixed) {
+            return false;
+        }
+    } else if k == K_BIN {
+        if !value_fully_known(c, nb(c, n), mixed) || !value_fully_known(c, nc(c, n), mixed) {
+            return false;
+        }
+    } else if k == K_FIELD || k == K_TINDEX || k == K_INDEX || k == K_SLICE {
+        if !value_fully_known(c, na(c, n), mixed) {
+            return false;
+        }
+    } else if k == K_ARRAY || k == K_TUPLE || k == K_ARRAY_REP {
+        parts = na(c, n);
+    } else if k == K_SINIT {
+        parts = nb(c, n);
+        i = 1;
+        step = 2;
+    } else if k == K_CALL {
+        let f = ni(c, na(c, n), NI_FN);
+        if f >= 0 && nk(c, f) == K_FN && list_len(c, nb(c, f)) > 0 {
+            parts = nb(c, n);
+        }
+    } else if k != K_BOOL && k != K_STR && k != K_VAR {
+        return false;
+    }
+    while parts >= 0 && i < list_len(c, parts) {
+        if !value_fully_known(c, list_at(c, parts, i), mixed) {
+            return false;
+        }
+        i = i + step;
+    }
+    if k == K_VAR && holds_instance(c, value_type(c, n), 0) && !written_instance(c, na(c, n)) {
+        return false;
+    }
+    return (mixed && (k == K_ARRAY || k == K_TUPLE)) || type_fully_known(c, value_type(c, n), 0);
+}
+
+// The elements of an array or tuple literal field, each against its part of
+// the field's type. An array shares one element type, which may have been
+// guessed from an unknown element, so all of its elements must be known.
+fn check_literal_elements(c: i64, field: i64, sname: i64, want: i64, n: i64) -> i64 {
+    let k = nk(c, n);
+    let w = ty_unwrap(c, want);
+    if k == K_ADDR {
+        return check_literal_elements(c, field, sname, want, na(c, n));
+    }
+    if w < 0 || (k != K_ARRAY && k != K_TUPLE) {
+        return 0;
+    }
+    let elems = na(c, n);
+    let mut i: i64 = 0;
+    while k == K_ARRAY && i < list_len(c, elems) {
+        if !value_fully_known(c, list_at(c, elems, i), true) {
+            return 0;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < list_len(c, elems) {
+        let e = list_at(c, elems, i);
+        let mut part: i64 = -1;
+        if k == K_ARRAY && (nk(c, w) == T_ARRAY || nk(c, w) == T_SLICE) {
+            part = na(c, w);
+        } else if k == K_TUPLE && nk(c, w) == T_TUPLE && i < list_len(c, na(c, w)) {
+            part = list_at(c, na(c, w), i);
+        }
+        if part >= 0 {
+            check_literal_elements(c, field, sname, part, e);
+            if value_fully_known(c, e, false) && type_fully_known(c, part, 0) && !type_fits(c, part, value_type(c, e), -1, 0) {
+                cfail(c, e, text_cat3("Field ", quoted(c, field), text_cat3(text_cat3(" of struct ", quoted(c, sname), " expects "), type_text(c, part), text_cat3(" but got ", type_text(c, value_type(c, e)), "."))));
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// 0 unknown, else a class of values that never stand in for another's.
+fn type_class(c: i64, t: i64) -> i64 {
+    if is_string_type(c, t) { return 1; }
+    let k = nk(c, t);
+    if k == T_PRIM {
+        if na(c, t) == PRIM_BOOL { return 2; }
+        if na(c, t) == PRIM_VOID { return 0; }
+        return 3;
+    }
+    if k == T_CUSTOM && struct_def(c, na(c, t)) >= 0 { return 4; }
+    if k == T_TUPLE { return 5; }
+    if k == T_ARRAY || k == T_SLICE { return 6; }
+    return 0;
+}
+
+// False only when a `have` value certainly is no `want`. `gens` lists the
+// callee's type parameters, which fit anything.
+fn type_fits(c: i64, want: i64, have: i64, gens: i64, depth: i64) -> bool {
+    let w = ty_unwrap(c, want);
+    let h = ty_unwrap(c, have);
+    if w < 0 || h < 0 || h == ck(c, CK_TY_UNK) || depth > 16 {
+        return true;
+    }
+    if nk(c, w) == T_CUSTOM {
+        let mut i: i64 = 0;
+        while gens >= 0 && i < list_len(c, gens) {
+            if list_at(c, gens, i) == na(c, w) {
+                return true;
+            }
+            i = i + 1;
+        }
+        if generic_binding(c, na(c, w)) >= 0 {
+            return true;
+        }
+    }
+    if nk(c, h) == T_CUSTOM && generic_binding(c, na(c, h)) >= 0 {
+        return true;
+    }
+    let wc = type_class(c, w);
+    let hc = type_class(c, h);
+    if wc == 0 || hc == 0 {
+        return true;
+    }
+    if wc != hc {
+        return false;
+    }
+    if wc == 6 {
+        return type_fits(c, na(c, w), na(c, h), gens, depth + 1);
+    }
+    if wc == 5 {
+        return type_list_fits(c, na(c, w), na(c, h), gens, depth);
+    }
+    if wc != 4 {
+        return true;
+    }
+    let ws = instance_of(c, w);
+    let hs = instance_of(c, h);
+    if ws >= 0 && hs >= 0 && nd(c, ws) == nd(c, hs) {
+        return type_list_fits(c, nc(c, ws), nc(c, hs), gens, depth);
+    }
+    return type_canon(c, na(c, w)) == type_canon(c, na(c, h));
+}
+
+fn type_list_fits(c: i64, want: i64, have: i64, gens: i64, depth: i64) -> bool {
+    let n = list_len(c, want);
+    if n != list_len(c, have) {
+        return false;
+    }
+    let mut i: i64 = 0;
+    while i < n {
+        if !type_fits(c, list_at(c, want, i), list_at(c, have, i), gens, depth + 1) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
 }
 
 fn call_type(c: i64, name: i64, args: i64) -> i64 {
@@ -817,7 +1639,7 @@ fn infer_type(c: i64, n: i64) -> i64 {
     if k == K_STR { return ck(c, CK_TY_STRLIT); }
     if k == K_VAR { return var_type(c, na(c, n)); }
     if k == K_BIN {
-        if is_comparison_op(na(c, n)) {
+        if is_bool_op(na(c, n)) {
             return ck(c, CK_TY_BOOL);
         }
         return infer_type(c, nb(c, n));
@@ -842,6 +1664,14 @@ fn infer_type(c: i64, n: i64) -> i64 {
             }
         }
         return node2(c, T_ARRAY, elem, list_len(c, elems), -1);
+    }
+    if k == K_ARRAY_REP {
+        let mut elem = ck(c, CK_TY_UNK);
+        let first = infer_type(c, list_at(c, na(c, n), 0));
+        if first >= 0 {
+            elem = first;
+        }
+        return node2(c, T_ARRAY, elem, array_rep_count(c, n), -1);
     }
     if k == K_TUPLE {
         let elems = na(c, n);
@@ -908,7 +1738,10 @@ fn infer_type(c: i64, n: i64) -> i64 {
         }
         return ty_ref(c, t);
     }
-    if k == K_SINIT { return node1(c, T_CUSTOM, na(c, n), -1); }
+    if k == K_SINIT {
+        sinit_resolve(c, n);
+        return node1(c, T_CUSTOM, na(c, n), -1);
+    }
     if k == K_FIELD {
         let mut t = infer_type(c, na(c, n));
         if t >= 0 && nk(c, t) == T_REF {
@@ -946,6 +1779,276 @@ fn infer_type(c: i64, n: i64) -> i64 {
     return ck(c, CK_TY_VOID);
 }
 
+// ------------------------------------------------------------ value types
+//
+// infer_type answers for the move rules and guesses where the language is
+// loose: a `vec_get` is an i32, an `if` has its first branch's type.
+// value_type is what match patterns rely on: the type every value of `n`
+// has, taking declared types at their word, or CK_TY_UNK.
+fn value_type(c: i64, n: i64) -> i64 {
+    let unk = ck(c, CK_TY_UNK);
+    if n < 0 {
+        return unk;
+    }
+    let k = nk(c, n);
+    if k == K_INT || k == K_BOOL || k == K_STR || k == K_SINIT {
+        return infer_type(c, n);
+    }
+    let mut t: i64 = -1;
+    if k == K_VAR {
+        let slot = lookup(c, na(c, n));
+        if slot >= 0 {
+            t = vf(c, slot, V_VALUE);
+        }
+    } else if k == K_CALL || k == K_MACROCALL {
+        t = call_value_type(c, n);
+    } else if k == K_BIN {
+        if is_bool_op(na(c, n)) {
+            return ck(c, CK_TY_BOOL);
+        }
+        // arithmetic on a handle may still be the handle
+        t = value_type(c, nb(c, n));
+        if !ty_known_scalar(c, t) || !ty_known_scalar(c, value_type(c, nc(c, n))) {
+            return unk;
+        }
+    } else if k == K_UN {
+        if na(c, n) == OP_NOT {
+            return ck(c, CK_TY_BOOL);
+        }
+        t = value_type(c, nb(c, n));
+        if na(c, n) != OP_NEG {
+            if nk(c, t) != T_REF {
+                return unk;
+            }
+            t = na(c, t);
+        }
+    } else if k == K_ADDR {
+        return ty_ref(c, value_type(c, na(c, n)));
+    } else if k == K_TUPLE {
+        let elems = na(c, n);
+        let types = vnew();
+        let mut i: i64 = 0;
+        while i < list_len(c, elems) {
+            vpush(types, value_type(c, list_at(c, elems, i)));
+            i = i + 1;
+        }
+        let mark = list_begin(c);
+        i = 0;
+        while i < vlen(types) {
+            list_item(c, vget(types, i));
+            i = i + 1;
+        }
+        return node1(c, T_TUPLE, list_end(c, mark), -1);
+    } else if k == K_ARRAY {
+        let elems = na(c, n);
+        let mut elem = unk;
+        let mut i: i64 = 0;
+        while i < list_len(c, elems) {
+            let e = value_type(c, list_at(c, elems, i));
+            if i == 0 {
+                elem = e;
+            } else if !same_value_type(c, elem, e) {
+                elem = unk;
+            }
+            i = i + 1;
+        }
+        return node2(c, T_ARRAY, elem, list_len(c, elems), -1);
+    } else if k == K_ARRAY_REP {
+        return node2(c, T_ARRAY, value_type(c, list_at(c, na(c, n), 0)), array_rep_count(c, n), -1);
+    } else if k == K_FIELD {
+        let s = ty_unwrap(c, value_type(c, na(c, n)));
+        if s >= 0 && nk(c, s) == T_CUSTOM && generic_binding(c, na(c, s)) < 0 && ni(c, na(c, s), NI_TYPEKIND) == 3 {
+            let decl = ni(c, na(c, s), NI_TYPENODE);
+            let idx = struct_field_index(c, decl, nb(c, n));
+            if idx >= 0 {
+                t = list_at(c, nb(c, decl), idx * 2 + 1);
+            }
+        }
+    } else if k == K_TINDEX {
+        let s = ty_unwrap(c, value_type(c, na(c, n)));
+        if s >= 0 && nk(c, s) == T_TUPLE && nb(c, n) < list_len(c, na(c, s)) {
+            t = list_at(c, na(c, s), nb(c, n));
+        }
+    } else if k == K_INDEX || k == K_SLICE {
+        let s = ty_unwrap(c, value_type(c, na(c, n)));
+        if s >= 0 && (nk(c, s) == T_ARRAY || nk(c, s) == T_SLICE) {
+            t = na(c, s);
+            if k == K_SLICE {
+                return node1(c, T_SLICE, t, -1);
+            }
+        }
+    } else if k == K_IF {
+        let yes = nb(c, n);
+        let no = nc(c, n);
+        if body_diverges(c, yes) {
+            t = value_type(c, last_of(c, no));
+        } else {
+            t = value_type(c, last_of(c, yes));
+            if !body_diverges(c, no) && !same_value_type(c, t, value_type(c, last_of(c, no))) {
+                return unk;
+            }
+        }
+    } else if k == K_MATCH {
+        // an arm's own names are out of scope here and answer unknown
+        let arms = nb(c, n);
+        let mut i: i64 = 0;
+        while i < list_len(c, arms) {
+            let body = list_at(c, arms, i + 2);
+            if !node_diverges(c, body) {
+                let a = value_type(c, body);
+                if t < 0 {
+                    t = a;
+                } else if !same_value_type(c, t, a) {
+                    return unk;
+                }
+            }
+            i = i + 3;
+        }
+    }
+    if t < 0 {
+        return unk;
+    }
+    return t;
+}
+
+// Whether both types are known and values of them are represented alike.
+fn same_value_type(c: i64, a: i64, b: i64) -> bool {
+    let x = ty_unwrap(c, a);
+    let y = ty_unwrap(c, b);
+    if x < 0 || y < 0 || x == ck(c, CK_TY_UNK) || y == ck(c, CK_TY_UNK) {
+        return false;
+    }
+    let k = nk(c, x);
+    if is_string_type(c, x) || is_string_type(c, y) {
+        return is_string_type(c, x) && is_string_type(c, y);
+    }
+    if k != nk(c, y) {
+        return false;
+    }
+    if k == T_CUSTOM {
+        return na(c, x) == na(c, y);
+    }
+    if k == T_ARRAY || k == T_SLICE || k == T_PTR {
+        return same_value_type(c, na(c, x), na(c, y));
+    }
+    if k == T_TUPLE {
+        let n = list_len(c, na(c, x));
+        if n != list_len(c, na(c, y)) {
+            return false;
+        }
+        let mut i: i64 = 0;
+        while i < n {
+            if !same_value_type(c, list_at(c, na(c, x), i), list_at(c, na(c, y), i)) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    return is_prim(c, x, PRIM_BOOL) == is_prim(c, y, PRIM_BOOL);
+}
+
+// value_type of a call. A container hands back an untyped word, which may
+// be a struct handle whatever its table type says.
+fn call_value_type(c: i64, n: i64) -> i64 {
+    let unk = ck(c, CK_TY_UNK);
+    let name = na(c, n);
+    let last = name_text(c, last_segment(c, name));
+    if text_eq(last, "vec_get") || text_eq(last, "vec_pop") || text_eq(last, "ring_pop") || text_eq(last, "ring_peek") {
+        return unk;
+    }
+    let mut f = ni(c, name, NI_FN);
+    if f < 0 || nk(c, f) != K_FN || list_len(c, nb(c, f)) == 0 {
+        return infer_type(c, n);
+    }
+    // generic: the value of the parameter whose type is the returned `T`
+    let ret = ty_unwrap(c, nd(c, f));
+    let params = nc(c, f);
+    if ret < 0 {
+        return unk;
+    }
+    if instance_of(c, ret) >= 0 {
+        return subst_generic(c, ret, f, nb(c, n));
+    }
+    if nk(c, ret) == T_CUSTOM && !names_type_param(c, f, ret) {
+        return ret;
+    }
+    if nk(c, ret) == T_PRIM {
+        return ret;
+    }
+    let mut p: i64 = 0;
+    while nk(c, ret) == T_CUSTOM && p < list_len(c, params) && p / 2 < list_len(c, nb(c, n)) {
+        let pty = ty_unwrap(c, list_at(c, params, p + 1));
+        if pty >= 0 && nk(c, pty) == T_CUSTOM && na(c, pty) == na(c, ret) {
+            return value_type(c, list_at(c, nb(c, n), p / 2));
+        }
+        p = p + 2;
+    }
+    return unk;
+}
+
+fn names_type_param(c: i64, f: i64, t: i64) -> bool {
+    let generics = nb(c, f);
+    let mut i: i64 = 0;
+    while i < list_len(c, generics) {
+        if list_at(c, generics, i) == na(c, t) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// value_type for `let n = ..` without a declared type. A mutable variable
+// that starts as anything but a struct or union and is assigned something
+// else may come to hold a handle (`let mut h = 0; .. h = vec_get(v, i);`).
+fn let_value_type(c: i64, n: i64) -> i64 {
+    let t = value_type(c, nd(c, n));
+    if nb(c, n) == 0 {
+        return t;
+    }
+    let u = ty_unwrap(c, t);
+    if u >= 0 && nk(c, u) == T_CUSTOM {
+        return t;
+    }
+    let mut seen = ck(c, CK_REUSED);
+    if seen < 0 {
+        seen = names_reused(c);
+        ck_set(c, CK_REUSED, seen);
+    }
+    if na(c, n) < vlen(seen) && vget(seen, na(c, n)) == 1 {
+        return ck(c, CK_TY_UNK);
+    }
+    return t;
+}
+
+// Per name: 1 when an assignment to it, or to a place in it, stores
+// anything but a literal or arithmetic, or a lens may.
+fn names_reused(c: i64) -> i64 {
+    let out = vnew();
+    let mut i: i64 = 0;
+    while i < name_count(c) {
+        vpush(out, 0);
+        i = i + 1;
+    }
+    let count = node_count(c);
+    i = 0;
+    while i < count {
+        if nk(c, i) == K_LENS {
+            vset(out, na(c, i), 1); // written under the lens's name
+        }
+        if nk(c, i) == K_ASSIGN {
+            let root = place_root(c, na(c, i));
+            let k = nk(c, nb(c, i));
+            if root >= 0 && k != K_INT && k != K_BOOL && k != K_STR && k != K_BIN {
+                vset(out, root, 1);
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
 // ------------------------------------------------------------ provenance
 
 fn prov_add(v: i64, name: i64) -> i64 {
@@ -969,8 +2072,9 @@ fn prov_merge(dst: i64, src: i64) -> i64 {
     return 0;
 }
 
-// Names whose storage an expression may reference.
-fn provenance(c: i64, n: i64) -> i64 {
+// Names whose storage an expression may reference. With `sure`, leaves out
+// what a reference read here only maybe borrows.
+fn provenance(c: i64, n: i64, sure: bool) -> i64 {
     let out = vnew();
     let k = nk(c, n);
     if k == K_ADDR {
@@ -978,19 +2082,26 @@ fn provenance(c: i64, n: i64) -> i64 {
         if nk(c, target) == K_VAR {
             vpush(out, na(c, target));
         } else if nk(c, target) == K_INDEX {
-            prov_merge(out, provenance(c, na(c, target)));
+            prov_merge(out, provenance(c, na(c, target), sure));
         } else if nk(c, target) == K_FIELD {
             let root = place_root(c, target);
             if root >= 0 {
                 vpush(out, root);
             }
         } else {
-            prov_merge(out, provenance(c, target));
+            prov_merge(out, provenance(c, target, sure));
         }
     } else if k == K_VAR {
         let slot = lookup(c, na(c, n));
         if slot >= 0 && vf(c, slot, V_BORROWS) >= 0 {
-            prov_merge(out, vf(c, slot, V_BORROWS));
+            let prov = vf(c, slot, V_BORROWS);
+            let mut i: i64 = 0;
+            while i < vlen(prov) {
+                if !sure || !prov_has(vf(c, slot, V_MAYBE), vget(prov, i)) {
+                    prov_add(out, vget(prov, i));
+                }
+                i = i + 1;
+            }
         } else if slot >= 0 && ty_is_ref(c, vf(c, slot, V_TYPE)) {
             vpush(out, na(c, n));
         }
@@ -1000,23 +2111,23 @@ fn provenance(c: i64, n: i64) -> i64 {
         while i < list_len(c, args) {
             let a = list_at(c, args, i);
             if ty_is_ref(c, infer_type(c, a)) {
-                prov_merge(out, provenance(c, a));
+                prov_merge(out, provenance(c, a, sure));
             }
             i = i + 1;
         }
     } else if k == K_IF {
         let t = last_of(c, nb(c, n));
         if t >= 0 {
-            prov_merge(out, provenance(c, t));
+            prov_merge(out, provenance(c, t, sure));
         }
         let e = last_of(c, nc(c, n));
         if e >= 0 {
-            prov_merge(out, provenance(c, e));
+            prov_merge(out, provenance(c, e, sure));
         }
     } else if k == K_LENS {
         let l = last_of(c, nc(c, n));
         if l >= 0 {
-            prov_merge(out, provenance(c, l));
+            prov_merge(out, provenance(c, l, sure));
         }
     }
     return out;
@@ -1035,7 +2146,7 @@ fn place_root(c: i64, n: i64) -> i64 {
 }
 
 fn check_escape(c: i64, n: i64, value: i64) -> i64 {
-    let prov = provenance(c, value);
+    let prov = provenance(c, value, false);
     let params = ck(c, CK_PARAMS);
     let mut i: i64 = 0;
     while i < vlen(prov) {
@@ -1091,7 +2202,7 @@ fn find_lens(c: i64, n: i64) -> i64 {
     let k = nk(c, n);
     if k == K_VAR {
         let slot = lookup(c, na(c, n));
-        if slot >= 0 && vf(c, slot, V_LENS) == 1 {
+        if slot >= 0 && vf(c, slot, V_LENS) != 0 {
             return na(c, n);
         }
         return -1;
@@ -1099,7 +2210,7 @@ fn find_lens(c: i64, n: i64) -> i64 {
     if k == K_BIN { return lens_in_either(c, nb(c, n), nc(c, n)); }
     if k == K_UN { return find_lens(c, nb(c, n)); }
     if k == K_ADDR { return find_lens(c, na(c, n)); }
-    if k == K_ARRAY || k == K_TUPLE { return lens_in_list(c, na(c, n)); }
+    if k == K_ARRAY || k == K_ARRAY_REP || k == K_TUPLE { return lens_in_list(c, na(c, n)); }
     if k == K_INDEX { return lens_in_either(c, na(c, n), nb(c, n)); }
     if k == K_SLICE {
         let found = lens_in_either(c, na(c, n), nb(c, n));
@@ -1236,19 +2347,68 @@ fn levenshtein_capped(x: i64, b: i64, cap: i64) -> i64 {
     return d;
 }
 
-fn check_call_target(c: i64, n: i64, name: i64) -> i64 {
-    let text = name_text(c, name);
-    if text_eq(text, "free") || text_eq(text, "str_free") || text_eq(text, "vec_free") || text_eq(text, "file_close") {
+// The functions the compiler frees for you: calling one is an error under
+// whichever name reached it, an alias included.
+fn check_managed_call(c: i64, n: i64, name: i64) -> i64 {
+    if name == ck(c, CK_ID_FREE) || name == ck(c, CK_ID_STR_FREE) || name == ck(c, CK_ID_VEC_FREE) || name == ck(c, CK_ID_FILE_CLOSE) {
         return cfail(c, n, text_cat3(quoted(c, name), " is managed automatically by the compiler.", " Linear types are freed at their spend points — do not call this directly."));
     }
+    return 0;
+}
+
+// The alias this call node was rewritten from, or -1 while it still holds the
+// name it was written with. The rewrite happens once per node: a body checked
+// twice re-reads the export it left in the node, and that export may itself be
+// a single-item alias name.
+fn call_recorded(c: i64, n: i64) -> i64 {
+    let written = ck(c, CK_WRITTEN);
+    if n < vlen(written) {
+        return vget(written, n);
+    }
+    return -1;
+}
+
+// The name a call was written with. A single-item import alias is rewritten
+// to its export for the backends, but the export is not a registered name, so
+// a body checked twice (a second instantiation, a loop walked again) must
+// judge the alias the call was written with, not the name it was rewritten to.
+fn call_written_name(c: i64, n: i64) -> i64 {
+    let alias = call_recorded(c, n);
+    if alias >= 0 {
+        return alias;
+    }
+    return na(c, n);
+}
+
+fn call_note_written(c: i64, n: i64, name: i64) -> i64 {
+    let written = ck(c, CK_WRITTEN);
+    while vlen(written) <= n {
+        vpush(written, -1);
+    }
+    vset(written, n, name);
+    return 0;
+}
+
+fn check_call_target(c: i64, n: i64, name: i64) -> i64 {
+    check_managed_call(c, n, name);
     let target = last_segment(c, name);
     if fn_known(c, name) || fn_known(c, target) {
         return 0;
     }
+    // An unknown name with no near match passes (a runtime symbol), and may
+    // be called often: scan once per name while the table is unchanged.
+    let names = ck(c, CK_FNNAMES);
+    let seen = ck(c, CK_NOSUGGEST);
+    let mut q: i64 = 0;
+    while q < vlen(seen) {
+        if vget(seen, q) == name && vget(seen, q + 1) == vlen(names) {
+            return 0;
+        }
+        q = q + 2;
+    }
     let target_text = name_text(c, target);
     let target_len = text_len(target_text);
     let target_bytes = text_bytes(target_text);
-    let names = ck(c, CK_FNNAMES);
     let mut best: i64 = -1;
     let mut best_dist: i64 = 3;
     let mut i: i64 = 0;
@@ -1267,25 +2427,32 @@ fn check_call_target(c: i64, n: i64, name: i64) -> i64 {
     if best >= 0 {
         cfail(c, n, text_cat3("Undefined function ", quoted(c, name), text_cat3(". Did you mean ", quoted(c, best), "?")));
     }
+    vpush(seen, name);
+    vpush(seen, vlen(names));
     return 0;
 }
 
 // --------------------------------------------------------------- checking
 
+// A read or `&`: allowed on a value only a merge locked.
 fn check_borrow(c: i64, n: i64) -> i64 {
+    return check_borrow_at(c, n, true);
+}
+
+fn check_borrow_at(c: i64, n: i64, read: bool) -> i64 {
     if nk(c, n) != K_VAR {
         return check_expr(c, n);
     }
     let name = na(c, n);
     let slot = lookup(c, name);
     if slot < 0 {
-        return cfail(c, n, text_cat3("Undeclared variable ", quoted(c, name), "."));
+        return missing_variable(c, n, name);
     }
     let st = vf(c, slot, V_STATE);
     if st == ST_SPENT {
         return cfail(c, n, text_cat3("Cannot borrow spent resource ", quoted(c, name), "."));
     }
-    if st == ST_LOCKED {
+    if st == ST_LOCKED && !(read && pseudo_locked(c, slot, var_count(c))) {
         return cfail(c, n, text_cat3("Cannot borrow locked resource ", quoted(c, name), "."));
     }
     return 0;
@@ -1301,10 +2468,32 @@ fn check_list(c: i64, l: i64) -> i64 {
 }
 
 // Statements of a block, updating borrow states after each.
+// A type declared inside a function shadows an alias of the same name until
+// its block ends. A local alias is resolved like a global one.
+fn declare_local_type(c: i64, n: i64, last: i64) -> i64 {
+    let name = na(c, n);
+    if nk(c, n) == K_STRUCT {
+        if ni(c, name, NI_TYPEKIND) == 4 {
+            scope_type(c, name, n, n, last);
+        }
+        return 0;
+    }
+    if ni(c, name, NI_TYPEKIND) == 4 && ni(c, name, NI_TYPENODE) == nb(c, n) {
+        return 0; // renamed by an earlier check of this body
+    }
+    let fresh = scope_type(c, name, n, n, last);
+    ni_set(c, fresh, NI_TYPEKIND, 4);
+    return ni_set(c, fresh, NI_TYPENODE, nb(c, n));
+}
+
 fn check_body(c: i64, body: i64) -> i64 {
     let mut i: i64 = 0;
     while i < list_len(c, body) {
-        check_expr(c, list_at(c, body, i));
+        let n = list_at(c, body, i);
+        if nk(c, n) == K_TYPEDEF || nk(c, n) == K_STRUCT {
+            declare_local_type(c, n, last_of(c, body));
+        }
+        check_expr(c, n);
         update_borrow_states(c);
         i = i + 1;
     }
@@ -1326,24 +2515,62 @@ fn variant_binding_type(c: i64, owner: i64, variant: i64) -> i64 {
     return ck(c, CK_TY_UNK);
 }
 
-fn bind_pattern(c: i64, p: i64, ty: i64, mutable: i64) -> i64 {
+// Declared payload type of a variant of a declared union, or -1.
+fn payload_type(c: i64, owner: i64, variant: i64) -> i64 {
+    if ni(c, owner, NI_TYPEKIND) != 2 {
+        return -1;
+    }
+    let variants = nb(c, ni(c, owner, NI_TYPENODE));
+    let mut i: i64 = 0;
+    while i < list_len(c, variants) {
+        if list_at(c, variants, i) == variant {
+            return list_at(c, variants, i + 1);
+        }
+        i = i + 2;
+    }
+    return -1;
+}
+
+// Bind the names of pattern `p`. `ty` is the type the move rules see; `pt`
+// is what is known about the value itself (`value_type`; -1 for nothing,
+// which also switches the pattern type checks off) and `known` is false
+// below a pattern whose own subject is not proven.
+fn bind_pattern(c: i64, p: i64, ty: i64, pt: i64, mutable: i64, known: bool) -> i64 {
     let k = nk(c, p);
     if k == P_IDENT {
-        declare(c, na(c, p), ty, mutable);
+        let slot = declare(c, na(c, p), ty, mutable);
+        vf_set(c, slot, V_VALUE, pt);
+        return 0;
+    }
+    if k == P_LIT {
+        let t = ty_unwrap(c, pt);
+        if known && t >= 0 && is_string_type(c, t) {
+            mark_proven(c, p);
+        }
         return 0;
     }
     if k == P_TUPLE {
         let pats = na(c, p);
-        if ty_known_scalar(c, ty) {
+        let pu = ty_unwrap(c, pt);
+        if ty_known_scalar(c, ty) || ty_known_scalar(c, pu) {
             return cfail(c, p, "Cannot destructure a non-tuple value with a tuple pattern.");
         }
-        let arity = tuple_arity(c, ty);
-        if arity >= 0 && arity != list_len(c, pats) {
-            return cfail(c, p, text_cat3("Tuple pattern has ", text_of_int(list_len(c, pats)), text_cat(" elements but the value has ", text_of_int(arity))));
-        }
+        let mut arity = tuple_arity(c, ty);
         let mut elems: i64 = -1;
         if ty >= 0 && nk(c, ty) == T_TUPLE {
             elems = na(c, ty);
+        }
+        let mut pelems: i64 = -1;
+        if pu >= 0 && nk(c, pu) == T_TUPLE {
+            pelems = na(c, pu);
+            arity = list_len(c, pelems);
+        }
+        if arity >= 0 && arity != list_len(c, pats) {
+            return cfail(c, p, text_cat3("Tuple pattern has ", text_of_int(list_len(c, pats)), text_cat(" elements but the value has ", text_of_int(arity))));
+        }
+        let proven = known && pelems >= 0;
+        if proven {
+            mark_proven(c, p);
         }
         let mut i: i64 = 0;
         while i < list_len(c, pats) {
@@ -1351,35 +2578,63 @@ fn bind_pattern(c: i64, p: i64, ty: i64, mutable: i64) -> i64 {
             if elems >= 0 && i < list_len(c, elems) {
                 et = list_at(c, elems, i);
             }
-            bind_pattern(c, list_at(c, pats, i), et, mutable);
+            let mut ep: i64 = -1;
+            if pelems >= 0 {
+                ep = list_at(c, pelems, i);
+            }
+            bind_pattern(c, list_at(c, pats, i), et, ep, mutable, proven);
             i = i + 1;
         }
         return 0;
+    }
+    if k != P_VARIANT && k != P_STRUCT {
+        return 0;
+    }
+    let proven = check_pattern_type(c, p, pt) && known;
+    if proven {
+        mark_proven(c, p);
     }
     if k == P_VARIANT {
         let bindings = nc(c, p);
         let bt = variant_binding_type(c, na(c, p), nb(c, p));
+        let mut pay: i64 = -1;
+        if pt >= 0 {
+            pay = payload_type(c, na(c, p), nb(c, p));
+        }
         let mut i: i64 = 0;
         while i < list_len(c, bindings) {
-            bind_pattern(c, list_at(c, bindings, i), bt, mutable);
+            bind_pattern(c, list_at(c, bindings, i), bt, pay, mutable, proven);
+            pay = -1; // a variant has one payload
             i = i + 1;
         }
         return 0;
     }
-    if k == P_STRUCT {
-        let fields = nb(c, p);
-        let mut i: i64 = 1;
-        while i < list_len(c, fields) {
-            bind_pattern(c, list_at(c, fields, i), ck(c, CK_TY_UNK), mutable);
-            i = i + 2;
+    let mut decl: i64 = -1;
+    if pt >= 0 {
+        let name = pattern_canon(c, na(c, p));
+        if ni(c, name, NI_TYPEKIND) == 3 {
+            decl = ni(c, name, NI_TYPENODE);
         }
+    }
+    let fields = nb(c, p);
+    let mut i: i64 = 1;
+    while i < list_len(c, fields) {
+        let mut ft: i64 = -1;
+        if decl >= 0 {
+            let idx = struct_field_index(c, decl, list_at(c, fields, i - 1));
+            if idx >= 0 {
+                ft = list_at(c, nb(c, decl), idx * 2 + 1);
+            }
+        }
+        bind_pattern(c, list_at(c, fields, i), ck(c, CK_TY_UNK), ft, mutable, proven);
+        i = i + 2;
     }
     return 0;
 }
 
 // True when control never leaves `body` normally: it returns, aborts,
-// loops forever (`while true`; there is no `break`), or ends in an if/else
-// or match whose every branch diverges.
+// loops forever (`while true` without a `break`), jumps (`break`,
+// `continue`), or ends in an if/else or match whose every branch diverges.
 fn body_diverges(c: i64, body: i64) -> bool {
     let mut i: i64 = 0;
     while i < list_len(c, body) {
@@ -1396,7 +2651,7 @@ fn node_diverges(c: i64, n: i64) -> bool {
         return false;
     }
     let k = nk(c, n);
-    if k == K_RETURN {
+    if k == K_RETURN || k == K_BREAK || k == K_CONTINUE {
         return true;
     }
     if k == K_CALL {
@@ -1408,7 +2663,7 @@ fn node_diverges(c: i64, n: i64) -> bool {
         return text_eq(t, "abort") || text_eq(t, "exit");
     }
     if k == K_WHILE {
-        return nk(c, na(c, n)) == K_BOOL && na(c, na(c, n)) == 1;
+        return nk(c, na(c, n)) == K_BOOL && na(c, na(c, n)) == 1 && !body_breaks(c, nb(c, n));
     }
     if k == K_IF {
         return body_diverges(c, nb(c, n)) && body_diverges(c, nc(c, n));
@@ -1430,6 +2685,181 @@ fn node_diverges(c: i64, n: i64) -> bool {
     return false;
 }
 
+// A `break` of this loop appears in `body`: in it, or in the branches and
+// arms of its statements (a nested loop's `break` is its own).
+fn body_breaks(c: i64, body: i64) -> bool {
+    let mut i: i64 = 0;
+    while i < list_len(c, body) {
+        if node_breaks(c, list_at(c, body, i)) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn node_breaks(c: i64, n: i64) -> bool {
+    if n < 0 {
+        return false;
+    }
+    let k = nk(c, n);
+    if k == K_BREAK {
+        return true;
+    }
+    if k == K_IF {
+        return body_breaks(c, nb(c, n)) || body_breaks(c, nc(c, n));
+    }
+    if k == K_LENS {
+        return body_breaks(c, nc(c, n));
+    }
+    if k == K_MATCH {
+        let arms = nb(c, n);
+        let mut i: i64 = 0;
+        while i < list_len(c, arms) {
+            if node_breaks(c, list_at(c, arms, i + 2)) {
+                return true;
+            }
+            i = i + 3;
+        }
+    }
+    return false;
+}
+
+// ------------------------------------------------------ break, continue
+//
+// A jump is allowed only as a statement: of a loop body, or of an `if`
+// branch or `match` arm that is itself a statement there. A jump inside a
+// value (`let x = if ..`) would leave a half-built expression behind.
+
+fn mark_jumps(c: i64, n: i64) -> i64 {
+    if n < 0 {
+        return 0;
+    }
+    let k = nk(c, n);
+    if k == K_BREAK || k == K_CONTINUE {
+        vpush(ck(c, CK_JUMPS), n);
+    } else if k == K_IF {
+        mark_jump_list(c, nb(c, n));
+        mark_jump_list(c, nc(c, n));
+    } else if k == K_LENS {
+        mark_jump_list(c, nc(c, n));
+    } else if k == K_MATCH {
+        let arms = nb(c, n);
+        let mut i: i64 = 0;
+        while i < list_len(c, arms) {
+            mark_jumps(c, list_at(c, arms, i + 2));
+            i = i + 3;
+        }
+    }
+    return 0;
+}
+
+fn mark_jump_list(c: i64, l: i64) -> i64 {
+    let mut i: i64 = 0;
+    while i < list_len(c, l) {
+        mark_jumps(c, list_at(c, l, i));
+        i = i + 1;
+    }
+    return 0;
+}
+
+// The record of the loop being checked.
+const LP_PRE = 0;    // snapshot at loop entry
+const LP_EXITS = 1;  // (slot, state, borrows, maybe) of outer slots at each exit
+const LP_JUMPS = 2;  // jumps checked
+const LP_BREAKS = 3; // breaks checked
+const LP_WIDTH = 4;
+
+// Linear slot `i` that was Active at loop entry is Spent: the next
+// iteration would move it again.
+fn loop_consumed(c: i64, n: i64, i: i64, long_message: bool) -> i64 {
+    let name = vf(c, i, V_NAME);
+    if long_message {
+        return cfail(c, n, text_cat3("Cannot consume linear resource ", quoted(c, name), " inside a loop. It was declared outside the loop and would be double-freed/moved on subsequent iterations."));
+    }
+    return cfail(c, n, text_cat3("Cannot consume linear resource ", quoted(c, name), " inside a loop."));
+}
+
+// Every outer linear slot that was Active at loop entry must still be so
+// when control goes round again (end of body, or `continue`).
+fn check_back_edge(c: i64, n: i64, pre: i64, long_message: bool) -> i64 {
+    let count = vget(pre, 0);
+    // Only a slot whose state was written can have gone Active -> Spent.
+    let t = touched_slots(c, pre, count);
+    let prestate = ck(c, CK_PRESTATE);
+    let mut k: i64 = 0;
+    while k < vlen(t) {
+        let i = vget(t, k);
+        let mut pre_state = vget(prestate, i);
+        if pre_state < 0 {
+            pre_state = vf(c, i, V_STATE);
+        }
+        if slot_visible(c, i) && pre_state == ST_ACTIVE && !is_copy_name(c, vf(c, i, V_NAME), i) && vf(c, i, V_STATE) == ST_SPENT {
+            loop_consumed(c, n, i, long_message);
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn check_jump(c: i64, n: i64) -> i64 {
+    let mut word = "'break'";
+    if nk(c, n) == K_CONTINUE {
+        word = "'continue'";
+    }
+    let loop_ = ck(c, CK_LOOP);
+    if loop_ < 0 {
+        return cfail(c, n, text_cat(word, " outside a loop."));
+    }
+    let jumps = ck(c, CK_JUMPS);
+    let mut marked = false;
+    let mut i: i64 = 0;
+    while i < vlen(jumps) {
+        if vget(jumps, i) == n {
+            marked = true;
+        }
+        i = i + 1;
+    }
+    if !marked {
+        return cfail(c, n, text_cat(word, " must be a statement of the loop body, not part of a value."));
+    }
+    let pre = vget(loop_, LP_PRE);
+    if vlen(ck(c, CK_LENSLOCK)) > vget(pre, 2) {
+        return cfail(c, n, text_cat(word, " cannot leave a `with` block."));
+    }
+    vset(loop_, LP_JUMPS, vget(loop_, LP_JUMPS) + 1);
+    if nk(c, n) == K_CONTINUE {
+        check_back_edge(c, n, pre, true);
+        return record_exit(c, loop_, false);
+    }
+    vset(loop_, LP_BREAKS, vget(loop_, LP_BREAKS) + 1);
+    return record_exit(c, loop_, true);
+}
+
+// Saves what the outer slots written since loop entry hold here, for the
+// merge after the loop. A `break` carries state and provenance. A back edge
+// (`continue`, end of body) carries provenance only: the loop can leave
+// through its condition afterwards, and a move there is already an error.
+fn record_exit(c: i64, loop_: i64, breaks: bool) -> i64 {
+    let pre = vget(loop_, LP_PRE);
+    let t = touched_slots(c, pre, vget(pre, 0));
+    let exits = vget(loop_, LP_EXITS);
+    let mut k: i64 = 0;
+    while k < vlen(t) {
+        let slot = vget(t, k);
+        let mut state: i64 = -1;
+        if breaks {
+            state = vf(c, slot, V_STATE);
+        }
+        vpush(exits, slot);
+        vpush(exits, state);
+        vpush(exits, vf(c, slot, V_BORROWS));
+        vpush(exits, vf(c, slot, V_MAYBE));
+        k = k + 1;
+    }
+    return 0;
+}
+
 fn check_if(c: i64, n: i64) -> i64 {
     check_expr(c, na(c, n));
     // A branch that diverges never reaches the code after the if, so it
@@ -1438,18 +2868,25 @@ fn check_if(c: i64, n: i64) -> i64 {
     let else_div = body_diverges(c, nc(c, n));
     let pre = snapshot(c);
     let count = vget(pre, 0);
+    let mark = vget(pre, 1);
     check_body(c, nb(c, n));
     // Only slots written in a branch can differ between the branches.
     let t1 = touched_slots(c, pre, count);
-    let then_vals = vnew_cap(vlen(t1) * 2);
+    let then_vals = vnew_cap(vlen(t1) * 4);
     let mut a: i64 = 0;
     while a < vlen(t1) {
-        vpush(then_vals, vf(c, vget(t1, a), V_STATE));
-        vpush(then_vals, vf(c, vget(t1, a), V_BORROWS));
+        push_value(c, vget(t1, a), count, then_vals);
         a = a + 1;
     }
+    // Neither branch wrote a slot: there is nothing to compare or merge.
+    let then_wrote = vlen(ck(c, CK_UNDO)) != mark;
     restore(c, pre);
     check_body(c, nc(c, n));
+    if !then_wrote && vlen(ck(c, CK_UNDO)) == mark {
+        restore(c, pre);
+        update_borrow_states(c);
+        return 0;
+    }
     let t2 = touched_slots(c, pre, count);
     // u: ascending union of t1 and t2, with then values where t1 has them
     // (-1 = then left the slot at its pre-branch value).
@@ -1473,56 +2910,58 @@ fn check_if(c: i64, n: i64) -> i64 {
     }
     // Else-branch values are read before the restore. Visibility is read
     // after it: names the else branch declared (shadows) leave scope.
-    let uelse = vnew_cap(vlen(u) * 2);
+    let uelse = vnew_cap(vlen(u) * 4);
     let mut k: i64 = 0;
     while k < vlen(u) {
-        let slot = vget(u, k);
-        vpush(uelse, vf(c, slot, V_STATE));
-        vpush(uelse, vf(c, slot, V_BORROWS));
+        push_value(c, vget(u, k), count, uelse);
         k = k + 1;
     }
     restore(c, pre);
+    // the values a then branch left untouched
+    let uvals = vnew_cap(vlen(u) * 4);
     let mut m: i64 = 0;
     while m < vlen(u) {
-        let slot = vget(u, m);
-        let mut then_state = vf(c, slot, V_STATE);
         let ti = vget(uthen, m);
         if ti >= 0 {
-            then_state = vget(then_vals, ti * 2);
+            let mut f: i64 = 0;
+            while f < 4 {
+                vpush(uvals, vget(then_vals, ti * 4 + f));
+                f = f + 1;
+            }
+        } else {
+            push_value(c, vget(u, m), count, uvals);
         }
-        let else_state = vget(uelse, m * 2);
-        if slot_visible(c, slot) && then_state != else_state && !then_div && !else_div {
+        m = m + 1;
+    }
+    m = 0;
+    while m < vlen(u) {
+        let slot = vget(u, m);
+        let then_state = vget(uvals, m * 4);
+        let else_state = vget(uelse, m * 4);
+        // (a lock only a merge added may sit on one branch only)
+        let merge_lock = (then_state == ST_LOCKED && else_state == ST_ACTIVE && vget(uvals, m * 4 + 3) == 1) || (else_state == ST_LOCKED && then_state == ST_ACTIVE && vget(uelse, m * 4 + 3) == 1);
+        if slot_visible(c, slot) && then_state != else_state && !merge_lock && !then_div && !else_div {
             let name = vf(c, slot, V_NAME);
             cfail(c, n, text_cat3("Resource ", quoted(c, name), text_cat3(" has inconsistent state after if/else. Then branch: ", state_name(then_state), text_cat(", Else branch: ", state_name(else_state)))));
         }
         m = m + 1;
     }
-    // Merge: state agrees, types revert to the pre-branch types, and
-    // provenance comes from the then branch when it has any.
+    // Merge: state agrees, types revert to the pre-branch types, and a
+    // reference may borrow what either branch that goes on left it with.
     let mut s: i64 = 0;
     while s < vlen(u) {
         let slot = vget(u, s);
-        let mut b = vf(c, slot, V_BORROWS);
-        let ti = vget(uthen, s);
-        let mut then_state = vf(c, slot, V_STATE);
-        let mut then_b = b;
-        if ti >= 0 {
-            then_state = vget(then_vals, ti * 2);
-            then_b = vget(then_vals, ti * 2 + 1);
-        }
         if else_div && !then_div {
-            sset(c, slot, V_STATE, then_state);
-            sset(c, slot, V_BORROWS, then_b);
-        } else if then_div {
-            sset(c, slot, V_STATE, vget(uelse, s * 2));
-            sset(c, slot, V_BORROWS, vget(uelse, s * 2 + 1));
+            sset(c, slot, V_STATE, vget(uvals, s * 4));
+            set_borrows(c, slot, vget(uvals, s * 4 + 1), vget(uvals, s * 4 + 2));
         } else {
-            b = then_b;
-            if b < 0 {
-                b = vget(uelse, s * 2 + 1);
+            sset(c, slot, V_STATE, vget(uelse, s * 4));
+            if then_div {
+                set_borrows(c, slot, vget(uelse, s * 4 + 1), vget(uelse, s * 4 + 2));
+            } else {
+                set_borrows(c, slot, vget(uvals, s * 4 + 1), vget(uvals, s * 4 + 2));
+                join_borrows(c, slot, vget(uelse, s * 4 + 1), vget(uelse, s * 4 + 2));
             }
-            sset(c, slot, V_STATE, vget(uelse, s * 2));
-            sset(c, slot, V_BORROWS, b);
         }
         s = s + 1;
     }
@@ -1530,31 +2969,165 @@ fn check_if(c: i64, n: i64) -> i64 {
     return 0;
 }
 
-fn check_loop_body(c: i64, n: i64, body: i64, pre: i64, long_message: bool) -> i64 {
-    check_body(c, body);
-    let count = vget(pre, 0);
-    // Only a slot whose state was written can have gone Active -> Spent.
-    let t = touched_slots(c, pre, count);
-    let prestate = ck(c, CK_PRESTATE);
-    let mut k: i64 = 0;
-    while k < vlen(t) {
-        let i = vget(t, k);
-        let name = vf(c, i, V_NAME);
-        let mut pre_state = vget(prestate, i);
-        if pre_state < 0 {
-            pre_state = vf(c, i, V_STATE);
+// Pushes (state, borrows, maybe, locked by a merge only) of `slot` at the
+// end of a branch; references the branch declared (>= `count`) end with it.
+fn push_value(c: i64, slot: i64, count: i64, out: i64) -> i64 {
+    vpush(out, vf(c, slot, V_STATE));
+    vpush(out, vf(c, slot, V_BORROWS));
+    vpush(out, vf(c, slot, V_MAYBE));
+    let mut merge_only: i64 = 0;
+    if vf(c, slot, V_STATE) == ST_LOCKED && pseudo_locked(c, slot, count) {
+        merge_only = 1;
+    }
+    vpush(out, merge_only);
+    return 0;
+}
+
+// A reference can move one step round a loop per walk; more than this many
+// walks and the loop is rejected.
+const LOOP_WALKS = 8;
+
+// After the loop: the state at loop entry (the normal exit), joined with
+// the state at every `break`. A value moved on a path that breaks is moved
+// after the loop. A reference may borrow whatever it borrowed at loop entry,
+// at any `break`, or at any back edge.
+fn check_loop_body(c: i64, n: i64, cond: i64, body: i64, pre: i64, long_message: bool) -> i64 {
+    let loop_ = vfill(vnew_cap(LP_WIDTH), LP_WIDTH, 0);
+    vset(loop_, LP_PRE, pre);
+    let outer = ck(c, CK_LOOP);
+    mark_jump_list(c, body);
+    let mut walks: i64 = 0;
+    let mut again = true;
+    while again {
+        vset(loop_, LP_EXITS, vnew());
+        vset(loop_, LP_JUMPS, 0);
+        vset(loop_, LP_BREAKS, 0);
+        let entry = snapshot(c);
+        if walks > 0 && cond >= 0 {
+            check_expr(c, cond);
         }
-        if slot_visible(c, i) && pre_state == ST_ACTIVE && !is_copy_name(c, name, i) && vf(c, i, V_STATE) == ST_SPENT {
-            if long_message {
-                cfail(c, n, text_cat3("Cannot consume linear resource ", quoted(c, name), " inside a loop. It was declared outside the loop and would be double-freed/moved on subsequent iterations."));
-            }
-            cfail(c, n, text_cat3("Cannot consume linear resource ", quoted(c, name), " inside a loop."));
+        ck_set(c, CK_LOOP, loop_);
+        check_body(c, body);
+        ck_set(c, CK_LOOP, outer);
+        // A body that always jumps or returns never falls into its back edge
+        // (each `continue` was checked where it stands).
+        if vget(loop_, LP_JUMPS) == 0 || !body_diverges(c, body) {
+            check_back_edge(c, n, pre, long_message);
         }
-        k = k + 1;
+        if !body_diverges(c, body) {
+            record_exit(c, loop_, false);
+        }
+        restore(c, entry);
+        again = carry_borrows(c, loop_);
+        walks = walks + 1;
+        // walk LOOP_WALKS may still change something that the next one confirms
+        if again && walks > LOOP_WALKS {
+            return cfail(c, n, "References are passed along too many times in this loop to check.");
+        }
     }
     restore(c, pre);
+    // `while true` is left only by a `break`
+    join_exits(c, loop_, cond >= 0 && nk(c, cond) == K_BOOL && na(c, cond) == 1);
     update_borrow_states(c);
     return 0;
+}
+
+fn join_exits(c: i64, loop_: i64, endless: bool) -> i64 {
+    let exits = vget(loop_, LP_EXITS);
+    // slots whose entry borrows have been set aside (endless loops)
+    let replaced = vnew();
+    let mut k: i64 = 0;
+    while k < vlen(exits) {
+        let slot = vget(exits, k);
+        let state = vget(exits, k + 1);
+        let prov = vget(exits, k + 2);
+        if slot_visible(c, slot) && (state >= 0 || !endless) {
+            if state == ST_SPENT {
+                sset(c, slot, V_STATE, ST_SPENT);
+            }
+            // when every `break` wrote the slot, entry is no way out of it
+            if endless && !prov_has(replaced, slot) && break_records(exits, slot) >= vget(loop_, LP_BREAKS) {
+                vpush(replaced, slot);
+                let before = vf(c, slot, V_BORROWS);
+                set_borrows(c, slot, prov, vget(exits, k + 3));
+                widen_borrows(c, slot, before);
+            } else {
+                join_borrows(c, slot, prov, vget(exits, k + 3));
+            }
+        }
+        k = k + 4;
+    }
+    // back edges of an endless loop add names but are no way out
+    k = 0;
+    while endless && k < vlen(exits) {
+        if vget(exits, k + 1) < 0 && slot_visible(c, vget(exits, k)) {
+            widen_borrows(c, vget(exits, k), vget(exits, k + 2));
+        }
+        k = k + 4;
+    }
+    return 0;
+}
+
+fn break_records(exits: i64, slot: i64) -> i64 {
+    let mut n: i64 = 0;
+    let mut k: i64 = 0;
+    while k < vlen(exits) {
+        if vget(exits, k) == slot && vget(exits, k + 1) >= 0 {
+            n = n + 1;
+        }
+        k = k + 4;
+    }
+    return n;
+}
+
+// Gives each outer reference what a back edge says it may borrow in the next
+// iteration. True when that changed one, so the body needs another walk.
+// Names local to the body end with the iteration and are not carried.
+fn carry_borrows(c: i64, loop_: i64) -> bool {
+    let count = vget(vget(loop_, LP_PRE), 0);
+    let exits = vget(loop_, LP_EXITS);
+    let mut changed = false;
+    let mut k: i64 = 0;
+    while k < vlen(exits) {
+        let slot = vget(exits, k);
+        let prov = vget(exits, k + 2);
+        if vget(exits, k + 1) < 0 && slot_visible(c, slot) {
+            let mut outer: i64 = -1;
+            if prov >= 0 {
+                outer = vnew();
+                let mut j: i64 = 0;
+                while j < vlen(prov) {
+                    let target = lookup(c, vget(prov, j));
+                    if target >= 0 && target < count {
+                        vpush(outer, vget(prov, j));
+                    }
+                    j = j + 1;
+                }
+            }
+            if join_borrows(c, slot, outer, vget(exits, k + 3)) {
+                changed = true;
+            }
+        }
+        k = k + 4;
+    }
+    if changed {
+        update_borrow_states(c);
+    }
+    return changed;
+}
+
+fn prov_has(prov: i64, name: i64) -> bool {
+    if prov < 0 {
+        return false;
+    }
+    let mut i: i64 = 0;
+    while i < vlen(prov) {
+        if vget(prov, i) == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
 }
 
 // Element type of `for x in iter`: the elements of an array or slice
@@ -1590,6 +3163,21 @@ fn match_generic(c: i64, name: i64, pty: i64, aty: i64) -> i64 {
         if na(c, pty) == name {
             return aty;
         }
+        // `Box<T>` against `Box<i64>`: match the arguments pairwise
+        let ps = instance_of(c, pty);
+        if ps >= 0 {
+            let inst = instance_of(c, ty_unwrap(c, aty));
+            if inst >= 0 && nd(c, inst) == nd(c, ps) {
+                let mut j: i64 = 0;
+                while j < list_len(c, nc(c, ps)) {
+                    let r = match_generic(c, name, list_at(c, nc(c, ps), j), list_at(c, nc(c, inst), j));
+                    if r >= 0 {
+                        return r;
+                    }
+                    j = j + 1;
+                }
+            }
+        }
         return -1;
     }
     if (k == T_REF || k == T_PTR || k == T_SLICE || k == T_ARRAY) && nk(c, aty) == k {
@@ -1609,7 +3197,7 @@ fn match_generic(c: i64, name: i64, pty: i64, aty: i64) -> i64 {
 }
 
 fn generic_class(c: i64, t: i64) -> i64 {
-    if t >= 0 && t != ck(c, CK_TY_UNK) && ty_is_copy(c, t) {
+    if t >= 0 && t != ck(c, CK_TY_UNK) && ty_is_copy(c, unaliased(c, t)) {
         return ck(c, CK_TY_I64);
     }
     return ck(c, CK_TY_OPAQUE);
@@ -1674,17 +3262,30 @@ fn check_instantiation(c: i64, f: i64, bindings: i64) -> i64 {
     return 0;
 }
 
+// A generic body with no instantiation to supply its types: each
+// parameter is linear and of no known type.
+fn opaque_bindings(c: i64, f: i64) -> i64 {
+    let opaque = vnew();
+    let mut g: i64 = 0;
+    while g < list_len(c, nb(c, f)) {
+        vpush(opaque, list_at(c, nb(c, f), g));
+        vpush(opaque, ck(c, CK_TY_OPAQUE));
+        g = g + 1;
+    }
+    return opaque;
+}
+
 // Check every queued instantiation (which may queue more), then each
 // generic function nothing instantiated, with its parameters linear.
-fn check_instantiations(c: i64) -> i64 {
+fn check_instantiations(c: i64, from: i64, pend: i64) -> i64 {
     let pending = ck(c, CK_PENDING);
-    let mut i: i64 = 0;
+    let mut i: i64 = pend;
     while i < vlen(pending) {
         check_instantiation(c, vget(pending, i), vget(pending, i + 1));
         i = i + 2;
     }
     let items = cx(c, CX_ITEMS);
-    let mut j: i64 = 0;
+    let mut j: i64 = from;
     while j < vlen(items) {
         let f = vget(items, j);
         if nk(c, f) == K_FN && list_len(c, nb(c, f)) > 0 {
@@ -1697,12 +3298,32 @@ fn check_instantiations(c: i64) -> i64 {
                 p = p + 2;
             }
             if !used {
-                check_instantiation(c, f, vnew());
+                check_instantiation(c, f, opaque_bindings(c, f));
             }
         }
         j = j + 1;
     }
     return 0;
+}
+
+// All parameters are in scope for every size in the signature, including
+// the return type and parameters declared before the shadowing name.
+fn check_signature(c: i64, n: i64) -> i64 {
+    let params = nc(c, n);
+    let names = vnew();
+    let mut i: i64 = 0;
+    while i < list_len(c, params) {
+        vpush(names, list_at(c, params, i));
+        declare(c, list_at(c, params, i), list_at(c, params, i + 1), 0);
+        i = i + 2;
+    }
+    let mut p: i64 = 1;
+    while p < list_len(c, params) {
+        check_type_sizes(c, list_at(c, params, p));
+        p = p + 2;
+    }
+    check_type_sizes(c, nd(c, n));
+    return names;
 }
 
 fn check_function(c: i64, n: i64, is_macro: bool) -> i64 {
@@ -1712,6 +3333,8 @@ fn check_function(c: i64, n: i64, is_macro: bool) -> i64 {
     let saved_ret = ck(c, CK_RET);
     let saved_locks = ck(c, CK_LENSLOCK);
     let saved_lens = ck(c, CK_LENSCOUNT);
+    let saved_loop = ck(c, CK_LOOP);
+    ck_set(c, CK_LOOP, -1);
     if is_macro {
         // Macro bodies start from an empty scope (no globals).
         ck_set(c, CK_FLOOR, var_count(c));
@@ -1719,15 +3342,7 @@ fn check_function(c: i64, n: i64, is_macro: bool) -> i64 {
     ck_set(c, CK_LENSLOCK, vnew());
     ck_set(c, CK_LENSCOUNT, 0);
     ck_set(c, CK_RET, nd(c, n));
-    let params = nc(c, n);
-    let names = vnew();
-    let mut i: i64 = 0;
-    while i < list_len(c, params) {
-        vpush(names, list_at(c, params, i));
-        declare(c, list_at(c, params, i), list_at(c, params, i + 1), 0);
-        i = i + 2;
-    }
-    ck_set(c, CK_PARAMS, names);
+    ck_set(c, CK_PARAMS, check_signature(c, n));
     update_borrow_states(c);
     let body = ne(c, n);
     check_body(c, body);
@@ -1751,44 +3366,40 @@ fn check_function(c: i64, n: i64, is_macro: bool) -> i64 {
     ck_set(c, CK_LENSLOCK, saved_locks);
     restore(c, pre);
     ck_set(c, CK_LENSCOUNT, saved_lens);
+    ck_set(c, CK_LOOP, saved_loop);
     return 0;
 }
 
 fn check_lens(c: i64, n: i64) -> i64 {
     let target = na(c, n);
     let slot = lookup(c, target);
+    if slot < 0 && ck(c, CK_SCRIPT) == 0 && set_has(ck(c, CK_TOPLETS), target) {
+        return top_let_error(c, n, target);
+    }
     if slot < 0 || vf(c, slot, V_STATE) != ST_ACTIVE {
         return cfail(c, n, text_cat3("Cannot create lens. ", quoted(c, target), " is not Active."));
     }
-    vpush(ck(c, CK_LENSLOCK), target);
+    // Writes through the lens need a mutable target: a `let mut` binding,
+    // a reference, or a writable lens (an unknown type may be a reference).
+    let ty = vf(c, slot, V_TYPE);
+    let mut kind: i64 = 2;
+    if vf(c, slot, V_LENS) == 1 || vf(c, slot, V_MUT) == 1 || ty < 0 || ty == ck(c, CK_TY_UNK) || ty_is_ref(c, ty) {
+        kind = 1;
+    }
+    let mark = vlen(ck(c, CK_LENSLOCK));
+    vpush(ck(c, CK_LENSLOCK), slot);
     sset(c, slot, V_STATE, ST_LOCKED);
-    let lens = declare(c, nb(c, n), vf(c, slot, V_TYPE), 0);
-    vf_set(c, lens, V_LENS, 1);
+    let count = var_count(c);
+    let lens = declare(c, nb(c, n), ty, 0);
+    vf_set(c, lens, V_LENS, kind);
+    vf_set(c, lens, V_VALUE, vf(c, slot, V_VALUE));
     ck_set(c, CK_LENSCOUNT, ck(c, CK_LENSCOUNT) + 1);
-    let body = nc(c, n);
-    let mut i: i64 = 0;
-    while i < list_len(c, body) {
-        check_expr(c, list_at(c, body, i));
-        i = i + 1;
-    }
-    // exit_lens: unlock the target and drop the alias
-    let locks = ck(c, CK_LENSLOCK);
-    let kept = vnew();
-    let mut j: i64 = 0;
-    while j < vlen(locks) {
-        if vget(locks, j) != target {
-            vpush(kept, vget(locks, j));
-        }
-        j = j + 1;
-    }
-    vtrunc(locks, 0);
-    prov_merge(locks, kept);
-    let tslot = lookup(c, target);
-    if tslot >= 0 && vf(c, tslot, V_STATE) == ST_LOCKED {
-        sset(c, tslot, V_STATE, ST_ACTIVE);
-    }
+    check_body(c, nc(c, n));
+    // exit_lens: pop this lens's lock only, and end the block's scope
+    vtrunc(ck(c, CK_LENSLOCK), mark);
+    truncate_vars(c, count);
+    sset(c, slot, V_STATE, ST_ACTIVE);
     update_borrow_states(c);
-    kill_slot(c, lens);
     return 0;
 }
 
@@ -1883,27 +3494,546 @@ fn pattern_irrefutable(c: i64, p: i64) -> bool {
     return false;
 }
 
+// `t` with references and type aliases removed, or -1 when it is not known:
+// no type, a generic parameter, or an alias cycle.
+fn bare_type(c: i64, t: i64) -> i64 {
+    let mut u = t;
+    let mut depth: i64 = 0;
+    while depth < 16 {
+        if u < 0 || u == ck(c, CK_TY_UNK) {
+            return -1;
+        }
+        if nk(c, u) == T_REF {
+            u = na(c, u);
+        } else if nk(c, u) == T_CUSTOM && generic_binding(c, na(c, u)) >= 0 {
+            return -1;
+        } else if nk(c, u) == T_CUSTOM && ni(c, na(c, u), NI_TYPEKIND) == 4 {
+            u = ni(c, na(c, u), NI_TYPENODE);
+        } else {
+            return u;
+        }
+        depth = depth + 1;
+    }
+    return -1;
+}
+
+// True when `t` (from bare_type) is a type the checker is sure of.
+fn type_is_known(c: i64, t: i64) -> bool {
+    if t < 0 {
+        return false;
+    }
+    let k = nk(c, t);
+    if k == T_PRIM {
+        return na(c, t) != PRIM_VOID;
+    }
+    if k == T_CUSTOM {
+        return struct_def(c, na(c, t)) >= 0 || is_string_type(c, t);
+    }
+    return k == T_TUPLE || k == T_ARRAY || k == T_SLICE || k == T_PTR || is_string_type(c, t);
+}
+
+// Declared variant names of enum or union `name`, qualified the way a pattern
+// names them and in declaration order; empty for any other name.
+fn declared_variants(c: i64, name: i64) -> i64 {
+    let out = vnew();
+    let kind = ni(c, name, NI_TYPEKIND);
+    let decl = ni(c, name, NI_TYPENODE);
+    if (kind != 1 && kind != 2) || decl < 0 {
+        return out;
+    }
+    let mut variants = nb(c, decl);
+    if kind == 1 {
+        variants = nc(c, decl);
+    }
+    let mut i: i64 = 0;
+    while i < list_len(c, variants) {
+        vpush(out, variant_name(c, name, list_at(c, variants, i)));
+        i = i + 2;
+    }
+    return out;
+}
+
+// Coverage works on a matrix: one row of patterns per unguarded arm, where -1,
+// `_` and a binding match anything.
+fn matches_any(c: i64, p: i64) -> bool {
+    return p < 0 || nk(c, p) == P_WILD || nk(c, p) == P_IDENT;
+}
+
+// A struct pattern naming no declared struct is not tested at run time.
+fn is_untested_struct(c: i64, p: i64) -> bool {
+    return p >= 0 && nk(c, p) == P_STRUCT && pattern_struct_def(c, p) < 0;
+}
+
+// Append to `out` the row `head` followed by every column of `row` but the first.
+fn push_row(out: i64, head: i64, row: i64) -> i64 {
+    let mut i: i64 = 1;
+    while i < vlen(row) {
+        vpush(head, vget(row, i));
+        i = i + 1;
+    }
+    vpush(out, head);
+    return 0;
+}
+
+// The rows that can match constructor `want` in the first column, that column
+// replaced by the constructor's `arity` sub-patterns. `kind` is P_TUPLE (want
+// unused), P_VARIANT (the qualified name), P_LIT (1 true, 0 false) or -1,
+// which keeps only the rows that match anything there.
+fn specialize(c: i64, rows: i64, kind: i64, want: i64, arity: i64) -> i64 {
+    let out = vnew();
+    let mut r: i64 = 0;
+    while r < vlen(rows) {
+        let row = vget(rows, r);
+        let p = vget(row, 0);
+        let head = vnew();
+        let mut hit = matches_any(c, p) || is_untested_struct(c, p);
+        let mut subs: i64 = -1;
+        if !hit && nk(c, p) == kind {
+            if kind == P_TUPLE {
+                subs = na(c, p);
+                hit = list_len(c, subs) == arity;
+            } else if kind == P_VARIANT {
+                if variant_name(c, na(c, p), nb(c, p)) == want {
+                    subs = nc(c, p);
+                    hit = true;
+                }
+            } else if kind == P_LIT {
+                hit = nk(c, na(c, p)) == K_BOOL && na(c, na(c, p)) == want;
+            }
+        }
+        if hit {
+            let mut i: i64 = 0;
+            while i < arity {
+                let mut sub: i64 = -1;
+                if subs >= 0 && i < list_len(c, subs) {
+                    sub = list_at(c, subs, i);
+                }
+                vpush(head, sub);
+                i = i + 1;
+            }
+            push_row(out, head, row);
+        }
+        r = r + 1;
+    }
+    return out;
+}
+
+// The column types left after column 0 is specialized into the `arity`
+// columns `payload` names: the payload types, then every later column. A
+// payload type of -1 is one this pass does not compute.
+fn cols_specialize(c: i64, cols: i64, payload: i64, arity: i64) -> i64 {
+    let out = vnew();
+    let mut i: i64 = 0;
+    while i < arity {
+        let mut ty: i64 = -1;
+        if payload >= 0 && i < vlen(payload) {
+            ty = vget(payload, i);
+        }
+        vpush(out, ty);
+        i = i + 1;
+    }
+    i = 1;
+    while i < vlen(cols) {
+        vpush(out, vget(cols, i));
+        i = i + 1;
+    }
+    return out;
+}
+
+// The element types of tuple column `t`, or -1 where `t` is not a tuple the
+// checker resolved. An alias or a reference to a tuple is that tuple.
+fn tuple_col_types(c: i64, t: i64, arity: i64) -> i64 {
+    let out = vnew();
+    let b = bare_type(c, t);
+    let mut i: i64 = 0;
+    while i < arity {
+        let mut ty: i64 = -1;
+        if b >= 0 && nk(c, b) == T_TUPLE && i < list_len(c, na(c, b)) {
+            ty = list_at(c, na(c, b), i);
+        }
+        vpush(out, ty);
+        i = i + 1;
+    }
+    return out;
+}
+
+// The declared types of struct fields `fields`, in that order, from the struct
+// type of column 0; -1 where it is not a struct the checker resolved. An alias
+// or a reference to a struct is that struct.
+fn struct_col_types(c: i64, cols: i64, fields: i64) -> i64 {
+    let out = vnew();
+    let mut decl: i64 = -1;
+    let mut col: i64 = -1;
+    if vlen(cols) > 0 {
+        col = bare_type(c, vget(cols, 0));
+    }
+    if col >= 0 && nk(c, col) == T_CUSTOM {
+        decl = struct_def(c, na(c, col));
+    }
+    let fields_list = nb(c, decl);
+    let mut f: i64 = 0;
+    while f < vlen(fields) {
+        let mut ty: i64 = -1;
+        if decl >= 0 {
+            let idx = struct_field_index(c, decl, vget(fields, f));
+            if idx >= 0 && idx * 2 + 1 < list_len(c, fields_list) {
+                ty = list_at(c, fields_list, idx * 2 + 1);
+            }
+        }
+        vpush(out, ty);
+        f = f + 1;
+    }
+    return out;
+}
+
+// A bool literal covers only a bool column. An unknown column type still errs
+// towards coverage; a known one that is not bool leaves the literal refutable.
+fn bool_column(c: i64, t: i64) -> bool {
+    let b = bare_type(c, t);
+    return b < 0 || is_prim(c, b, PRIM_BOOL);
+}
+
+// specialize for struct patterns: one column per field any row names.
+fn struct_columns_cover(c: i64, rows: i64, cols: i64) -> bool {
+    let fields = vnew();
+    let mut r: i64 = 0;
+    while r < vlen(rows) {
+        let p = vget(vget(rows, r), 0);
+        if !matches_any(c, p) && nk(c, p) == P_STRUCT {
+            let named = nb(c, p);
+            let mut i: i64 = 0;
+            while i < list_len(c, named) {
+                let mut j: i64 = 0;
+                while j < vlen(fields) && vget(fields, j) != list_at(c, named, i) {
+                    j = j + 1;
+                }
+                if j == vlen(fields) {
+                    vpush(fields, list_at(c, named, i));
+                }
+                i = i + 2;
+            }
+        }
+        r = r + 1;
+    }
+    let out = vnew();
+    r = 0;
+    while r < vlen(rows) {
+        let row = vget(rows, r);
+        let p = vget(row, 0);
+        let any = matches_any(c, p) || is_untested_struct(c, p);
+        if any || nk(c, p) == P_STRUCT {
+            let head = vnew();
+            let mut f: i64 = 0;
+            while f < vlen(fields) {
+                let mut sub: i64 = -1;
+                if !any {
+                    let named = nb(c, p);
+                    let mut i: i64 = 0;
+                    while i < list_len(c, named) {
+                        if list_at(c, named, i) == vget(fields, f) {
+                            sub = list_at(c, named, i + 1);
+                        }
+                        i = i + 2;
+                    }
+                }
+                vpush(head, sub);
+                f = f + 1;
+            }
+            push_row(out, head, row);
+        }
+        r = r + 1;
+    }
+    return rows_cover(c, out, cols_specialize(c, cols, struct_col_types(c, cols, fields), vlen(fields)));
+}
+
+// The payload type of variant `want` (its qualified name) of the union `owner`
+// declares, or -1.
+fn union_payload_type(c: i64, owner: i64, want: i64) -> i64 {
+    let variants = nb(c, ni(c, owner, NI_TYPENODE));
+    let mut i: i64 = 0;
+    while i < list_len(c, variants) {
+        if variant_name(c, owner, list_at(c, variants, i)) == want {
+            return payload_type(c, owner, list_at(c, variants, i));
+        }
+        i = i + 2;
+    }
+    return -1;
+}
+
+// The payload types of variant `want` in column 0's union: its one payload
+// for a variant that carries one, and nothing for a unit variant. -1 where the
+// column is not a union the checker resolved.
+fn variant_col_types(c: i64, cols: i64, want: i64, arity: i64) -> i64 {
+    let out = vnew();
+    let mut pay: i64 = -1;
+    let mut col: i64 = -1;
+    if vlen(cols) > 0 {
+        col = bare_type(c, vget(cols, 0));
+    }
+    if col >= 0 && nk(c, col) == T_CUSTOM && ni(c, na(c, col), NI_TYPEKIND) == 2 {
+        pay = union_payload_type(c, na(c, col), want);
+    }
+    let mut i: i64 = 0;
+    while i < arity {
+        let mut ty: i64 = -1;
+        if i == 0 {
+            ty = pay;
+        }
+        vpush(out, ty);
+        i = i + 1;
+    }
+    return out;
+}
+
+// True when the rows with variant `want` in the first column match all of it.
+fn variant_covered(c: i64, rows: i64, cols: i64, want: i64) -> bool {
+    let mut arity: i64 = 0;
+    let mut r: i64 = 0;
+    while r < vlen(rows) {
+        let p = vget(vget(rows, r), 0);
+        if !matches_any(c, p) && nk(c, p) == P_VARIANT && variant_name(c, na(c, p), nb(c, p)) == want {
+            if list_len(c, nc(c, p)) > arity {
+                arity = list_len(c, nc(c, p));
+            }
+        }
+        r = r + 1;
+    }
+    let payload = variant_col_types(c, cols, want, arity);
+    return rows_cover(c, specialize(c, rows, P_VARIANT, want, arity), cols_specialize(c, cols, payload, arity));
+}
+
+// True when every value of the columns `cols` names matches some row. Errs
+// towards true where the patterns do not say what the values are.
+fn rows_cover(c: i64, rows: i64, cols: i64) -> bool {
+    if vlen(cols) == 0 {
+        return vlen(rows) > 0;
+    }
+    let mut head: i64 = -1;
+    let mut r: i64 = 0;
+    while r < vlen(rows) {
+        let row = vget(rows, r);
+        let mut i: i64 = 0;
+        while i < vlen(cols) && matches_any(c, vget(row, i)) {
+            i = i + 1;
+        }
+        if i == vlen(cols) {
+            return true;
+        }
+        let p = vget(row, 0);
+        if head < 0 && !matches_any(c, p) && !is_untested_struct(c, p) {
+            head = p;
+        }
+        r = r + 1;
+    }
+    if head >= 0 {
+        let k = nk(c, head);
+        if k == P_TUPLE {
+            let arity = list_len(c, na(c, head));
+            let payload = tuple_col_types(c, vget(cols, 0), arity);
+            return rows_cover(c, specialize(c, rows, P_TUPLE, 0, arity), cols_specialize(c, cols, payload, arity));
+        }
+        if k == P_STRUCT {
+            return struct_columns_cover(c, rows, cols);
+        }
+        if k == P_VARIANT {
+            let variants = declared_variants(c, na(c, head));
+            let mut v: i64 = 0;
+            while v < vlen(variants) {
+                if !variant_covered(c, rows, cols, vget(variants, v)) {
+                    return false;
+                }
+                v = v + 1;
+            }
+            // Variants of an undeclared owner are unknown: nothing to prove.
+            return true;
+        }
+        if k == P_LIT && nk(c, na(c, head)) == K_BOOL && bool_column(c, vget(cols, 0)) {
+            let tail = cols_specialize(c, cols, -1, 0);
+            return rows_cover(c, specialize(c, rows, P_LIT, 1, 0), tail) && rows_cover(c, specialize(c, rows, P_LIT, 0, 0), tail);
+        }
+    }
+    // Integer and string literals never cover their type by themselves.
+    return rows_cover(c, specialize(c, rows, -1, 0, 0), cols_specialize(c, cols, -1, 0));
+}
+
+// The one-column matrix of a match on `t`: its unguarded arm patterns, without
+// the patterns of another struct, which never match.
+fn match_rows(c: i64, t: i64, arms: i64) -> i64 {
+    let rows = vnew();
+    let mut i: i64 = 0;
+    while i < list_len(c, arms) {
+        let pat = list_at(c, arms, i);
+        let other = t >= 0 && nk(c, t) == T_CUSTOM && struct_def(c, na(c, t)) >= 0 && nk(c, pat) == P_STRUCT && !is_untested_struct(c, pat) && pattern_canon(c, na(c, pat)) != na(c, t);
+        if list_at(c, arms, i + 1) < 0 && !other {
+            let row = vnew();
+            vpush(row, pat);
+            vpush(rows, row);
+        }
+        i = i + 3;
+    }
+    return rows;
+}
+
+// `'a', 'b'` for the names in `names`.
+fn quoted_names(c: i64, names: i64) -> i64 {
+    let mut out = "";
+    let mut i: i64 = 0;
+    while i < vlen(names) {
+        if i > 0 {
+            out = text_cat(out, ", ");
+        }
+        out = text_cat(out, quoted(c, vget(names, i)));
+        i = i + 1;
+    }
+    return out;
+}
+
+// Every value of the subject must reach a body through unguarded arms. Only a
+// match that provably misses a value is rejected: an enum or union must cover
+// every declared variant (payloads included), a bool both true and false, any
+// other known type needs a wildcard unless its patterns cover it, and a
+// subject of unknown type is accepted.
+fn check_match_covers(c: i64, n: i64, tt: i64, arms: i64) -> i64 {
+    let t = bare_type(c, tt);
+    if t < 0 {
+        return 0;
+    }
+    let rows = match_rows(c, t, arms);
+    // The subject's column type: patterns alone never widen it.
+    let cols = vnew();
+    vpush(cols, t);
+    let done = vnew();
+    let mut missing = vnew();
+    let mut variants: i64 = -1;
+    if nk(c, t) == T_CUSTOM {
+        let kind = ni(c, na(c, t), NI_TYPEKIND);
+        if kind == 1 || kind == 2 {
+            variants = declared_variants(c, na(c, t));
+        }
+    }
+    if variants >= 0 {
+        let mut i: i64 = 0;
+        while i < vlen(variants) {
+            if !variant_covered(c, rows, cols, vget(variants, i)) {
+                vpush(missing, vget(variants, i));
+            }
+            i = i + 1;
+        }
+    } else if rows_cover(c, rows, cols) {
+        return 0;
+    } else if is_prim(c, t, PRIM_BOOL) {
+        if !rows_cover(c, specialize(c, rows, P_LIT, 1, 0), done) {
+            vpush(missing, intern(c, "true"));
+        }
+        if !rows_cover(c, specialize(c, rows, P_LIT, 0, 0), done) {
+            vpush(missing, intern(c, "false"));
+        }
+    } else if type_is_known(c, t) {
+        return cfail(c, n, "Match is not exhaustive: add a '_' arm to cover the remaining values.");
+    }
+    if vlen(missing) > 0 {
+        return cfail(c, n, text_cat3("Match is not exhaustive: missing ", quoted_names(c, missing), "."));
+    }
+    return 0;
+}
+
+// How many times the [name, value]* list of a struct literal names `field`.
+fn sinit_field_count(c: i64, fields: i64, field: i64) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: i64 = 0;
+    while i < list_len(c, fields) {
+        if list_at(c, fields, i) == field {
+            n = n + 1;
+        }
+        i = i + 2;
+    }
+    return n;
+}
+
+// A struct literal must name every declared field once: ngen zeroes what the
+// literal omits, which is a null pointer for a linear field, and a repeated
+// field silently drops the values written before it.
+fn check_sinit_fields(c: i64, n: i64, decl: i64, fields: i64) -> i64 {
+    if decl < 0 {
+        return 0;
+    }
+    let mut i: i64 = 0;
+    while i < list_len(c, fields) {
+        let field = list_at(c, fields, i);
+        if sinit_field_count(c, fields, field) > 1 {
+            return cfail(c, n, text_cat3("Struct ", quoted(c, na(c, n)), text_cat3(" literal has a duplicate field ", quoted(c, field), ".")));
+        }
+        i = i + 2;
+    }
+    let declared = nb(c, decl);
+    let mut d: i64 = 0;
+    while d < list_len(c, declared) {
+        let field = list_at(c, declared, d);
+        if sinit_field_count(c, fields, field) == 0 {
+            return cfail(c, n, text_cat3("Struct ", quoted(c, na(c, n)), text_cat3(" literal is missing field ", quoted(c, field), ".")));
+        }
+        d = d + 2;
+    }
+    return 0;
+}
+
 // Check arm `i` entered with `entry` spent (slots an earlier guard spent on
 // this path, or -1) and tally its exit into spent/hits unless the body
-// diverges. Returns what the arm's own guard spent, or -1.
-fn check_arm(c: i64, arms: i64, i: i64, tt: i64, entry: i64, spent: i64, hits: i64) -> i64 {
+// diverges. `failed` holds what the guards before this one borrowed; the
+// first `fend` entries of it are those (later ones belong to this arm's own
+// guard, which must never lock the arm that made them, on either pass).
+// Returns what the arm's own guard spent, or -1.
+fn check_arm(c: i64, arms: i64, i: i64, tt: i64, vt: i64, entry: i64, spent: i64, hits: i64, failed: i64, fend: i64, ends: i64) -> i64 {
     let pre = snapshot(c);
     let count = vget(pre, 0);
     if entry >= 0 {
         spend_slots(c, entry);
     }
-    bind_pattern(c, list_at(c, arms, i), tt, 0);
+    // what an earlier guard borrowed before it failed
+    let mut f: i64 = 0;
+    while f < fend {
+        let slot = vget(failed, f);
+        if slot_visible(c, slot) {
+            if vget(failed, f + 3) == 1 {
+                set_borrows(c, slot, vget(failed, f + 1), vget(failed, f + 2));
+            } else {
+                join_borrows(c, slot, vget(failed, f + 1), vget(failed, f + 2));
+            }
+        }
+        f = f + 4;
+    }
+    if fend > 0 {
+        update_borrow_states(c);
+    }
+    bind_pattern(c, list_at(c, arms, i), tt, vt, 0, true);
     let guard = list_at(c, arms, i + 1);
     let mut guard_spent: i64 = -1;
     if guard >= 0 {
         check_expr(c, guard);
         guard_spent = guard_spends(c, pre, count);
+        // a guard that fails leaves what it borrowed; after an irrefutable
+        // pattern it always ran
+        let mut ran: i64 = 0;
+        if pattern_irrefutable(c, list_at(c, arms, i)) {
+            ran = 1;
+        }
+        let noted = note_borrows(c, pre);
+        let mut q: i64 = 0;
+        while q < vlen(noted) {
+            vpush(failed, vget(noted, q));
+            vpush(failed, vget(noted, q + 1));
+            vpush(failed, vget(noted, q + 2));
+            vpush(failed, ran);
+            q = q + 3;
+        }
     }
     check_expr(c, list_at(c, arms, i + 2));
     let t = touched_slots(c, pre, count);
     let mut a: i64 = 0;
     if node_diverges(c, list_at(c, arms, i + 2)) {
         a = vlen(t);
+    } else {
+        vpush(ends, note_borrows(c, pre));
     }
     while a < vlen(t) {
         let slot = vget(t, a);
@@ -1924,9 +4054,71 @@ fn check_arm(c: i64, arms: i64, i: i64, tt: i64, entry: i64, spent: i64, hits: i
     return guard_spent;
 }
 
+// (slot, borrows, maybe) of each outer slot written since `pre`.
+fn note_borrows(c: i64, pre: i64) -> i64 {
+    let t = touched_slots(c, pre, vget(pre, 0));
+    let out = vnew();
+    let mut k: i64 = 0;
+    while k < vlen(t) {
+        vpush(out, vget(t, k));
+        vpush(out, vf(c, vget(t, k), V_BORROWS));
+        vpush(out, vf(c, vget(t, k), V_MAYBE));
+        k = k + 1;
+    }
+    return out;
+}
+
+// After a match: a reference may borrow what it did before or at the end of
+// any arm that goes on, and surely borrows what it does at every such end.
+fn join_arms(c: i64, ends: i64) -> i64 {
+    let slots = vnew();
+    let mut e: i64 = 0;
+    while e < vlen(ends) {
+        let end = vget(ends, e);
+        let mut k: i64 = 0;
+        while k < vlen(end) {
+            if slot_visible(c, vget(end, k)) {
+                prov_add(slots, vget(end, k));
+            }
+            k = k + 3;
+        }
+        e = e + 1;
+    }
+    let mut s: i64 = 0;
+    while s < vlen(slots) {
+        let slot = vget(slots, s);
+        let before = vf(c, slot, V_BORROWS);
+        let before_maybe = vf(c, slot, V_MAYBE);
+        e = 0;
+        while e < vlen(ends) {
+            let end = vget(ends, e);
+            let mut prov = before;
+            let mut maybe = before_maybe;
+            let mut k: i64 = 0;
+            while k < vlen(end) {
+                if vget(end, k) == slot {
+                    prov = vget(end, k + 1);
+                    maybe = vget(end, k + 2);
+                }
+                k = k + 3;
+            }
+            if e == 0 {
+                set_borrows(c, slot, prov, maybe);
+            } else {
+                join_borrows(c, slot, prov, maybe);
+            }
+            e = e + 1;
+        }
+        widen_borrows(c, slot, before);
+        s = s + 1;
+    }
+    return 0;
+}
+
 fn check_match(c: i64, n: i64) -> i64 {
     let target = na(c, n);
     check_expr(c, target);
+    let vt = value_type(c, target);
     let mut tt = infer_type(c, target);
     if tt < 0 {
         tt = ck(c, CK_TY_UNK);
@@ -1946,6 +4138,10 @@ fn check_match(c: i64, n: i64) -> i64 {
     // Spends of guards on irrefutable patterns: every later arm is reached
     // only after such a guard ran and failed, so they apply on every entry.
     let forced = vnew();
+    // (slot, borrows, maybe, ran) left by earlier guards, and the borrows
+    // at the end of every arm that goes on (`note_borrows`)
+    let failed = vnew();
+    let ends = vnew();
     let mut exits: i64 = 0;
     let mut i: i64 = 0;
     while i < list_len(c, arms) {
@@ -1963,10 +4159,12 @@ fn check_match(c: i64, n: i64) -> i64 {
             base = forced;
         }
         let mut ways: i64 = 1;
-        let own = check_arm(c, arms, i, tt, base, spent, hits);
+        // Only the guards before this arm reach it, on either pass.
+        let fend = vlen(failed);
+        let own = check_arm(c, arms, i, tt, vt, base, spent, hits, failed, fend, ends);
         if vlen(entry) > 0 {
             prov_merge(entry, forced);
-            check_arm(c, arms, i, tt, entry, spent, hits);
+            check_arm(c, arms, i, tt, vt, entry, spent, hits, failed, fend, ends);
             ways = 2;
         }
         if !node_diverges(c, list_at(c, arms, i + 2)) {
@@ -1993,7 +4191,9 @@ fn check_match(c: i64, n: i64) -> i64 {
         }
         m = m + 1;
     }
+    join_arms(c, ends);
     update_borrow_states(c);
+    check_match_covers(c, n, tt, arms);
     return 0;
 }
 
@@ -2019,27 +4219,142 @@ fn check_call_args(c: i64, n: i64) -> i64 {
         }
         let mut i: i64 = 0;
         while i < want {
-            let expected = struct_name_of(c, list_at(c, params, i * 2 + 1));
-            if expected >= 0 {
+            let pty = list_at(c, params, i * 2 + 1);
+            let expected = struct_name_of(c, pty);
+            if instance_of(c, ty_unwrap(c, pty)) >= 0 {
+                check_instance_arg(c, n, i, pty, nb(c, f));
+            } else if expected >= 0 {
                 let actual = struct_name_of(c, infer_type(c, list_at(c, args, i)));
-                if actual >= 0 && actual != expected {
+                let gens = nb(c, f);
+                if actual >= 0 && actual != expected && !(vget(c, CX_GINST) != 0 && type_fits(c, pty, infer_type(c, list_at(c, args, i)), gens, 0)) {
                     cfail(c, list_at(c, args, i), text_cat3("Argument ", text_of_int(i + 1), text_cat3(" of ", quoted(c, name), text_cat3(" expects struct ", quoted(c, expected), text_cat3(" but got ", quoted(c, actual), ".")))));
                 }
             }
             i = i + 1;
         }
+        if list_len(c, nb(c, f)) > 0 {
+            check_generic_args(c, n, f);
+        }
         return 0;
     }
-    if variant_disc(c, name) >= 0 || !fn_known(c, target) {
+    if is_variant(c, name) || !fn_known(c, target) {
         return 0;
     }
     let mut sym = target;
-    if text_eq(name_text(c, target), "abort") {
+    if target == ck(c, CK_ID_ABORT) {
         sym = intern(c, "track_abort");
     }
     let want = ni(c, sym, NI_EXTERN);
     if want >= 0 && want != got {
         return cfail(c, n, text_cat3("Builtin ", quoted(c, name), text_cat3(" expects ", text_of_int(want), text_cat3(" argument(s) but got ", text_of_int(got), "."))));
+    }
+    return 0;
+}
+
+// A `Box<..>` parameter takes only an instance of `Box` that fits it: the
+// callee reads the value's fields. An argument of unknown type passes.
+fn check_instance_arg(c: i64, call: i64, i: i64, pty: i64, gens: i64) -> i64 {
+    let arg = list_at(c, nb(c, call), i);
+    let have = value_type(c, arg);
+    let h = ty_unwrap(c, have);
+    // unions and the builtin containers have no type class, yet are no struct
+    let mut other = false;
+    if h >= 0 && nk(c, h) == T_CUSTOM && struct_def(c, na(c, h)) < 0 && generic_binding(c, na(c, h)) < 0 {
+        let text = name_text(c, na(c, h));
+        other = is_payload_union(c, na(c, h)) || text_eq(text, "Vec") || text_eq(text, "Ring") || text_eq(text, "Map");
+    }
+    if !other && type_fits(c, pty, have, gens, 0) {
+        return 0;
+    }
+    return cfail(c, arg, text_cat3("Argument ", text_of_int(i + 1), text_cat3(" of ", quoted(c, na(c, call)), text_cat3(" expects struct ", quoted(c, na(c, ty_unwrap(c, pty))), text_cat3(" but got '", type_text(c, h), "'.")))));
+}
+
+// Each type parameter's binding, as the result type takes it, against the
+// other arguments. Only fully known types can conflict.
+fn check_generic_args(c: i64, call: i64, f: i64) -> i64 {
+    let generics = nb(c, f);
+    let params = nc(c, f);
+    let args = nb(c, call);
+    let mut g: i64 = 0;
+    while g < list_len(c, generics) {
+        let name = list_at(c, generics, g);
+        let mut from: i64 = -1;
+        let mut p: i64 = 0;
+        while from < 0 && p < list_len(c, params) {
+            let pty = list_at(c, params, p + 1);
+            if nk(c, pty) == T_CUSTOM && na(c, pty) == name {
+                from = p / 2;
+            }
+            p = p + 2;
+        }
+        p = 0;
+        while from < 0 && p < list_len(c, params) {
+            let pty = ty_unwrap(c, list_at(c, params, p + 1));
+            if instance_of(c, pty) >= 0 {
+                // the head bound from this argument or a later one; if this
+                // one is not known, neither is the binding
+                if !value_fully_known(c, list_at(c, args, p / 2), false) {
+                    break;
+                }
+                if match_generic(c, name, pty, infer_type(c, list_at(c, args, p / 2))) >= 0 {
+                    from = p / 2;
+                }
+            }
+            p = p + 2;
+        }
+        g = g + 1;
+        if from < 0 || !value_fully_known(c, list_at(c, args, from), false) {
+            continue;
+        }
+        let bound = match_generic(c, name, ty_unwrap(c, list_at(c, params, from * 2 + 1)), value_type(c, list_at(c, args, from)));
+        if bound < 0 || !type_fully_known(c, bound, 0) {
+            continue;
+        }
+        let mut i: i64 = 0;
+        while i < list_len(c, args) {
+            let arg = list_at(c, args, i);
+            if value_fully_known(c, arg, false) {
+                check_bound_arg(c, call, i, name, bound, list_at(c, params, i * 2 + 1), value_type(c, arg));
+            }
+            i = i + 1;
+        }
+    }
+    return 0;
+}
+
+// Argument `i`, of type `have`, wherever its parameter type `pty` says `name`.
+fn check_bound_arg(c: i64, call: i64, i: i64, name: i64, bound: i64, pty: i64, have: i64) -> i64 {
+    let h = ty_unwrap(c, have);
+    if pty < 0 || h < 0 {
+        return 0;
+    }
+    let k = nk(c, pty);
+    if k == T_REF {
+        return check_bound_arg(c, call, i, name, bound, na(c, pty), h);
+    }
+    if k == T_CUSTOM && na(c, pty) == name {
+        if !type_fits(c, bound, h, -1, 0) {
+            cfail(c, list_at(c, nb(c, call), i), text_cat3("Argument ", text_of_int(i + 1), text_cat3(" of ", quoted(c, na(c, call)), text_cat3(text_cat3(" expects '", type_text(c, ty_unwrap(c, bound)), "' but got '"), type_text(c, h), "'."))));
+        }
+        return 0;
+    }
+    let mut want: i64 = -1;
+    let mut got: i64 = -1;
+    let ps = instance_of(c, pty);
+    let hs = instance_of(c, h);
+    if ps >= 0 && hs >= 0 && nd(c, ps) == nd(c, hs) {
+        want = nc(c, ps);
+        got = nc(c, hs);
+    } else if k == T_TUPLE && nk(c, h) == T_TUPLE {
+        want = na(c, pty);
+        got = na(c, h);
+    } else if (k == T_PTR || k == T_SLICE || k == T_ARRAY) && nk(c, h) == k {
+        return check_bound_arg(c, call, i, name, bound, na(c, pty), na(c, h));
+    }
+    let mut j: i64 = 0;
+    while want >= 0 && j < list_len(c, want) && j < list_len(c, got) {
+        check_bound_arg(c, call, i, name, bound, list_at(c, want, j), list_at(c, got, j));
+        j = j + 1;
     }
     return 0;
 }
@@ -2056,9 +4371,12 @@ fn check_place(c: i64, place: i64) -> i64 {
         return check_place(c, na(c, place));
     }
     if k == K_VAR {
-        check_borrow(c, place);
+        check_borrow_at(c, place, false);
         let name = na(c, place);
         let slot = lookup(c, name);
+        if vf(c, slot, V_LENS) == 2 {
+            return cfail(c, place, text_cat3("Cannot mutate through lens ", quoted(c, name), ". Its target is immutable; declare the target with 'let mut'."));
+        }
         if vf(c, slot, V_MUT) == 0 && vf(c, slot, V_LENS) == 0 {
             return cfail(c, place, text_cat3("Cannot mutate immutable variable ", quoted(c, name), text_cat3(". Use 'let mut ", name_text(c, name), "' to declare a mutable variable.")));
         }
@@ -2076,20 +4394,28 @@ fn check_assign(c: i64, n: i64) -> i64 {
         let name = na(c, target);
         let slot = lookup(c, name);
         if slot < 0 {
-            return cfail(c, n, text_cat3("Undeclared variable ", quoted(c, name), "."));
+            return missing_variable(c, n, name);
         }
         if vf(c, slot, V_MUT) == 0 {
             return cfail(c, n, text_cat3("Cannot mutate immutable variable ", quoted(c, name), text_cat3(". Use 'let mut ", name_text(c, name), "' to declare a mutable variable.")));
+        }
+        if lens_locked_slot(c, slot) {
+            return cfail(c, n, text_cat3("Resource ", quoted(c, name), " is frozen (either locked in a lens or borrowed)."));
         }
         sset(c, slot, V_STATE, ST_ACTIVE);
         let ty = infer_type(c, value);
         if ty >= 0 {
             sset(c, slot, V_TYPE, ty);
             if ty_is_ref(c, ty) {
-                set_borrows(c, slot, provenance(c, value));
+                bind_borrows(c, slot, value);
             } else {
-                sset(c, slot, V_BORROWS, -1);
+                set_borrows(c, slot, -1, -1);
             }
+        }
+        // on any path: what a later pattern relies on must hold for every value
+        let had = ty_unwrap(c, vf(c, slot, V_VALUE));
+        if !ty_known_scalar(c, had) && !same_value_type(c, had, value_type(c, value)) {
+            vf_set(c, slot, V_VALUE, ck(c, CK_TY_UNK));
         }
     } else {
         check_place(c, target);
@@ -2100,8 +4426,11 @@ fn check_assign(c: i64, n: i64) -> i64 {
 
 fn check_expr(c: i64, n: i64) -> i64 {
     let k = nk(c, n);
-    if k == K_INT || k == K_STR || k == K_BOOL || k == K_TYPEDEF || k == K_STRUCT {
+    if k == K_INT || k == K_STR || k == K_BOOL {
         return 0;
+    }
+    if k == K_TYPEDEF {
+        return check_type_sizes(c, nb(c, n));
     }
     if k == K_VAR {
         return read_or_move(c, n, na(c, n));
@@ -2119,7 +4448,16 @@ fn check_expr(c: i64, n: i64) -> i64 {
     if k == K_UN {
         return check_expr(c, nb(c, n));
     }
-    if k == K_ARRAY || k == K_TUPLE {
+    if k == K_ARRAY_REP {
+        let count = array_rep_count(c, n);
+        if nc(c, n) >= 0 {
+            check_size_expr(c, nc(c, n), npos(c, n));
+        }
+        if count > 1 && !repeat_is_copy(c, list_at(c, na(c, n), 0)) {
+            return cfail(c, n, text_cat3("Cannot repeat a non-Copy value ", text_of_int(count), " times: a linear value cannot be duplicated."));
+        }
+    }
+    if k == K_ARRAY || k == K_ARRAY_REP || k == K_TUPLE {
         return check_list(c, na(c, n));
     }
     if k == K_TINDEX {
@@ -2166,6 +4504,8 @@ fn check_expr(c: i64, n: i64) -> i64 {
         return 0;
     }
     if k == K_SINIT {
+        check_type_sizes(c, nc(c, n));
+        sinit_resolve(c, n);
         let fields = nb(c, n);
         let decl = struct_def(c, na(c, n));
         if decl >= 0 {
@@ -2183,10 +4523,27 @@ fn check_expr(c: i64, n: i64) -> i64 {
             check_expr(c, list_at(c, fields, i));
             i = i + 2;
         }
+        check_sinit_fields(c, n, decl, fields);
+        check_instance_fields(c, n, fields);
         return 0;
     }
     if k == K_CALL {
-        check_call_target(c, n, na(c, n));
+        // A single-item alias has no :: suffix for the backends to strip.
+        // Resolve it before argument, ownership and code generation passes,
+        // and validate the alias itself: the exported name it stands for is
+        // not registered on its own. The node records the alias it was
+        // written with, so checking this body again keeps the rewrite it
+        // already has instead of following a chain of aliases.
+        let aliases = ck(c, CK_IMPORTS);
+        let name = na(c, n);
+        check_call_target(c, n, call_written_name(c, n));
+        if call_recorded(c, n) < 0 && name < vlen(aliases) && vget(aliases, name) >= 0 && ni(c, name, NI_FN) < 0 {
+            // The rewrite puts the export behind the alias: the managed guard
+            // must judge the name the call will actually reach.
+            check_managed_call(c, n, vget(aliases, name));
+            call_note_written(c, n, name);
+            node_set_a(c, n, vget(aliases, name));
+        }
         check_call_args(c, n);
         note_instantiation(c, n);
         return check_list(c, nb(c, n));
@@ -2194,8 +4551,12 @@ fn check_expr(c: i64, n: i64) -> i64 {
     if k == K_LET {
         let value = nd(c, n);
         reject_lens_escape(c, value);
+        if nc(c, n) >= 0 {
+            sinit_adopt(c, value, nc(c, n));
+        }
         check_expr(c, value);
         let mut ty = nc(c, n);
+        check_type_sizes(c, ty);
         if ty < 0 {
             ty = infer_type(c, value);
         }
@@ -2203,8 +4564,11 @@ fn check_expr(c: i64, n: i64) -> i64 {
             ty = ck(c, CK_TY_VOID);
         }
         let slot = declare(c, na(c, n), ty, nb(c, n));
+        if nc(c, n) < 0 {
+            vf_set(c, slot, V_VALUE, let_value_type(c, n));
+        }
         if ty_is_ref(c, ty) {
-            set_borrows(c, slot, provenance(c, value));
+            bind_borrows(c, slot, value);
         }
         return update_borrow_states(c);
     }
@@ -2218,7 +4582,7 @@ fn check_expr(c: i64, n: i64) -> i64 {
         // The condition runs on every iteration, so it is part of the loop.
         let pre = snapshot(c);
         check_expr(c, na(c, n));
-        return check_loop_body(c, n, nb(c, n), pre, true);
+        return check_loop_body(c, n, na(c, n), nb(c, n), pre, true);
     }
     if k == K_FOR {
         let iter = nb(c, n);
@@ -2233,8 +4597,14 @@ fn check_expr(c: i64, n: i64) -> i64 {
         }
         let elem = for_elem_type(c, infer_type(c, iter));
         let pre = snapshot(c);
-        declare(c, na(c, n), elem, 0);
-        return check_loop_body(c, n, nc(c, n), pre, false);
+        let each = declare(c, na(c, n), elem, 0);
+        if nk(c, iter) != K_RANGE {
+            vf_set(c, each, V_VALUE, for_elem_type(c, value_type(c, iter)));
+        }
+        return check_loop_body(c, n, -1, nc(c, n), pre, false);
+    }
+    if k == K_BREAK || k == K_CONTINUE {
+        return check_jump(c, n);
     }
     if k == K_RETURN {
         let value = na(c, n);
@@ -2251,7 +4621,16 @@ fn check_expr(c: i64, n: i64) -> i64 {
         return check_assign(c, n);
     }
     if k == K_FN {
+        // A function declared inside a script block must also be checked
+        // after the script scope closes. It has no entry in the item list.
+        if ck(c, CK_SCRIPT) == 1 {
+            vpush(ck(c, CK_PENDING), n);
+            return vpush(ck(c, CK_PENDING), opaque_bindings(c, n));
+        }
         if list_len(c, nb(c, n)) > 0 {
+            if ni(c, na(c, n), NI_FN) != n {
+                return check_instantiation(c, n, opaque_bindings(c, n));
+            }
             return 0; // checked per instantiation (check_instantiations)
         }
         return check_function(c, n, false);
@@ -2260,7 +4639,9 @@ fn check_expr(c: i64, n: i64) -> i64 {
         return check_function(c, n, true);
     }
     if k == K_EXTERN {
-        return 0;
+        let count = var_count(c);
+        check_signature(c, n);
+        return truncate_vars(c, count);
     }
     if k == K_USE {
         return check_use(c, n);
@@ -2289,6 +4670,7 @@ fn check_expr(c: i64, n: i64) -> i64 {
         return 0;
     }
     if k == K_ENUM {
+        check_type_sizes(c, nb(c, n));
         declare_enum(c, n);
         let variants = nc(c, n);
         let mut i: i64 = 1;
@@ -2300,8 +4682,16 @@ fn check_expr(c: i64, n: i64) -> i64 {
         }
         return 0;
     }
-    if k == K_UNION {
-        return declare_union(c, n);
+    if k == K_STRUCT || k == K_UNION {
+        let mut p: i64 = 1;
+        while p < list_len(c, nb(c, n)) {
+            check_type_sizes(c, list_at(c, nb(c, n), p));
+            p = p + 2;
+        }
+        if k == K_UNION {
+            return declare_union(c, n);
+        }
+        return 0;
     }
     if k == K_LETD {
         let value = nc(c, n);
@@ -2311,7 +4701,7 @@ fn check_expr(c: i64, n: i64) -> i64 {
         if ty < 0 {
             ty = ck(c, CK_TY_UNK);
         }
-        bind_pattern(c, na(c, n), ty, nb(c, n));
+        bind_pattern(c, na(c, n), ty, value_type(c, value), nb(c, n), true);
         return update_borrow_states(c);
     }
     if k == K_MATCH {
@@ -2355,11 +4745,25 @@ fn checker_init(c: i64) -> i64 {
     ck_set(c, CK_VARS, vnew_cap(4096));
     ck_set(c, CK_LENSLOCK, vnew());
     ck_set(c, CK_PARAMS, vnew());
+    ck_set(c, CK_TOPLETS, vnew());
+    ck_set(c, CK_IMPORTS, vnew());
+    ck_set(c, CK_WRITTEN, vnew());
     ck_set(c, CK_FNNAMES, vnew_cap(1024));
+    ck_set(c, CK_NOSUGGEST, vnew());
+    ck_set(c, CK_LOOP, -1);
+    ck_set(c, CK_JUMPS, vnew());
+    ck_set(c, CK_LIFELOOP, -1);
+    ck_set(c, CK_ID_FREE, intern(c, "free"));
+    ck_set(c, CK_ID_STR_FREE, intern(c, "str_free"));
+    ck_set(c, CK_ID_VEC_FREE, intern(c, "vec_free"));
+    ck_set(c, CK_ID_FILE_CLOSE, intern(c, "file_close"));
+    ck_set(c, CK_ID_ABORT, intern(c, "abort"));
     ck_set(c, CK_UNDO, vnew_cap(1024));
     ck_set(c, CK_SEEN, vnew_cap(1024));
     ck_set(c, CK_PRESTATE, vnew_cap(1024));
     ck_set(c, CK_RET, -1);
+    ck_set(c, CK_REUSED, -1);
+    ck_set(c, CK_CONSTSLOTS, vnew());
     ck_set(c, CK_TY_I32, prim_type(c, PRIM_I32));
     ck_set(c, CK_TY_UNK, prim_type(c, PRIM_I32));
     ck_set(c, CK_TY_BOOL, prim_type(c, PRIM_BOOL));
@@ -2498,9 +4902,38 @@ fn register_runtime(c: i64) -> i64 {
 // Check the whole loaded program. Exits with a diagnostic on failure.
 fn check_program(c: i64) -> i64 {
     checker_init(c);
+    return check_items(c, 0, 0);
+}
+
+fn script_statement(k: i64) -> bool {
+    return !(k == K_STRUCT || k == K_FN || k == K_CONST || k == K_USE || k == K_TYPEDEF || k == K_ENUM || k == K_UNION || k == K_MACRODEF || k == K_EXTERN);
+}
+
+// The statements run together before main's body. Close their scope before
+// checking functions, retaining only the names for diagnostics.
+fn check_script(c: i64, from: i64) -> i64 {
+    ck_set(c, CK_SCRIPT, 1);
+    let pre = snapshot(c);
+    let items = cx(c, CX_ITEMS);
+    let mut i = from;
+    while i < vlen(items) {
+        let n = vget(items, i);
+        if script_statement(nk(c, n)) {
+            check_expr(c, n);
+        }
+        i = i + 1;
+    }
+    ck_set(c, CK_SCRIPT, 0);
+    return restore(c, pre);
+}
+
+// check_program for the items at index `from` onwards, the earlier ones
+// already checked; `pend` is the length of CK_PENDING then (lsp.trk).
+fn check_items(c: i64, from: i64, pend: i64) -> i64 {
     let items = cx(c, CX_ITEMS);
     // Pass 1: declarations visible to every function.
-    let mut i: i64 = 0;
+    let mut script = false;
+    let mut i: i64 = from;
     while i < vlen(items) {
         let n = vget(items, i);
         let k = nk(c, n);
@@ -2515,17 +4948,214 @@ fn check_program(c: i64) -> i64 {
             if ty < 0 {
                 ty = ck(c, CK_TY_VOID);
             }
-            declare(c, na(c, n), ty, 0);
+            vpush(ck(c, CK_CONSTSLOTS), declare(c, na(c, n), ty, 0));
+        } else if k == K_USE {
+            check_use(c, n);
+        } else if script_statement(k) {
+            script = true;
         }
         i = i + 1;
     }
-    // Pass 2: check every item in load order.
-    let mut j: i64 = 0;
+    // Pass 2: re-type constants with forward declarations visible.
+    let mut j: i64 = from;
     while j < vlen(items) {
-        check_expr(c, vget(items, j));
+        let n = vget(items, j);
+        if nk(c, n) == K_CONST {
+            check_expr(c, n);
+            vpush(ck(c, CK_CONSTSLOTS), var_count(c) - 1);
+        }
         j = j + 1;
     }
-    // Pass 3: generic function bodies, once per instantiation.
-    check_instantiations(c);
+    // Pass 3: isolate script locals, even from functions declared earlier.
+    if script {
+        check_script(c, from);
+    }
+    let mut p = from;
+    while p < vlen(items) {
+        let n = vget(items, p);
+        let k = nk(c, n);
+        if k != K_USE && k != K_CONST && (!script || !script_statement(k)) {
+            check_expr(c, n);
+        }
+        p = p + 1;
+    }
+    // Pass 4: generic function bodies, once per instantiation.
+    check_instantiations(c, from, pend);
+    return 0;
+}
+
+// ------------------------------------------------- `check --all-defined`
+//
+// `trackc build` reports a call no loaded module defines only after it has
+// loaded the Track runtime (compiler/rt/) and generated code for the whole
+// program. These three passes find the same calls from the front end alone:
+// the runtime's function names come from its embedded source text, so no
+// runtime module is loaded and nothing is emitted.
+
+// True for a byte of a Track identifier.
+fn is_name_byte(b: i64) -> bool {
+    return (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95;
+}
+
+// Offset of the name on a top-level `fn <name>` (or, with `consts`,
+// `const <name>`) line starting at `i`, or -1. The `fn` set includes the
+// OS layer's `extern "lib" fn <name>` imports.
+fn decl_name_at(src: i64, n: i64, i: i64, consts: bool) -> i64 {
+    if !consts && load8(src + i) == 102 && i + 2 < n && load8(src + i + 1) == 110 && load8(src + i + 2) == 32 {
+        return i + 3; // "fn "
+    }
+    if !consts && load8(src + i) == 101 && i + 7 < n && load8(src + i + 1) == 120 && load8(src + i + 6) == 32 {
+        let mut j: i64 = i + 7;
+        while j + 4 < n && load8(src + j) != 10 {
+            if load8(src + j) == 32 && load8(src + j + 1) == 102 && load8(src + j + 2) == 110 && load8(src + j + 3) == 32 {
+                return j + 4;
+            }
+            j = j + 1;
+        }
+    }
+    if consts && load8(src + i) == 99 && i + 5 < n && load8(src + i + 1) == 111 && load8(src + i + 2) == 110 && load8(src + i + 3) == 115 && load8(src + i + 4) == 116 && load8(src + i + 5) == 32 {
+        return i + 6; // "const "
+    }
+    return -1;
+}
+
+// Set `set[name id]` for every top-level `fn` (or `const`) line of `src`.
+fn scan_decl_names(c: i64, src: i64, set: i64, consts: bool) -> i64 {
+    let n = text_len(src);
+    let mut i: i64 = 0;
+    while i < n {
+        let st = decl_name_at(src, n, i, consts);
+        if st >= 0 {
+            let mut j: i64 = st;
+            while j < n && is_name_byte(load8(src + j)) {
+                j = j + 1;
+            }
+            if j > st {
+                // not str_substr: it measures the whole source every time
+                let name = sb_new();
+                let mut k: i64 = st;
+                while k < j {
+                    sb_byte(name, load8(src + k));
+                    k = k + 1;
+                }
+                set_add(set, intern(c, sb_text(name)));
+            }
+            i = j;
+        }
+        // on to the next line
+        while i < n && load8(src + i) != 10 {
+            i = i + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// A set of name ids, as a vector of flags indexed by id.
+fn set_add(set: i64, id: i64) -> i64 {
+    while vlen(set) <= id {
+        vpush(set, 0);
+    }
+    return vset(set, id, 1);
+}
+
+fn set_has(set: i64, id: i64) -> bool {
+    return id < vlen(set) && vget(set, id) == 1;
+}
+
+// The name id `trackc build` resolves a call's callee by (ngen's
+// `ng_call_body`), or -1 for a variant constructor the emitter inlines.
+fn call_symbol(c: i64, n: i64) -> i64 {
+    let name = na(c, n);
+    if name < 0 {
+        return -1;
+    }
+    if is_qualified(c, name) && is_variant(c, name) {
+        return -1;
+    }
+    if ni(c, name, NI_FN) < 0 {
+        return last_segment(c, name);
+    }
+    return name;
+}
+
+// Calls ngen lowers itself (`ng_builtin`, `abort`, `exit`): no function of
+// that name has to exist. The checker knows more builtin names than these
+// (`memcmp`, ...); build rejects the ones with no runtime definition.
+fn emitter_lowers(n: i64) -> bool {
+    return text_eq(n, "syscall6") || text_eq(n, "memset") || text_eq(n, "write")
+        || text_eq(n, "open64") || text_eq(n, "fchmod") || text_eq(n, "close")
+        || text_eq(n, "load64") || text_eq(n, "load8") || text_eq(n, "store64")
+        || text_eq(n, "store8") || text_eq(n, "abort") || text_eq(n, "exit");
+}
+
+// A `fn`/`@macro`/`const` of the program whose name the runtime also defines and the
+// emitter reads by name: `isolate_runtime` cannot rename it, so the build
+// rejects it (E0201, reported here at the program's own definition).
+fn reserved_clash(c: i64, fns: i64, consts: i64) -> i64 {
+    let items = cx(c, CX_ITEMS);
+    let mut i: i64 = 0;
+    while i < vlen(items) {
+        let n = vget(items, i);
+        let k = nk(c, n);
+        if (k == K_FN || k == K_MACRODEF) && set_has(fns, na(c, n)) && emitter_entry(name_text(c, na(c, n))) {
+            fail_at(c, npos(c, n), "E0201", text_cat3("duplicate definition of function '", name_text(c, na(c, n)), "'"));
+        }
+        if k == K_CONST && set_has(consts, na(c, n)) && emitter_entry(name_text(c, na(c, n))) {
+            fail_at(c, npos(c, n), "E0201", text_cat3("duplicate definition of constant '", name_text(c, na(c, n)), "' (reserved by the runtime)"));
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// `trackc check --all-defined`: every call must resolve as it would in
+// `trackc build`: a function of the program or the runtime, a variant, a
+// call the emitter lowers, or an `extern` (not on Linux). `rt_texts` holds
+// the runtime sources that build loads (main reads them, so this stays
+// callable from a program that imports only the front end). Exits 1 after
+// reporting, printing the build's message.
+fn check_all_defined(c: i64, rt_texts: i64, linux: bool) -> i64 {
+    let fns = vnew();
+    let consts = vnew();
+    let mut t: i64 = 0;
+    while t < vlen(rt_texts) {
+        scan_decl_names(c, vget(rt_texts, t), fns, false);
+        scan_decl_names(c, vget(rt_texts, t), consts, true);
+        t = t + 1;
+    }
+    reserved_clash(c, fns, consts);
+    let items = cx(c, CX_ITEMS);
+    let ext = vnew();
+    let mut i: i64 = 0;
+    while i < vlen(items) {
+        let n = vget(items, i);
+        if nk(c, n) == K_EXTERN {
+            set_add(ext, na(c, n));
+        }
+        i = i + 1;
+    }
+    let reported = vnew();
+    let mut bad: i64 = 0;
+    let mut m: i64 = 0;
+    while m < node_count(c) {
+        if nk(c, m) == K_CALL {
+            let target = call_symbol(c, m);
+            if target >= 0 && ni(c, target, NI_FN) < 0 && !set_has(fns, target) && !emitter_lowers(name_text(c, target)) && !set_has(reported, target) {
+                if !set_has(ext, target) {
+                    set_add(reported, target);
+                    err(text_cat3("trackc: native: undefined function '", name_text(c, target), "'\n"));
+                    bad = bad + 1;
+                } else if linux {
+                    err(text_cat3("trackc: native: imported function '", name_text(c, target), "' needs a windows or macos --target (x86_64 or aarch64; Linux output imports nothing)\n"));
+                    quit(1);
+                }
+            }
+        }
+        m = m + 1;
+    }
+    if bad > 0 {
+        quit(1);
+    }
     return 0;
 }

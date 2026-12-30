@@ -1,0 +1,37 @@
+// Both callees have a mutable local called x. Sharing that name with the
+// caller and the script must not stop inlining after scalar replacement.
+let x: i64 = 1;
+struct V { a: i64, b: i64 }
+
+fn sum_v(p: &V) -> i64 {
+    let mut x: i64 = p.a;
+    x = x + p.b;
+    return x;
+}
+
+fn read_fields() -> i64 {
+    while false {}
+    let x: i64 = 100;
+    let s = V { a: 3, b: 4 };
+    let r = sum_v(&s);
+    return r + x;
+}
+
+fn make_v(k: i64) -> V {
+    let mut x: i64 = k;
+    x = x + 1;
+    return V { a: x, b: k };
+}
+
+fn write_fields() -> i64 {
+    while false {}
+    let x: i64 = 100;
+    let mut s = V { a: 0, b: 0 };
+    s = make_v(3);
+    return s.a + s.b + x;
+}
+
+fn main() -> void {
+    print(read_fields());
+    print(write_fields());
+}

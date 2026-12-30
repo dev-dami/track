@@ -1,0 +1,7 @@
+// `Box` takes one type argument.
+struct Box<T> { val: T }
+
+fn main() {
+    let b: Box<i64, i64> = Box { val: 1 };
+    print(b.val);
+}

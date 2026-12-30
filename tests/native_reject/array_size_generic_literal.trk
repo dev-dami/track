@@ -1,0 +1,10 @@
+// Explicit type arguments on a struct literal need no let annotation.
+struct Box<T> { v: T }
+const N = 1;
+
+fn main() -> i64 {
+    let N = 9;
+    let b = Box<[i64; N]> { v: [3] };
+    print(array_len(&b.v) + N);
+    return 0;
+}

@@ -1,17 +1,17 @@
 # Event lifecycles and stack-first memory (design, card L0)
 
-> Since card NOC the C backend (`cgen.trk`), the C runtime and every
-> C-side check (emitted-C greps, ASan, `bench/race.sh`) are gone; the
-> native backend is the only consumer of the placement plan. Mentions of
-> them below are the design record.
+> Card NOC removed the second backend (the one that emitted C), the C
+> runtime and every check that read the emitted C. `ngen.trk` is now the
+> only backend and the only consumer of the placement plan; the numbers
+> below are the design record.
 
 Status: implemented. Cards L1 to L15 have landed, on top of K2; the
 sections below are the design, with *as built* notes where the code went
 further. `life.trk` infers a summary for every function and a placement
 for every allocation site, dumped by `trackc life --place`: `stack`,
 `ret-slot`, `heap-autofree`, `temp-autofree` (either may add `deep`, and
-`strs` when the cell owns Str fields), or `heap`. Both backends follow
-the same plan.
+`strs` when the cell owns Str fields), or `heap`. The backend follows
+that plan.
 
 - L1, L2: wall ms and page faults in `bench/native.sh`; the warnings
   channel and `--deny-warnings`.
@@ -19,8 +19,7 @@ the same plan.
   E0214 and warnings W0301 to W0305 (§2).
 - L7: the shared placement plan (`PLACE`/`ENDS`).
 - L8, L11: struct, tuple, array and payload-union literals planned
-  `stack` live in `tk_w sN[k]` slots (cgen) or contiguous frame slots
-  (ngen, `ng_site_cell`).
+  `stack` live in contiguous frame slots (ngen, `ng_site_cell`).
 - L9, L12a: `heap-autofree` cells are freed at block end, at a `return`
   once its value is read, and the old cell at each fresh reassignment;
   `deep` sites run drop glue into fresh child cells. ngen inlines the
@@ -191,8 +190,7 @@ inference and no borrow-state updates. trackc checks itself in about
 machine [observed: `perf stat -r 5 trackc check compiler/src/main.trk`].
 The extra walk with about 2 passes per SCC should cost at most about
 10 ms [estimated]. Budget: **at most 15 ms extra, and `check` stays
-under 75 ms**, which is half of the Rust checker's ~150 ms. Every
-inference card measures this.
+under 75 ms**. Every inference card measures this.
 
 ### 1.5 Where it lives
 
@@ -205,10 +203,10 @@ two side tables indexed by AST node:
 - `ENDS[node]`: the values to end at that point (scope exit, `return`,
   `break`/`continue`, reassignment, call-after for `die` params).
 
-**Both backends read these tables. Neither re-derives them.** K2's
-`tuple_stays_local`/`tuple_use_ok` in `cgen.trk` is the special case
-"origin fresh, sinks ⊆ {index, destructure, match, reassign}". Card L7
-moves it into `life.trk`, so ngen gets it too.
+**The backend reads these tables. It does not re-derive them.** K2's
+`tuple_stays_local`/`tuple_use_ok` special case — "origin fresh, sinks ⊆
+{index, destructure, match, reassign}" — lives in `life.trk` since card
+L7, so ngen plans tuples from `PLACE` like everything else.
 
 ### 1.6 How it composes
 
@@ -265,7 +263,7 @@ value (`'p'` in e5), or at the literal if nothing calls the function.
 
 *As built (L5w):* the four rules are widened; every case below has an
 error test and a look-alike that must check clean in
-`tests/selfhost_tests.rs` (`LIFE_ERRORS`, `LIFE_CLEAN`; now `tests/sh/lifecycle.sh`).
+`tests/sh/lifecycle.sh`.
 
 - **E0211** also fires for an owned place read through a `&` variable
   (`take(r.p)`, `take(*r)`, `r.0`, `r[i]`) passed to a by-value parameter
@@ -331,15 +329,14 @@ no caller.
   `✓ Check passed: f.trk (2 warnings)`.
 - Exit status is unchanged. `--deny-warnings` makes any warning exit 1,
   for CI.
-- `build` and `run` print warnings the same way. The emitted C is
+- `build` and `run` print warnings the same way. Code generation is
   unaffected, so the bootstrap's byte-identical gates are untouched.
 - The compiler's own sources stay warning-clean. The L6 accept
   requires `trackc check --deny-warnings compiler/src/main.trk`.
-- Rust checker parity (historical; the Rust checker is deleted) (`tests/selfhost_tests.rs`, shared verdicts): the
-  new errors are trackc-only, like K2's early-return moves. Mark the
-  new test programs trackc-only. `compiler/` must still pass the Rust
-  stage 0, and it does, because it holds handles as `i64`, which these
-  rules never touch.
+- Parity (`tests/sh/selfhost.sh`, shared verdicts): the new errors and
+  warnings are trackc-only, like K2's early-return moves, so the new test
+  programs are marked trackc-only. `compiler/` still checks clean, because
+  it holds handles as `i64`, which these rules never touch.
 
 ---
 
@@ -363,12 +360,12 @@ a loop reuses one slot, because it is dead by the back edge.
 
 ### 3.2 Per value kind and backend
 
-| kind | C backend (`cgen.trk`) | native (`ngen.trk`) |
-|---|---|---|
-| tuple | already a `tk_w sN[k]` slot when K2's rule holds. L7 makes it come from `PLACE`. | contiguous run of `k` frame slots, cell address `rbp - 8*(base+k)`. The frame size is patched at function end (`x_patch32`), so extra slots cost nothing. |
-| struct literal | `tk_w sN[1+fields]`, written in place of `alloc(..)` in `gen_struct_init` | as tuple, in `ng_struct_init` instead of `ng_cell` |
-| array literal | `tk_w sN[1+len]` (length is static for literals); slices `a[s..e]` stay heap (fresh, auto-free) | same |
-| union payload cell | `tk_w sN[1+max payload]` | same |
+| kind | native (`ngen.trk`) |
+|---|---|
+| tuple | contiguous run of `k` frame slots, cell address `rbp - 8*(base+k)`. The frame size is patched at function end (`x_patch32`), so extra slots cost nothing. |
+| struct literal | as tuple, in `ng_struct_init` instead of `ng_cell` |
+| array literal | as tuple (length is static for literals); slices `a[s..e]` stay heap (fresh, auto-free) |
+| union payload cell | as tuple, sized to the largest payload |
 | `Str` | never stack (dynamic size, made by runtime). Heap; freed only when the origin is definitely `fresh`. Literals are `static`. | same |
 | Vec / collection / string builder | never stack (they grow). Runtime free (`vec_free`, new `track_i64_collection_free`, `track_sb_free`) at end of life. Phase 2 (3.5). | same |
 
@@ -408,10 +405,9 @@ skipped. Phase 1 skips `Str` fields, because a field's string may be
 `static` and the representation does not say which (open question 1).
 L13e frees the ones a cell provably owns (§3.6).
 
-**Allocators.** Both runtimes already have `dealloc`: the C bump/free
-list in `runtime/track_runtime.c:195` and the size classes in
-`compiler/rt/mem.trk`. When this was written nothing called them from
-generated code; L9 and L12a free through them. `alloc` zeroes every
+**Allocators.** The runtime has `dealloc`: the size classes in
+`compiler/rt/mem.trk`. When this was written nothing called it from
+generated code; L9 and L12a free through it. `alloc` zeroes every
 cell, but a cell from a literal has all its words written, so L14 added
 `track_alloc_nz`, which skips the zeroing. Measurement v2 below shows the
 cost it removed.
@@ -584,9 +580,9 @@ tokenize     16410M    809M  2172M   20.28
 native self-compile (main.trk): 119 ms
 ```
 
-`bench/race.sh` (wall ms, trackc C build vs Rust): check 75 vs 542;
-structs 576 vs 585; sieve 516 vs 511; strings 231 vs 571; array_mix 144
-vs 420.
+The same programs at the same commit ran under the second backend that
+existed then (wall ms): check 75 vs 542; structs 576 vs 585; sieve 516 vs
+511; strings 231 vs 571; array_mix 144 vs 420.
 
 **The scoreboard hides the heap cost.** It counts `cycles:u`, but never
 freeing memory costs page faults in the kernel
@@ -608,9 +604,9 @@ frees none, which is about 400 MB of fresh pages. `perf report` of
 native structs shows the top kernel symbols are `clear_page_rep`,
 `sync_regs` and `__alloc_pages`.
 
-**Prototype: hand-placed `structs`, C backend.** Kept out of the tree;
-reproduce with `build/l0proto/mk.py` and `run.sh`, which edit trackc's
-emitted C. All 4 variants print identical output.
+**Prototype: hand-placed `structs`.** Kept out of the tree; it hand-edited
+the output of the backend that existed then, under a scratch directory that
+is gone. All 4 variants print identical output.
 
 | variant | what changed | wall ms | faults | user Mcyc |
 |---|---|---|---|---|
@@ -624,9 +620,8 @@ L13), hand-edited: wall 402 → 327 ms (−19%), faults 39k → 16k.
 
 **Estimated wins** [estimated from the above]:
 
-- `structs`, C: 4.4× faster wall. It goes from tying Rust (585 ms) to
-  beating it by about 4×. Native would lose most of its 1.48 G kernel
-  cycles, about −40% wall.
+- `structs`: 4.4× faster wall, from 585 ms to 152 ms. Native would lose
+  most of its 1.48 G kernel cycles, about −40% wall.
 - `sieve` and `strings`: −20 to −40% wall, from phase 2 frees.
   `strings` spends half its cycles in the kernel.
 - `array_mix` and `fib`: no heap traffic, so no gain. Their gap is
@@ -653,7 +648,7 @@ structs        174M    222M    443M   0.78      6/62/109496
 tokenize       573M    727M   2114M   0.79        8/65/9429
 ```
 
-The Rust column is the stage 0 compiler, which frees nothing.
+The third column is the compiler that existed then, which frees nothing.
 
 ---
 
@@ -662,9 +657,9 @@ The Rust column is the stage 0 compiler, which frees nothing.
 Every card in this chart has landed.
 
 Every accept includes the **self-hosting gate**:
-`scripts/bootstrap.sh` (stage1/stage2 C identical, stage2/stage3
-binaries identical), `scripts/selfhost.sh` (n2 = n3 = n4), and
-`tests/run.sh` (formerly `cargo test --test selfhost_tests`). The compiler is the biggest test.
+`scripts/bootstrap.sh` (stage2 and stage3 byte-identical), `scripts/
+selfhost.sh` (n2 = n3 = n4), and `tests/run.sh`. The compiler is the
+biggest test.
 "check budget" means `trackc check compiler/src/main.trk` stays at most
 15 ms above the base and under 75 ms (median of 5).
 
@@ -676,18 +671,17 @@ binaries identical), `scripts/selfhost.sh` (n2 = n3 = n4), and
 | L4 | Interprocedural fixpoint + runtime summary table | L3 | `life.trk` | mutual-recursion and self-recursion tests reach fixpoint in ≤ 3 passes (dumped); summaries of `compiler/src` stable across 2 runs; check budget; gate |
 | L5 | Hard errors E0211–E0214 | L4 | `life.trk`, `checker.trk` (scope depth), `tests/` | e1–e5 rejected with the texts in §2; all `examples/` still pass; marked trackc-only in parity tests; gate |
 | L6 | Warnings W0301–W0305 | L2, L4 | `life.trk`, `compiler/src/*` (cleanups) | w1–w5 warn; `trackc check --deny-warnings compiler/src/main.trk` passes; check budget; gate |
-| L7 | Shared placement plan (`PLACE`/`ENDS`); fold K2 `tuple_stays_local` into it | L4 | `life.trk`, `cgen.trk` | emitted C for the compiler byte-identical to before (no behaviour change); `trackc life --place` golden; gate |
-| L8 | C: stack cells for struct/array/union literals | L7 | `cgen.trk` | parity tests pass; structs (C) at most 480 ms wall, under 80k faults; gate |
-| L9 | C: auto-free heap cells + drop glue | L8 | `cgen.trk`, `runtime/track_runtime.c` (none expected) | ASan+LSan build of `examples/` and test corpus: 0 use-after-free, 0 leaked cells; ASan-built stage3 compiles itself; structs (C) at most 170 ms; gate |
-| L10 | C: caller return slots | L9 | `cgen.trk` | structs (C) at most 150 ms wall, under 200 faults; tests for `acc = f(&acc)` aliasing; gate |
+| L7 | Shared placement plan (`PLACE`/`ENDS`); fold K2 `tuple_stays_local` into it | L4 | `life.trk` | no behaviour change; `trackc life --place` golden; gate |
+| L8 | Stack cells for struct/array/union literals | L7 | `ngen.trk` | parity tests pass; structs at most 480 ms wall, under 80k faults; gate |
+| L9 | Auto-free heap cells + drop glue | L8 | `ngen.trk` | lifecycle tests: 0 use-after-free, 0 leaked cells; stage3 compiles itself; structs at most 170 ms; gate |
+| L10 | Caller return slots | L9 | `ngen.trk` | structs at most 150 ms wall, under 200 faults; tests for `acc = f(&acc)` aliasing; gate |
 | L11 | Native: stack cells from the plan | L7, native race landed | `ngen.trk` | `scripts/native_parity.sh`; native structs faults under 80k; gate (selfhost.sh is the native fixed point) |
 | L12 | Native: auto-free + return slots | L9, L10, L11 | `ngen.trk` | native structs wall −35% vs base, under 200 faults; native parity; gate |
-| L13 | Phase 2: i64 handle and fresh `Str` auto-free | L9, L12 | `life.trk` (runtime table), `runtime/track_runtime.c`, `compiler/rt/{vec,str,mem}.trk`, embed scripts | `embed_runtime.sh --check` and `embed_rt.sh --check`; sieve (C) at most 340 ms, strings faults −50%; LSan self-compile shows fewer leaks, 0 errors; gate |
-| L14 | `alloc_nz` for fully written cells; no memset on free-list reuse | L9 | both runtimes, `cgen.trk`, `ngen.trk` | v2-style user cycles ≤ base; gate |
+| L13 | Phase 2: i64 handle and fresh `Str` auto-free | L9, L12 | `life.trk` (runtime table), `compiler/rt/{vec,str,mem}.trk`, embed scripts | `scripts/embed_runtime.sh --check`; sieve at most 340 ms, strings faults −50%; fewer leaked cells in a self-compile, 0 errors; gate |
+| L14 | `alloc_nz` for fully written cells; no memset on free-list reuse | L9 | `compiler/rt/mem.trk`, `ngen.trk` | v2-style user cycles ≤ base; gate |
 
-Order: inference (L3–L6) lands before any placement (L7+), and C
-placement (L8–L10) is separate from native (L11–L12). L1 and L2 can run
-in parallel with L3.
+Order: inference (L3–L6) lands before any placement (L7+). L1 and L2 can
+run in parallel with L3.
 
 ---
 

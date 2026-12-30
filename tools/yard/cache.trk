@@ -1,4 +1,4 @@
-// cache.trk — target/.cache_meta.json (port of src/yard/cache.rs).
+// cache.trk — target/.cache_meta.json.
 //
 // The cache maps a project-relative source path to the hash its object was
 // built from. A cache is a list [keys, values]; it is written sorted by key

@@ -1,0 +1,4 @@
+// A payload binding keeps the declared payload type.
+struct P { x: i64 }
+union W { V(bool), E }
+fn main() -> void { match W::V(true) { W::V(b) => match b { P { x: 1 } => print(1), _ => print(0) }, _ => print(0) } }

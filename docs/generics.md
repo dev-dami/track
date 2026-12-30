@@ -28,7 +28,7 @@ identity(b)        // T = i64  →  identity__Ti64
 pair(1, true)      // T = i32, U = bool  →  pair__Ti32_Ubool
 ```
 
-Each distinct `(name, concrete types)` pair produces one mangled function (`name__{params}`) emitted as ordinary Cranelift code. Call sites are rewritten to the mangled name before checking and code generation, so the checker sees only concrete bodies.
+Each distinct `(name, concrete types)` pair produces one mangled function (`name__{params}`) emitted as an ordinary machine-code function. Call sites are rewritten to the mangled name before checking and code generation, so the checker sees only concrete bodies.
 
 ## Nested Generic Calls
 
@@ -37,6 +37,23 @@ Inferred types flow through generic results:
 ```track
 let z = pair(identity(1), identity(2)); // infers (i32, i32)
 ```
+
+## Generic Structs
+
+```track
+struct Box<T> { val: T }
+struct Pair<T, U> { a: T, b: U }
+
+let a: Box<i64> = Box { val: 5 };            // T from the declared type
+let b = Box { val: str_concat("a", "b") };   // T = Str
+let c = Pair<i64, bool> { a: 1, b: true };   // written out
+
+fn unwrap<T>(b: Box<T>) -> T { return b.val; }
+```
+
+`Box<i64>` and `Box<Str>` are different types: passing one for the other is an error.
+An instance moves and drops like a hand-written struct with those field types.
+Integer types of any width are interchangeable as arguments.
 
 ## When Inference Needs Help
 
@@ -50,10 +67,11 @@ identity(y)   // error: cannot infer T — annotate y first
 
 ## Current Limitations (v0.6.0)
 
-- **Generic functions only.** Generic structs/records (`struct Stack<T>`) parse the `<T>` but field-generic substitution is planned for a follow-up (type-argument handling for `Stack<T>` as a type is not yet monomorphized).
-- Generic type arguments on types (`let s: Stack<i32>`) are not yet parsed — use concrete aliases or `T` directly.
+- Generic enums, unions and type aliases (`type B<T> = ...`) do not exist.
+- A struct declared inside a function takes no type parameters.
+- A generic function that owns a `Box<T>` does not free what a `T` field holds (`T` is never dropped inside the template).
 
 ## See Also
 
 - `examples/generics.trk` — working demo (`identity`, `pair`, nested calls)
-- `src/mono.rs` (deleted with the Rust compiler) — the Rust monomorphization pass; `trackc` emits one C function per template instead (see SPEC.md)
+- `compiler/src/symbols.trk` — the mangled-name table the call sites are rewritten against

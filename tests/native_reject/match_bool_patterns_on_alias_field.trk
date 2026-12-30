@@ -1,0 +1,18 @@
+// A struct field is judged by the type it is declared with: P is a pair of
+// i64, so true and false cover nothing in either position of it.
+type P = (i64, i64)
+struct S { p: P }
+
+fn pick(s: &S) -> i64 {
+    let mut out: i64 = 0;
+    match s {
+        S { p: (true, _) } => out = 1,
+        S { p: (false, _) } => out = 2,
+    }
+    return out;
+}
+
+fn main() -> void {
+    let s = S { p: (7, 8) };
+    print(pick(&s));
+}

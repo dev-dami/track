@@ -1,0 +1,14 @@
+struct S { n: i64 }
+fn take(s: S) -> void {
+    print_int(s.n);
+}
+fn main() -> void {
+    let s = S { n: 1 };
+    let t = S { n: 2 };
+    let mut r = &s;
+    match 1 {
+        1 if if true { r = &t; false } else { r = &t; false } => return print_int(0),
+        _ => take(t),
+    }
+    print_int(r.n);
+}

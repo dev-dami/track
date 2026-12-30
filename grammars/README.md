@@ -61,7 +61,7 @@ fn main() -> void {
 ### Validate
 
 ```bash
-python3 -m json.tool grammars/track.tmLanguage.json >/dev/null && echo ok
+jq empty grammars/track.tmLanguage.json && echo ok
 ```
 
 Icon: `assets/track-icon.svg` — flat 2-rail + 3-tie rounded square (`#0F172A` / `#FFFFFF`).

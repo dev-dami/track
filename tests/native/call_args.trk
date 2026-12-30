@@ -1,0 +1,288 @@
+// Call arguments passed straight in their registers (rdi, rsi, r10, r11,
+// rdx, rcx): every arity from 1 to 6, constants, locals and parameters mixed
+// with nested calls, arguments with side effects whose order is visible,
+// arguments that leave their value in rdx/rcx (/, %, variable shifts), leaf
+// functions that hand their own parameters on in a permuted tail call,
+// recursion, and the runtime's string builder.
+const GREETING = "hi";
+const FAREWELL = "bye";
+const SCALED = 3 * 7;
+
+fn a1(p: i64) -> i64 {
+    return p * 3 + 1;
+}
+
+fn a2(p: i64, q: i64) -> i64 {
+    return p * 5 + q;
+}
+
+fn a3(p: i64, q: i64, r: i64) -> i64 {
+    return p * 100 + q * 10 + r;
+}
+
+fn a4(p: i64, q: i64, r: i64, s: i64) -> i64 {
+    return p * 1000 + q * 100 + r * 10 + s;
+}
+
+fn a5(p: i64, q: i64, r: i64, s: i64, t: i64) -> i64 {
+    return p * 10000 + q * 1000 + r * 100 + s * 10 + t;
+}
+
+fn a6(p: i64, q: i64, r: i64, s: i64, t: i64, u: i64) -> i64 {
+    return p * 100000 + q * 10000 + r * 1000 + s * 100 + t * 10 + u;
+}
+
+// Appends 65 + tag, so the order the arguments of a call are evaluated in
+// shows up in the string.
+fn mark(sb: i64, tag: i64) -> i64 {
+    track_sb_push_byte(sb, 65 + tag);
+    return tag;
+}
+
+// Leaf functions: their own parameters live in rdi/rsi/r10/r11, and the tail
+// call they hand them on in is the call argument sequence under test.
+fn leaf2(p: i64, q: i64) -> i64 {
+    return a2(q, p);
+}
+
+fn leaf3(p: i64, q: i64, r: i64) -> i64 {
+    return a3(r, q, p);
+}
+
+fn leaf4(p: i64, q: i64, r: i64, s: i64) -> i64 {
+    return a4(s, r, q, p);
+}
+
+fn leaf6(p: i64, q: i64, r: i64, s: i64, t: i64, u: i64) -> i64 {
+    return a6(u, t, s, r, q, p);
+}
+
+fn fib(n: i64) -> i64 {
+    if n < 2 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn gcd(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        return a;
+    }
+    return gcd(b, a % b);
+}
+
+fn arity() -> void {
+    let mut i: i64 = 0;
+    while i < 4 {
+        print(a1(i));
+        print(a1(7));
+        print(a2(i, 3));
+        print(a2(3, i));
+        print(a2(a1(i), a1(i + 1)));
+        print(a3(i, 0 - 2, 9));
+        print(a3(0 - 2, i, a1(i)));
+        print(a4(i, 1, 2, 3));
+        print(a4(1, i, a1(i), a2(i, 2)));
+        print(a5(i, 1, 2, 3, 4));
+        print(a5(1, i, a1(i), a2(i, 2), a3(i, i + 1, i + 2)));
+        print(a6(i, 1, 2, 3, 4, 5));
+        print(a6(1, i, a1(i), a2(i, 2), a3(i, 2, 3), a4(i, 2, 3, 4)));
+        i = i + 1;
+    }
+    // constants and locals only: nothing to push
+    print(a6(1, 2, 3, 4, 5, 6));
+    print(a6(i, i, i, i, i, i));
+    print(a5(0 - 1, 0 - 2, 0 - 3, 0 - 4, 0 - 5));
+}
+
+fn scratch() -> void {
+    // arguments whose value ends up in rdx or rcx: remainder, division and a
+    // shift by a variable count
+    let mut i: i64 = 0;
+    let mut k: i64 = 1;
+    while i < 6 {
+        print(a2(i % 7, k / 3));
+        print(a3(i % 5, k << i, k >> 2));
+        print(a4(i % 3, k % 4, i / 2, k << i));
+        print(a5(i % 7, k / 3, i / 4, k << i, i % 2));
+        print(a6(i / 3, k % 5, i % 7, k >> i, i / 2, k << 1));
+        print(a2(a1(i % 4), a1(k / 3)));
+        // Non-inlined calls with delayed slots, nested calls and scratch.
+        print(show6(i, k % 5, k, i / 2, k << i, SCALED));
+        print(show6(show(i, k), k, i, 1, k % 7, i << (k & 7)));
+        i = i + 1;
+        k = k * 3 + 1;
+        if i == 4 {
+            k = 0 - k;
+        }
+    }
+}
+
+fn order() -> void {
+    let sb: i64 = track_sb_new();
+    print(a5(mark(sb, 0), mark(sb, 2), mark(sb, 4), mark(sb, 6), mark(sb, 8)));
+    print(a6(mark(sb, 0), mark(sb, 2), mark(sb, 4), mark(sb, 6), mark(sb, 8), mark(sb, 10)));
+    print(a4(mark(sb, 0), 11, mark(sb, 2), 13));
+    print(a4(11, mark(sb, 0), 13, mark(sb, 2)));
+    print(a3(mark(sb, 4), 5, mark(sb, 6)));
+    print(a2(mark(sb, 8), 9));
+    print(a6(1, mark(sb, 2), 3, mark(sb, 4), 5, mark(sb, 6)));
+    print(a1(mark(sb, 8)));
+    print(track_sb_str(sb));
+}
+
+fn leaves() -> void {
+    let mut i: i64 = 0;
+    while i < 5 {
+        print(leaf2(i, i + 1));
+        print(leaf2(a1(i), 4));
+        print(leaf3(i, i + 1, i + 2));
+        print(leaf4(i, i + 1, i + 2, i + 3));
+        print(leaf6(i, i + 1, i + 2, i + 3, i + 4, i + 5));
+        print(leaf6(leaf2(i, 1), leaf2(i, 2), leaf2(i, 3), 4, 5, 6));
+        i = i + 1;
+    }
+    print(leaf2(0 - 9223372036854775807 - 1, 9223372036854775807));
+    print(leaf6(1, 2, 3, 4, 5, 0 - 6));
+}
+
+fn recursive() -> void {
+    let mut i: i64 = 0;
+    while i < 8 {
+        print(fib(i));
+        print(gcd(1071, 462 + i));
+        print(a2(fib(i % 6), gcd(84, 36 + i)));
+        i = i + 1;
+    }
+    print(fib(20));
+}
+
+fn runtime() -> void {
+    let sb: i64 = track_sb_new();
+    let mut i: i64 = 0;
+    let mut total: i64 = 0;
+    while i < 4 {
+        track_sb_push(sb, "n");
+        track_sb_push_int(sb, i * 37);
+        total = total + str_len(str_concat(int_to_str(i), "-x"));
+        track_sb_push_byte(sb, 59);
+        i = i + 1;
+    }
+    print(track_sb_str(sb));
+    print(total);
+    let v: i64 = track_i64_collection_new(2);
+    let mut j: i64 = 0;
+    let mut ok: i64 = 0;
+    while j < 6 {
+        ok = ok + track_i64_collection_push(v, j * 3);
+        ok = ok + track_i64_collection_set(v, j % 3, j);
+        j = j + 1;
+    }
+    print(ok);
+    print(track_i64_collection_get(v, 0) + track_i64_collection_get(v, 1) + track_i64_collection_get(v, 2));
+}
+
+// Constant arguments: ones that fold to an immediate, and ones that do not
+// (string literals, whose value expression is evaluated at each use).
+fn consts() -> void {
+    print(GREETING);
+    print(FAREWELL);
+    print(a2(SCALED, 3));
+    print(a1(SCALED));
+    print(a2(SCALED, SCALED));
+    print(a3(SCALED, 1, SCALED));
+}
+
+// Keep the outer calls out of the inliner so they exercise argument
+// placement. The argument of the inline call to change writes x.
+fn change(x: i64) -> i64 {
+    let x: i64 = x + 1;
+    return x;
+}
+
+fn show(a: i64, b: i64) -> i64 {
+    let mut k: i64 = 0;
+    while k < 1 {
+        k = k + 1;
+    }
+    return a * 10 + b;
+}
+
+fn show3(a: i64, b: i64, c: i64) -> i64 {
+    while false { print(0); }
+    return a3(a, b, c);
+}
+
+fn show6(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
+    while false { print(0); }
+    return a6(a, b, c, d, e, f);
+}
+
+// A local passed as is, then assigned by a LATER argument: the callee must
+// see the value the local had when the earlier argument was evaluated.
+fn assigned() -> void {
+    let mut x: i64 = 1;
+    print(show(x, if true { x = 2; 3 } else { 4 }));
+    print(x);
+    print(show(x, match x { 2 => if true { x = 5; 6 } else { 0 }, _ => 7 }));
+    print(x);
+    print(show(x, if x > 0 { if x > 1 { x = x + 2; x } else { 0 } } else { 1 }));
+    print(x);
+    print(show(x, if true { let mut v: Vec = vec_init(1); with v -> l { vec_push(l, x); x = x + 9; } 1 } else { 0 }));
+    print(x);
+    print(show(x, a1(if true { x = x + 1; x } else { 0 })));
+    print(x);
+    print(show(x, show(x, if true { x = x + 3; x } else { 0 })));
+    print(x);
+    print(show(x, if true { let mut i: i64 = 0; while i < 3 { x = x + 1; i = i + 1; } x } else { 0 }));
+    print(x);
+    // three arguments, the assigning one in each place
+    x = 1;
+    print(show3(if true { x = 2; x } else { 0 }, x, x));
+    print(show3(x, if true { x = 3; x } else { 0 }, x));
+    print(show3(x, x, if true { x = 4; x } else { 0 }));
+    print(show3(x, a1(x), if true { x = 5; 8 } else { 0 }));
+    // two locals, only one assigned; a constant and a shift beside them
+    let mut z: i64 = 7;
+    print(show3(z, x, if true { z = 2; 3 } else { 0 }));
+    print(show3(x << 1, z, if true { x = 6; 1 } else { 0 }));
+    print(show3(SCALED, x, if true { x = 7; 2 } else { 0 }));
+    // six arguments, the assigning one in each place
+    x = 1;
+    print(show6(if true { x = x + 1; x } else { 0 }, x, x, x, x, x));
+    print(x);
+    x = 2;
+    print(show6(x, if true { x = x + 1; x } else { 0 }, x, x, x, x));
+    print(x);
+    x = 3;
+    print(show6(x, x, if true { x = x + 1; x } else { 0 }, x, x, x));
+    print(x);
+    x = 4;
+    print(show6(x, x, x, if true { x = x + 1; x } else { 0 }, x, x));
+    print(x);
+    x = 5;
+    print(show6(x, x, x, x, if true { x = x + 1; x } else { 0 }, x));
+    print(x);
+    x = 6;
+    print(show6(x, x, x, x, x, if true { x = x + 1; x } else { 0 }));
+    print(x);
+    x = 1;
+    print(show6(x, z, x + 1, z, x, match x { 1 => if true { x = 3; z = 4; 5 } else { 0 }, _ => 6 }));
+    print(show6(x, if true { x = x + 1; x } else { 0 }, x, if true { x = x + 1; x } else { 0 }, x, z));
+    print(x);
+}
+
+let mut x: i64 = 1;
+print(show(x, change(if true { x = 2; x } else { 0 })));
+print(x);
+
+fn main() -> void {
+    consts();
+    arity();
+    scratch();
+    order();
+    leaves();
+    recursive();
+    runtime();
+    assigned();
+}
