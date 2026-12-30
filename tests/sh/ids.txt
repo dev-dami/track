@@ -33,6 +33,9 @@ generics/literal_elements_fit_instance
 generics/generic_args_agree
 generics/guessed_types_do_not_conflict
 generics/local_alias_type_argument
+generics/integer_expressions_are_known
+generics/binding_argument_is_checked
+generics/alias_copy_class
 lang/checker_verdicts
 lang/parser_sources_parse
 lang/bitwise_vs_logical_or_precedence
