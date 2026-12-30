@@ -242,6 +242,60 @@ fn main() -> void { }'
     rc_ok "unknown argument first"
 }
 
+# A type that was only guessed never conflicts with another argument.
+t_guessed_types_do_not_conflict() {
+    write "$T/unk_instance.trk" 'struct B<T> { v: T }
+fn m<T>(x: (T, i64)) -> B<T> { let (v, _) = x; return B<T> { v: v }; }
+fn p<T>(a: B<T>, b: B<T>) { }
+fn main() {
+    let _k = B<i32> { v: 1 };
+    p(m(("a", 1)), B<Str> { v: "b" });
+}'
+    trackc check "$T/unk_instance.trk"
+    rc_ok "unk_instance"
+
+    write "$T/let_guess.trk" 'struct B<T> { v: T }
+fn p<T>(a: B<T>, b: B<T>) { }
+fn go(v: i64) {
+    let a = B { v: vec_get(v, 0) };
+    p(a, B<Str> { v: "b" });
+}
+fn main() { }'
+    trackc check "$T/let_guess.trk"
+    rc_ok "let_guess"
+
+    write "$T/wrap_guess.trk" 'struct B<T> { v: T }
+fn wrap<T>(x: T) -> B<T> { return B<T> { v: x }; }
+fn p<T>(a: B<T>, b: B<T>) { }
+fn go(v: i64) {
+    let a = wrap(vec_get(v, 0));
+    p(a, B<Str> { v: "b" });
+}
+fn main() { }'
+    trackc check "$T/wrap_guess.trk"
+    rc_ok "wrap_guess"
+
+    write "$T/branch_locals.trk" 'struct B<T> { v: T }
+fn f<T>(a: T, b: T) { }
+fn main() {
+    let a = B<i32> { v: 1 };
+    f(a, if true { let x: i32 = 2; B { v: x } } else { B { v: 3 } });
+}'
+    trackc check "$T/branch_locals.trk"
+    rc_ok "branch_locals"
+
+    write "$T/if_guess.trk" 'struct B<T> { v: T }
+fn p<T>(a: B<T>, b: B<T>) { }
+fn go(v: i64, c: bool, h: i64) {
+    let y = if c { "s" } else { vec_get(v, 0) };
+    let a = B { v: y };
+    p(a, B<i64> { v: h });
+}
+fn main() { }'
+    trackc check "$T/if_guess.trk"
+    rc_ok "if_guess"
+}
+
 # A function-local type alias works as a type argument.
 t_local_alias_type_argument() {
     write "$T/local.trk" 'struct Box<T> { val: T }

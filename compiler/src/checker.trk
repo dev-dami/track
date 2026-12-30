@@ -1288,7 +1288,9 @@ fn check_instance_fields(c: i64, n: i64, fields: i64) -> i64 {
 }
 
 // Whether `t` is known all the way down: no unknown, no stand-in for a
-// generic argument and no type parameter anywhere inside.
+// generic argument and no type parameter anywhere inside. An unknown value
+// is typed `i32`, and so is every instance built from one (`B<i32>` is one
+// shared instance), so `i32` never counts as known.
 fn type_fully_known(c: i64, t: i64, depth: i64) -> bool {
     let u = ty_unwrap(c, t);
     if u < 0 || depth > 16 || u == ck(c, CK_TY_UNK) || u == ck(c, CK_TY_OPAQUE) {
@@ -1299,7 +1301,7 @@ fn type_fully_known(c: i64, t: i64, depth: i64) -> bool {
     }
     let k = nk(c, u);
     if k == T_PRIM {
-        return na(c, u) != PRIM_VOID;
+        return na(c, u) != PRIM_VOID && na(c, u) != PRIM_I32;
     }
     if k == T_PTR || k == T_SLICE || k == T_ARRAY {
         return type_fully_known(c, na(c, u), depth + 1);
@@ -1331,18 +1333,83 @@ fn type_fully_known(c: i64, t: i64, depth: i64) -> bool {
     return true;
 }
 
+// Whether a generic struct instance appears in `t`.
+fn holds_instance(c: i64, t: i64, depth: i64) -> bool {
+    let u = ty_unwrap(c, t);
+    if u < 0 || depth > 16 {
+        return false;
+    }
+    if instance_of(c, u) >= 0 {
+        return true;
+    }
+    let k = nk(c, u);
+    if k == T_PTR || k == T_SLICE || k == T_ARRAY {
+        return holds_instance(c, na(c, u), depth + 1);
+    }
+    let mut i: i64 = 0;
+    while k == T_TUPLE && i < list_len(c, na(c, u)) {
+        if holds_instance(c, list_at(c, na(c, u), i), depth + 1) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Whether the type of the instance in `name` was written down rather than
+// inferred: every `let` of the name is annotated or builds `Name<..> { .. }`.
+fn written_instance(c: i64, name: i64) -> bool {
+    let slot = lookup(c, name);
+    if slot < 0 {
+        return false;
+    }
+    if vf(c, slot, V_VALUE) == vf(c, slot, V_TYPE) {
+        return true;
+    }
+    let mut found = false;
+    let mut n: i64 = 0;
+    while n < node_count(c) {
+        if nk(c, n) == K_LET && na(c, n) == name {
+            let value = nd(c, n);
+            if nc(c, n) < 0 && (nk(c, value) != K_SINIT || nc(c, value) < 0) {
+                return false;
+            }
+            found = true;
+        }
+        n = n + 1;
+    }
+    return found;
+}
+
 // The value type of `n` is fully known, and so is every value it is built
 // from: `Box { val: vec_get(v, 0) }` only guesses its `T`. With `mixed`,
-// known elements of an array or tuple literal need not agree.
+// known elements of an array or tuple literal need not agree. An integer
+// literal is known. A branch is not: its locals are not declared yet, so
+// asking for its type would resolve a struct literal too early.
 fn value_fully_known(c: i64, n: i64, mixed: bool) -> bool {
     let k = nk(c, n);
     let mut parts: i64 = -1;
     let mut i: i64 = 0;
     let mut step: i64 = 1;
+    if k == K_INT {
+        return true;
+    }
     if k == K_ADDR {
         return value_fully_known(c, na(c, n), mixed);
     }
-    if k == K_ARRAY || k == K_TUPLE {
+    if k == K_UN {
+        if !value_fully_known(c, nb(c, n), mixed) {
+            return false;
+        }
+    } else if k == K_BIN {
+        if !value_fully_known(c, nb(c, n), mixed) || !value_fully_known(c, nc(c, n), mixed) {
+            return false;
+        }
+    } else if k == K_FIELD || k == K_TINDEX || k == K_INDEX || k == K_SLICE {
+        if !value_fully_known(c, na(c, n), mixed) {
+            return false;
+        }
+    } else if k == K_ARRAY || k == K_TUPLE || k == K_ARRAY_REP {
         parts = na(c, n);
     } else if k == K_SINIT {
         parts = nb(c, n);
@@ -1353,12 +1420,17 @@ fn value_fully_known(c: i64, n: i64, mixed: bool) -> bool {
         if f >= 0 && nk(c, f) == K_FN && list_len(c, nb(c, f)) > 0 {
             parts = nb(c, n);
         }
+    } else if k != K_BOOL && k != K_STR && k != K_VAR {
+        return false;
     }
     while parts >= 0 && i < list_len(c, parts) {
         if !value_fully_known(c, list_at(c, parts, i), mixed) {
             return false;
         }
         i = i + step;
+    }
+    if k == K_VAR && holds_instance(c, value_type(c, n), 0) && !written_instance(c, na(c, n)) {
+        return false;
     }
     return (mixed && (k == K_ARRAY || k == K_TUPLE)) || type_fully_known(c, value_type(c, n), 0);
 }
@@ -4167,8 +4239,15 @@ fn check_generic_args(c: i64, call: i64, f: i64) -> i64 {
         p = 0;
         while from < 0 && p < list_len(c, params) {
             let pty = ty_unwrap(c, list_at(c, params, p + 1));
-            if instance_of(c, pty) >= 0 && match_generic(c, name, pty, infer_type(c, list_at(c, args, p / 2))) >= 0 {
-                from = p / 2;
+            if instance_of(c, pty) >= 0 {
+                // the head bound from this argument or a later one; if this
+                // one is not known, neither is the binding
+                if !value_fully_known(c, list_at(c, args, p / 2), false) {
+                    break;
+                }
+                if match_generic(c, name, pty, infer_type(c, list_at(c, args, p / 2))) >= 0 {
+                    from = p / 2;
+                }
             }
             p = p + 2;
         }

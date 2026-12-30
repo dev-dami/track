@@ -31,6 +31,7 @@ generics/alias_call_in_loop_body
 generics/alias_chain_in_generic_body
 generics/literal_elements_fit_instance
 generics/generic_args_agree
+generics/guessed_types_do_not_conflict
 generics/local_alias_type_argument
 lang/checker_verdicts
 lang/parser_sources_parse
