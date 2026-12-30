@@ -184,13 +184,25 @@ fn repeat_is_copy(c: i64, v: i64) -> bool {
     }
     // the type a `let` of this value would give its binding
     let t = infer_type(c, v);
-    if t >= 0 && !ty_is_copy(c, t) {
+    if t >= 0 && !ty_is_copy(c, unaliased(c, t)) {
         return false;
     }
-    return ty_is_copy(c, value_type(c, v));
+    return ty_is_copy(c, unaliased(c, value_type(c, v)));
 }
 
 // ------------------------------------------------------------------ types
+
+// `t` through `type A = B;` aliases, local ones included. References and
+// generic bindings stay as written.
+fn unaliased(c: i64, t: i64) -> i64 {
+    let mut u = t;
+    let mut depth: i64 = 0;
+    while u >= 0 && depth < 32 && nk(c, u) == T_CUSTOM && generic_binding(c, na(c, u)) < 0 && ni(c, na(c, u), NI_TYPEKIND) == 4 {
+        u = ni(c, na(c, u), NI_TYPENODE);
+        depth = depth + 1;
+    }
+    return u;
+}
 
 fn ty_custom(c: i64, text: i64) -> i64 {
     return node1(c, T_CUSTOM, intern(c, text), -1);
@@ -1381,17 +1393,38 @@ fn written_instance(c: i64, name: i64) -> bool {
     return found;
 }
 
+// An integer literal, a const naming one, or arithmetic on these: an `i32`
+// that was written, not guessed.
+fn known_integer(c: i64, n: i64, depth: i64) -> bool {
+    let k = nk(c, n);
+    if depth > 16 {
+        return false;
+    }
+    if k == K_UN {
+        return na(c, n) == OP_NEG && known_integer(c, nb(c, n), depth + 1);
+    }
+    if k == K_BIN {
+        return !is_comparison_op(na(c, n)) && known_integer(c, nb(c, n), depth + 1) && known_integer(c, nc(c, n), depth + 1);
+    }
+    if k == K_VAR {
+        let slot = lookup(c, na(c, n));
+        let item = ni(c, na(c, n), NI_CONST);
+        return item >= 0 && slot >= 0 && is_const_slot(c, slot) && known_integer(c, nb(c, item), depth + 1);
+    }
+    return k == K_INT;
+}
+
 // The value type of `n` is fully known, and so is every value it is built
 // from: `Box { val: vec_get(v, 0) }` only guesses its `T`. With `mixed`,
 // known elements of an array or tuple literal need not agree. An integer
-// literal is known. A branch is not: its locals are not declared yet, so
+// expression written from literals and consts is known. A branch is not: its locals are not declared yet, so
 // asking for its type would resolve a struct literal too early.
 fn value_fully_known(c: i64, n: i64, mixed: bool) -> bool {
     let k = nk(c, n);
     let mut parts: i64 = -1;
     let mut i: i64 = 0;
     let mut step: i64 = 1;
-    if k == K_INT {
+    if known_integer(c, n, 0) {
         return true;
     }
     if k == K_ADDR {
@@ -3146,7 +3179,7 @@ fn match_generic(c: i64, name: i64, pty: i64, aty: i64) -> i64 {
 }
 
 fn generic_class(c: i64, t: i64) -> i64 {
-    if t >= 0 && t != ck(c, CK_TY_UNK) && ty_is_copy(c, t) {
+    if t >= 0 && t != ck(c, CK_TY_UNK) && ty_is_copy(c, unaliased(c, t)) {
         return ck(c, CK_TY_I64);
     }
     return ck(c, CK_TY_OPAQUE);
@@ -4262,7 +4295,7 @@ fn check_generic_args(c: i64, call: i64, f: i64) -> i64 {
         let mut i: i64 = 0;
         while i < list_len(c, args) {
             let arg = list_at(c, args, i);
-            if i != from && value_fully_known(c, arg, false) {
+            if value_fully_known(c, arg, false) {
                 check_bound_arg(c, call, i, name, bound, list_at(c, params, i * 2 + 1), value_type(c, arg));
             }
             i = i + 1;
