@@ -1639,7 +1639,7 @@ fn infer_type(c: i64, n: i64) -> i64 {
     if k == K_STR { return ck(c, CK_TY_STRLIT); }
     if k == K_VAR { return var_type(c, na(c, n)); }
     if k == K_BIN {
-        if is_comparison_op(na(c, n)) {
+        if is_bool_op(na(c, n)) {
             return ck(c, CK_TY_BOOL);
         }
         return infer_type(c, nb(c, n));

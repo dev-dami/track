@@ -365,6 +365,45 @@ fn main() {
     rc_ok "logical operators are bools"
     stdout_is 'and\nor\npick\nnot\n' "logical operators are bools"
 
+    # An inferred instance must agree with that: the type it is built from is
+    # the bool the logical operator answers, not its left operand's integer.
+    write "$T/inferlogic.trk" 'struct Box<T> { val: T }
+fn main() {
+    let b = Box { val: 1 && 2 };
+    if b.val { print("ok"); }
+}'
+    trackc_in "$T" run inferlogic.trk
+    rc_ok "inferred logical value"
+    stdout_is 'ok\n' "inferred logical value"
+
+    # An untyped let carries the bool into an instance and a generic call.
+    write "$T/inferlet.trk" 'struct Box<T> { val: T }
+fn pick<T>(a: T, b: T) -> T { return b; }
+fn main() {
+    let x = 1 && 2;
+    if pick(true, x) { print("ok"); }
+    let b = Box { val: x };
+    if b.val { print("ok"); }
+}'
+    trackc_in "$T" run inferlet.trk
+    rc_ok "untyped let logical value"
+    stdout_is 'ok\nok\n' "untyped let logical value"
+
+    # An inferred array and repeat are [bool; 2] whichever element holds the
+    # logical operator.
+    write "$T/inferarray.trk" 'struct Box<T> { val: T }
+fn main() {
+    let b = Box { val: [true, 1 || 0] };
+    if b.val[1] { print("ok"); }
+    let c = Box { val: [1 && 2, false] };
+    if c.val[0] { print("ok"); }
+    let r = Box { val: [0 || 1; 2] };
+    if r.val[1] { print("ok"); }
+}'
+    trackc_in "$T" run inferarray.trk
+    rc_ok "inferred bool array"
+    stdout_is 'ok\nok\nok\n' "inferred bool array"
+
     # Being no integer, a bool still conflicts with a string element.
     local bad
     for bad in '-7' '!false'; do
