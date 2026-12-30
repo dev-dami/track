@@ -308,3 +308,130 @@ fn main() {
     rc_ok "local alias"
     stdout_is '7\n' "local alias"
 }
+
+# A negated literal, and arithmetic on literals and consts, is a known integer.
+t_integer_expressions_are_known() {
+    local elem
+    for elem in '-7' '1 + 2' '-(3 * 2)' 'SEVEN' '-SEVEN + 1'; do
+        write "$T/lit.trk" "struct Box<T> { val: T }
+const SEVEN = 7;
+fn main() { let b = Box<[Str; 2]> { val: [\"hello\", $elem] }; print_str(&b.val[1]); }"
+        trackc check "$T/lit.trk"
+        rc_is 1 "element $elem"
+        has "$ERR" "Field 'val' of struct" "element $elem"
+
+        write "$T/arg.trk" "const SEVEN = 7;
+fn pick<T>(a: T, b: T) -> T { return b; }
+fn main() { let x = pick(\"hello\", $elem); print_str(&x); }"
+        trackc check "$T/arg.trk"
+        rc_is 1 "argument $elem"
+        has "$ERR" "Argument 2 of 'pick'" "argument $elem"
+    done
+
+    write "$T/ok.trk" 'struct Box<T> { val: T }
+const SEVEN = 7;
+fn pick<T>(a: T, b: T) -> T { return b; }
+fn main() {
+    let b = Box<[Str; 2]> { val: ["hello", "world"] };
+    print_str(&b.val[1]);
+    let n = Box<[i64; 3]> { val: [1, -7, -SEVEN + 1] };
+    print_int(n.val[1]);
+    print_int(pick(-1, SEVEN * 2));
+}'
+    trackc_in "$T" run ok.trk
+    rc_ok "known integers that agree"
+    stdout_is 'world\n-7\n14\n' "known integers that agree"
+
+    # A negated guess is still only a guess.
+    write "$T/guess.trk" 'struct Box<T> { val: T }
+fn go(v: i64) { let b = Box<[Str; 2]> { val: ["hello", -vec_get(v, 0)] }; }
+fn main() { }'
+    trackc check "$T/guess.trk"
+    rc_ok "negated guess"
+
+    # A comparison, a logical operator and `!` yield a bool whatever their
+    # operands are, so none of them is an integer expression.
+    write "$T/logic.trk" 'struct Box<T> { val: T }
+fn pick<T>(a: T, b: T) -> T { return b; }
+fn main() {
+    let a = Box<[bool; 2]> { val: [true, 1 && 2] };
+    if a.val[1] { print("and"); }
+    let o = Box<[bool; 2]> { val: [true, 1 || 0] };
+    if o.val[1] { print("or"); }
+    if pick(true, 1 && 2) { print("pick"); }
+    if pick(true, !false) { print("not"); }
+}'
+    trackc_in "$T" run logic.trk
+    rc_ok "logical operators are bools"
+    stdout_is 'and\nor\npick\nnot\n' "logical operators are bools"
+
+    # Being no integer, a bool still conflicts with a string element.
+    local bad
+    for bad in '-7' '!false'; do
+        write "$T/conflict.trk" "struct Box<T> { val: T }
+fn main() { let b = Box<[Str; 2]> { val: [\"hello\", $bad] }; print_str(&b.val[1]); }"
+        trackc check "$T/conflict.trk"
+        rc_is 1 "conflict with $bad"
+        has "$ERR" "Field 'val' of struct" "conflict with $bad"
+    done
+}
+
+# Every occurrence of `T` is checked, also inside the argument that bound it.
+t_binding_argument_is_checked() {
+    local prelude='struct Box<T> { val: T }
+struct Pair<A, B> { first: A, second: B }
+fn pick<T>(p: Pair<T, T>) -> Box<T> { return Box<T> { val: p.second }; }
+fn use_box(b: Box<Str>) { print_str(&b.val); }'
+    write "$T/bad.trk" "$prelude
+fn main() {
+    let p = Pair<Str, i64> { first: \"hello\", second: 7 };
+    use_box(pick(p));
+}"
+    trackc check "$T/bad.trk"
+    rc_is 1 "conflict inside one argument"
+    has "$ERR" "Argument 1 of 'pick'" "conflict inside one argument"
+
+    write "$T/ok.trk" "$prelude
+fn main() {
+    let p = Pair<Str, Str> { first: \"hello\", second: \"world\" };
+    use_box(pick(p));
+}"
+    trackc_in "$T" run ok.trk
+    rc_ok "agreeing pair"
+    stdout_is 'world\n' "agreeing pair"
+}
+
+# An alias of a Copy type is Copy; an alias of a linear type stays linear.
+t_alias_copy_class() {
+    local decl
+    for decl in global local; do
+        local g='' l=''
+        if [ $decl = global ]; then g='type N = i64;'; else l='type N = i64;'; fi
+        write "$T/copy.trk" "struct Box<T> { val: T }
+$g
+fn twice<T>(x: T) { print_int(x); print_int(x); }
+fn main() {
+    $l
+    let b = Box<N> { val: 7 };
+    twice(b.val);
+    let r = [b.val; 2];
+    print_int(r[1]);
+}"
+        trackc_in "$T" run copy.trk
+        rc_ok "$decl alias"
+        stdout_is '7\n7\n7\n' "$decl alias"
+    done
+
+    write "$T/linear.trk" 'struct Box<T> { val: T }
+fn once<T>(x: T) { let a = x; let b = x; }
+fn main() { type N = Str; let b = Box<N> { val: "a" }; once(b.val); }'
+    trackc check "$T/linear.trk"
+    rc_is 1 "linear alias argument"
+    has "$ERR" "already spent" "linear alias argument"
+
+    write "$T/repeat.trk" 'struct Box<T> { val: T }
+fn main() { type N = Str; let b = Box<N> { val: "a" }; let r = [b.val; 2]; }'
+    trackc check "$T/repeat.trk"
+    rc_is 1 "linear alias repeat"
+    has "$ERR" "Cannot repeat" "linear alias repeat"
+}

@@ -159,3 +159,9 @@ fn is_prim(c: i64, ty: i64, code: i64) -> bool {
 fn is_comparison_op(op: i64) -> bool {
     return op >= OP_EQ && op <= OP_GTE;
 }
+
+// An operator that answers with a bool: it compares its operands or combines
+// their truth, so their integer does not come through.
+fn is_bool_op(op: i64) -> bool {
+    return is_comparison_op(op) || op == OP_AND || op == OP_OR;
+}
