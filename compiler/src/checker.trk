@@ -1393,25 +1393,43 @@ fn written_instance(c: i64, name: i64) -> bool {
     return found;
 }
 
+// A primitive type arithmetic can be done in: an integer, not a bool and not
+// void.
+fn is_integer_type(c: i64, t: i64) -> bool {
+    if t < 0 || nk(c, t) != T_PRIM {
+        return false;
+    }
+    let p = na(c, t);
+    return p != PRIM_BOOL && p != PRIM_VOID;
+}
+
 // An integer literal, a const naming one, or arithmetic on these: an `i32`
-// that was written, not guessed.
+// that was written, not guessed. A comparison, `&&` and `||` answer with a
+// bool instead of the integer their operands hold, and so does anything else
+// typed otherwise than an integer: none of those is known.
 fn known_integer(c: i64, n: i64, depth: i64) -> bool {
     let k = nk(c, n);
     if depth > 16 {
+        return false;
+    }
+    if k == K_INT {
+        return true;
+    }
+    if k != K_UN && k != K_BIN && k != K_VAR {
+        return false;
+    }
+    if !is_integer_type(c, value_type(c, n)) {
         return false;
     }
     if k == K_UN {
         return na(c, n) == OP_NEG && known_integer(c, nb(c, n), depth + 1);
     }
     if k == K_BIN {
-        return !is_comparison_op(na(c, n)) && known_integer(c, nb(c, n), depth + 1) && known_integer(c, nc(c, n), depth + 1);
+        return !is_bool_op(na(c, n)) && known_integer(c, nb(c, n), depth + 1) && known_integer(c, nc(c, n), depth + 1);
     }
-    if k == K_VAR {
-        let slot = lookup(c, na(c, n));
-        let item = ni(c, na(c, n), NI_CONST);
-        return item >= 0 && slot >= 0 && is_const_slot(c, slot) && known_integer(c, nb(c, item), depth + 1);
-    }
-    return k == K_INT;
+    let slot = lookup(c, na(c, n));
+    let item = ni(c, na(c, n), NI_CONST);
+    return item >= 0 && slot >= 0 && is_const_slot(c, slot) && known_integer(c, nb(c, item), depth + 1);
 }
 
 // The value type of `n` is fully known, and so is every value it is built
@@ -1785,7 +1803,7 @@ fn value_type(c: i64, n: i64) -> i64 {
     } else if k == K_CALL || k == K_MACROCALL {
         t = call_value_type(c, n);
     } else if k == K_BIN {
-        if is_comparison_op(na(c, n)) {
+        if is_bool_op(na(c, n)) {
             return ck(c, CK_TY_BOOL);
         }
         // arithmetic on a handle may still be the handle

@@ -348,6 +348,32 @@ fn go(v: i64) { let b = Box<[Str; 2]> { val: ["hello", -vec_get(v, 0)] }; }
 fn main() { }'
     trackc check "$T/guess.trk"
     rc_ok "negated guess"
+
+    # A comparison, a logical operator and `!` yield a bool whatever their
+    # operands are, so none of them is an integer expression.
+    write "$T/logic.trk" 'struct Box<T> { val: T }
+fn pick<T>(a: T, b: T) -> T { return b; }
+fn main() {
+    let a = Box<[bool; 2]> { val: [true, 1 && 2] };
+    if a.val[1] { print("and"); }
+    let o = Box<[bool; 2]> { val: [true, 1 || 0] };
+    if o.val[1] { print("or"); }
+    if pick(true, 1 && 2) { print("pick"); }
+    if pick(true, !false) { print("not"); }
+}'
+    trackc_in "$T" run logic.trk
+    rc_ok "logical operators are bools"
+    stdout_is 'and\nor\npick\nnot\n' "logical operators are bools"
+
+    # Being no integer, a bool still conflicts with a string element.
+    local bad
+    for bad in '-7' '!false'; do
+        write "$T/conflict.trk" "struct Box<T> { val: T }
+fn main() { let b = Box<[Str; 2]> { val: [\"hello\", $bad] }; print_str(&b.val[1]); }"
+        trackc check "$T/conflict.trk"
+        rc_is 1 "conflict with $bad"
+        has "$ERR" "Field 'val' of struct" "conflict with $bad"
+    done
 }
 
 # Every occurrence of `T` is checked, also inside the argument that bound it.
